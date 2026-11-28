@@ -335,7 +335,7 @@ test("upload then public fetch serves the clip, page and thumb", async () => {
   assert.equal(thumbRes.headers.get("Content-Type"), "image/png");
 });
 
-test("the clip page puts a compact download clip software CTA above the video with dancing Miku overlay", async () => {
+test("the clip page puts a compact download clip software CTA and 5 distinct dancing Mikus above the video", async () => {
   const bucket = new MockBucket();
   await upload(bucket, "cta", mp4Body("cta"));
 
@@ -353,13 +353,12 @@ test("the clip page puts a compact download clip software CTA above the video wi
   assert.ok(videoIndex > -1, "page should still render the video element");
   assert.ok(linkMatch.index < videoIndex, "CTA link must come before the video element");
 
-  // Dancing Miku GIF overlay sits inside .player-wrap on top-right of the clip.
-  const wrapIndex = html.indexOf('<div class="player-wrap">');
-  const mikuMatch = html.match(/<img class="miku-dance" src="data:image\/gif;base64,[^"]+"/);
-  assert.ok(wrapIndex > -1 && wrapIndex < videoIndex, "player-wrap should enclose video");
-  assert.ok(mikuMatch && mikuMatch.index > videoIndex, "miku-dance img should follow video inside wrapper");
-  assert.match(html, /\.miku-dance\s*\{[^}]*top:\s*10px;[^}]*right:\s*10px;/);
-  assert.match(html, /\.miku-dance\s*\{[^}]*pointer-events:\s*none;/);
+  // Five distinct dancing Miku GIFs sit in a row above the video, not overlapping it.
+  const rowIndex = html.indexOf('<div class="miku-row"');
+  assert.ok(rowIndex > linkMatch.index && rowIndex < videoIndex, "miku-row should sit above video beside CTA");
+  const mikuMatches = [...html.matchAll(/<img class="miku-dance" src="data:image\/gif;base64,([^"]+)"/g)];
+  assert.equal(mikuMatches.length, 5, "should render 5 dancing Miku GIFs");
+  assert.equal(new Set(mikuMatches.map((m) => m[1])).size, 5, "all 5 Miku GIFs must be distinct");
 
   // The surrounding page contract must survive the extra markup.
   assert.match(html, /<meta property="og:video" content="https:\/\/clips\.test\/cta\.mp4" \/>/);
