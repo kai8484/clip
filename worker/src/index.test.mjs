@@ -318,7 +318,7 @@ test("upload then public fetch serves the clip, page and thumb", async () => {
   const html = await pageRes.text();
   assert.match(html, /<video /);
   assert.match(html, /https:\/\/clips\.test\/one\.mp4/);
-  assert.match(html, /DOWNLOCK CLIP SOFTWARE HERE/);
+  assert.match(html, />download clip software<\/a>/);
 
   const thumbUpload = await worker.fetch(
     new Request("https://clips.test/upload/one.png", {
@@ -335,7 +335,7 @@ test("upload then public fetch serves the clip, page and thumb", async () => {
   assert.equal(thumbRes.headers.get("Content-Type"), "image/png");
 });
 
-test("the clip page puts the DOWNLOCK CTA above the video", async () => {
+test("the clip page puts a compact download clip software CTA above the video with dancing Miku overlay", async () => {
   const bucket = new MockBucket();
   await upload(bucket, "cta", mp4Body("cta"));
 
@@ -344,13 +344,22 @@ test("the clip page puts the DOWNLOCK CTA above the video", async () => {
   const html = await pageRes.text();
 
   const linkRe =
-    /<a class="cta" href="https:\/\/github\.com\/kai8484\/clip" target="_blank" rel="noopener noreferrer">DOWNLOCK CLIP SOFTWARE HERE<\/a>/;
+    /<a class="cta" href="https:\/\/github\.com\/kai8484\/clip" target="_blank" rel="noopener noreferrer">download clip software<\/a>/;
   const linkMatch = html.match(linkRe);
   assert.ok(linkMatch, "CTA link with exact label, href and rel should be rendered");
+  assert.doesNotMatch(html, /DOWNLOCK/);
 
   const videoIndex = html.indexOf("<video ");
   assert.ok(videoIndex > -1, "page should still render the video element");
   assert.ok(linkMatch.index < videoIndex, "CTA link must come before the video element");
+
+  // Dancing Miku GIF overlay sits inside .player-wrap on top-right of the clip.
+  const wrapIndex = html.indexOf('<div class="player-wrap">');
+  const mikuMatch = html.match(/<img class="miku-dance" src="data:image\/gif;base64,[^"]+"/);
+  assert.ok(wrapIndex > -1 && wrapIndex < videoIndex, "player-wrap should enclose video");
+  assert.ok(mikuMatch && mikuMatch.index > videoIndex, "miku-dance img should follow video inside wrapper");
+  assert.match(html, /\.miku-dance\s*\{[^}]*top:\s*10px;[^}]*right:\s*10px;/);
+  assert.match(html, /\.miku-dance\s*\{[^}]*pointer-events:\s*none;/);
 
   // The surrounding page contract must survive the extra markup.
   assert.match(html, /<meta property="og:video" content="https:\/\/clips\.test\/cta\.mp4" \/>/);

@@ -1,4 +1,7 @@
 const REPO_URL = "https://github.com/kai8484/clip";
+// Embedded 28x28 transparent 8-frame pixel-art dancing Hatsune Miku GIF (~2.3 KB, zero external requests).
+const MIKU_DANCE_GIF_B64 =
+  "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";
 const SLUG_RE = /^[A-Za-z0-9_-]{1,80}$/;
 const MAX_VIDEO_BYTES = 500 * 1024 * 1024;
 const MAX_THUMB_BYTES = 2 * 1024 * 1024;
@@ -601,43 +604,64 @@ async function handlePage(request, env, url, slug) {
   <meta property="og:video:type" content="video/mp4" />
 ${ogDimTags}${ogThumbTags}${componentEmbedTag}  <style>
     .cta {
-      display: flex;
+      display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 100%;
-      min-height: 64px;
-      padding: 18px 26px;
+      align-self: flex-start;
+      min-height: 34px;
+      padding: 7px 14px;
       box-sizing: border-box;
       background: #45D6CC;
       color: #080E14;
-      font-size: clamp(16px, 2.4vw, 22px);
-      font-weight: 800;
-      letter-spacing: 0.06em;
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      line-height: 1.2;
       text-align: center;
       text-decoration: none;
-      border-radius: 10px;
-      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(69, 214, 204, 0.35);
+      border-radius: 7px;
+      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(69, 214, 204, 0.35);
       transition: background 120ms ease, box-shadow 120ms ease, transform 120ms ease;
     }
     .cta:hover {
       background: #6EE3DB;
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(69, 214, 204, 0.6);
+      box-shadow: 0 5px 14px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(69, 214, 204, 0.6);
     }
     .cta:active {
       background: #35BDB4;
       transform: translateY(1px);
-      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
     }
     .cta:focus-visible {
       outline: 3px solid #F2F8FA;
       outline-offset: 3px;
     }
+    .player-wrap {
+      position: relative;
+      width: 100%;
+      line-height: 0;
+    }
+    .miku-dance {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      width: 48px;
+      height: 48px;
+      opacity: 0.55;
+      pointer-events: none;
+      image-rendering: pixelated;
+      user-select: none;
+      z-index: 2;
+    }
   </style>
 </head>
 <body style="margin:0;min-height:100vh;background:#111B24;color:#F2F8FA;font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:20px;box-sizing:border-box;">
   <main style="width:100%;max-width:960px;display:flex;flex-direction:column;gap:12px;">
-    <a class="cta" href="${REPO_URL}" target="_blank" rel="noopener noreferrer">DOWNLOCK CLIP SOFTWARE HERE</a>
-    <video controls playsinline preload="metadata"${thumbUrl ? ` poster="${escapeHtml(thumbUrl)}"` : ""} src="${escVideoUrl}" style="width:100%;max-height:min(74vh,calc(100vh - 170px));border-radius:6px;background:#080E14;border:0;"></video>
+    <a class="cta" href="${REPO_URL}" target="_blank" rel="noopener noreferrer">download clip software</a>
+    <div class="player-wrap">
+      <video controls playsinline preload="metadata"${thumbUrl ? ` poster="${escapeHtml(thumbUrl)}"` : ""} src="${escVideoUrl}" style="width:100%;max-height:min(74vh,calc(100vh - 170px));border-radius:6px;background:#080E14;border:0;"></video>
+      <img class="miku-dance" src="data:image/gif;base64,${MIKU_DANCE_GIF_B64}" width="48" height="48" alt="" aria-hidden="true" />
+    </div>
     <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:14px;color:#9CB6C5;">
       <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escTitle}</span>
       <a href="${escVideoUrl}" download="${escapeHtml(slug)}.mp4" style="color:#45D6CC;text-decoration:none;font-weight:600;white-space:nowrap;">Download MP4</a>
