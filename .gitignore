@@ -3,3 +3,5 @@
 *.pdb
 /worker/node_modules/
 /worker/.wrangler/
+/tauri/ui/node_modules/
+/tauri/ui/dist/

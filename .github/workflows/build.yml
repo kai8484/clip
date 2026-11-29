@@ -22,6 +22,17 @@ jobs:
         with:
           components: clippy
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: tauri/ui/package-lock.json
+
+      - name: Build frontend
+        run: |
+          npm --prefix tauri/ui ci
+          npm --prefix tauri/ui run build
+
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ hashFiles('.github/workflows/build.yml') }}

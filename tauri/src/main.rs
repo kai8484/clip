@@ -1569,10 +1569,11 @@ async fn set_config(
     state: State<'_, AppShared>,
     mut cfg: Config,
 ) -> Result<FrontendConfig, String> {
-    // `output_dir` changes only through `pick_folder` and `share_key` only through
-    // `set_share_key`: neither can be redirected/overwritten from the webview.
+    // `enabled`, `output_dir`, and `share_key` have dedicated commands (`pause_resume`,
+    // `pick_folder`, `set_share_key`) and must never be reverted by a settings save.
     {
         let st = state.0.lock().unwrap();
+        cfg.enabled = st.cfg.enabled;
         cfg.output_dir = st.cfg.output_dir.clone();
         cfg.share_key = st.cfg.share_key.clone();
     }
