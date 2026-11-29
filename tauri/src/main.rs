@@ -1203,7 +1203,7 @@ fn apply_config(
     emit_config_and_state(app, shared);
 }
 
-/// Frameless chrome, rounded Win11 corners and the Miku dark-slate border. Runs on every
+/// Frameless chrome, rounded Win11 corners and the charcoal/black window border. Runs on every
 /// (re)creation of the main window, since the window is destroyed when closed to the tray.
 fn configure_main_window(win: &tauri::WebviewWindow) {
     let _ = win.set_icon(
@@ -1211,7 +1211,7 @@ fn configure_main_window(win: &tauri::WebviewWindow) {
             .unwrap()
             .to_owned(),
     );
-    let _ = win.set_background_color(Some(tauri::window::Color(13, 17, 26, 255)));
+    let _ = win.set_background_color(Some(tauri::window::Color(9, 9, 11, 255)));
     let Ok(raw_hwnd) = win.hwnd() else { return };
     let hwnd = HWND(raw_hwnd.0);
     unsafe {
@@ -1223,10 +1223,10 @@ fn configure_main_window(win: &tauri::WebviewWindow) {
             (&pref as *const u32).cast(),
             std::mem::size_of::<u32>() as u32,
         );
-        // Match Win11 native border color to the Miku dark-slate window chrome
-        // (#223B4A, keyed to the #141926 tile / #0D111A background) to prevent
+        // Match Win11 native border color to the charcoal/black window chrome
+        // (#222429, keyed to the #131417 tile / #09090B background) to prevent
         // gray DWM artifacts around the rounded top corners.
-        let border: u32 = 0x004A_3B22;
+        let border: u32 = 0x0029_2422;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR,
