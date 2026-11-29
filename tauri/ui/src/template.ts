@@ -299,7 +299,7 @@ export function shellMarkup(): string {
         <div class="glass-card pill-row">
           <span class="pill-label" title="clip checks GitHub for new versions a few seconds after launch and every 6 hours">Updates</span>
           <div class="pill-control update-control">
-            <span id="txt-update-version" class="update-version" title="Installed version">v0.1.9</span>
+            <span id="txt-update-version" class="update-version" title="Installed version">v0.1.10</span>
             <span id="txt-update-status" class="hint-text">Not checked yet</span>
             <ui-button id="btn-check-updates" class="btn-secondary"><button type="button">Check for updates</button></ui-button>
             <ui-button id="btn-quit" class="btn-danger"><button type="button">Quit clip</button></ui-button>
