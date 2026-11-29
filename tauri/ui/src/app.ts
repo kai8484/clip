@@ -1,6 +1,5 @@
 import { currentWindow, invoke, listen } from './tauri'
 import { $, q, S } from './state'
-import { showToast } from './toasts'
 import { wireConfirmDialog } from './confirm'
 import { wireRenameDialog, openDeleteModal, openRenameModal } from './modals'
 import {
@@ -199,7 +198,7 @@ function bindEvents() {
     const list = S.clips.filter((c) => S.selectedClipPaths.has(c.path)).map((c) => c.path)
     openDeleteModal(list)
   })
-  const openFolder = () => void invoke('open_folder', {})
+  const openFolder = () => void invoke('open_folder')
   $('btn-clips-open-folder').addEventListener('action', openFolder)
   $('btn-clips-empty-folder').addEventListener('action', openFolder)
   $('clips-grid').addEventListener('click', (e) => {
@@ -331,15 +330,6 @@ function bindEvents() {
     renderUpdateUI()
   })
 
-  void listen('recorder-event', (payload) => {
-    const p = (payload || {}) as { kind?: string; title?: string; message?: string }
-    showToast(
-      (p.kind as 'info' | 'warn' | 'error') || 'info',
-      p.title || 'clip',
-      p.message || '',
-    )
-  })
-
   void listen('hotkey-captured', (payload) => {
     const p = (payload || {}) as { cancelled?: boolean; note?: string }
     S.capturingHotkey = false
@@ -427,10 +417,7 @@ async function reloadAfterInstall() {
     const [loadedCfg, loadedState, loadedClips] = await Promise.all([
       invoke<ClipConfig>('get_config'),
       invoke<RecorderState>('recorder_state'),
-      invoke<Clip[]>('list_clips').catch((e) => {
-        showToast('error', "Couldn't load clips", String(e))
-        return null
-      }),
+      invoke<Clip[]>('list_clips').catch(() => null),
     ])
     S.cfg = loadedCfg
     S.recState = loadedState
@@ -448,7 +435,7 @@ async function reloadAfterInstall() {
     S.clipsLoadedDir = S.cfg ? S.cfg.output_dir : null
     renderClipsGallery()
   } catch (e) {
-    showToast('error', 'Initialization error', String(e))
+    console.error(e)
   }
   await syncWindowHeight(true)
   verifyClipsWindowHeight()
@@ -547,13 +534,13 @@ export async function init() {
     S.clipsLoadedDir = S.cfg.output_dir
     renderClipsGallery()
     if (clipsError) {
-      showToast('error', "Couldn't load clips", String(clipsError))
+      console.error(clipsError)
     }
 
     S.uiReady = true
     await syncWindowHeight(false)
     verifyClipsWindowHeight()
   } catch (e) {
-    showToast('error', 'Initialization error', String(e))
+    console.error(e)
   }
 }

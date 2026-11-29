@@ -54,7 +54,6 @@
   --text: #F4F4F6;
   --muted: #8B8E96;
   --accent: #E4E4E7;
-  --accent-hover: #F4F4F6;
   --danger: #EF4444;
   --danger-hover: rgba(239, 68, 68, 0.14);
   --rail-bg: #22242A;
@@ -770,8 +769,7 @@ button[data-slot='button'][data-disabled] {
   font-size: var(--fs-sm);
 }
 
-.audio-pill [data-slot='slider'],
-.sound-pill [data-slot='slider'] {
+.audio-pill [data-slot='slider'] {
   margin-top: auto;
 }
 
@@ -924,32 +922,7 @@ button[data-slot='button'][data-disabled] {
 
 /* ---- Inputs & selects ---------------------------------------------------- */
 
-.text-input {
-  flex: 1;
-  min-width: 0;
-  height: 34px;
-  padding: 0 10px;
-  border: 1px solid;
-  border-top-color: var(--bevel-inset-top);
-  border-left-color: var(--bevel-inset-left);
-  border-right-color: var(--bevel-inset-right);
-  border-bottom-color: var(--bevel-inset-bottom);
-  border-radius: var(--radius);
-  background: var(--surface-deep);
-  color: var(--text);
-  font-family: inherit;
-  font-size: var(--fs-md);
-  outline: none;
-  user-select: text;
-  -webkit-user-select: text;
-}
-
-.text-input:focus {
-  background: #111216;
-}
-
-.share-input input,
-.share-input .text-input {
+.share-input input {
   height: 28px;
   font-size: var(--fs-md);
 }
@@ -1376,121 +1349,6 @@ ui-menu {
   height: 24px;
   padding: 0 10px;
   font-size: var(--fs-sm);
-}
-
-/* ---- Toasts -------------------------------------------------------------- */
-
-.toast-region {
-  position: absolute;
-  inset-inline-end: 14px;
-  bottom: 12px;
-  z-index: 5;
-  width: min(340px, calc(100% - 28px));
-  height: var(--toast-front-height);
-  max-height: calc(100% - 24px);
-  pointer-events: none;
-}
-
-.toast-region[data-expanded] {
-  height: calc(var(--toast-stack-height) + (var(--toast-count) - 1) * 6px);
-}
-
-[data-slot='toast'] {
-  --y: calc(var(--toast-index) * -6px);
-  position: absolute;
-  inset-inline: 0;
-  bottom: 0;
-  z-index: calc(100 - var(--toast-index));
-  overflow: hidden;
-  height: var(--toast-height);
-  padding: 8px 12px;
-  border-radius: var(--radius);
-  border: 1px solid;
-  border-top-color: var(--bevel-card-top);
-  border-left-color: var(--bevel-card-left);
-  border-right-color: var(--bevel-card-right);
-  border-bottom-color: var(--bevel-card-bottom);
-  background: var(--surface);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
-  font-size: var(--fs-sm);
-  translate: var(--toast-swipe-x, 0px) calc(var(--y) + var(--toast-swipe-y, 0px));
-  scale: calc(1 - var(--toast-index) * 0.05);
-  transition-property: translate, scale, opacity, height;
-  transition-duration: 300ms;
-  user-select: none;
-  pointer-events: auto;
-}
-
-[data-slot='toast']:is([data-type='error'], [data-type='warning']) {
-  border-top-color: rgba(239, 68, 68, 0.40);
-  border-left-color: rgba(239, 68, 68, 0.28);
-}
-
-[data-slot='toast']:not([data-front], [data-expanded]) {
-  height: var(--toast-front-height);
-}
-
-[data-slot='toast'][data-expanded] {
-  --y: calc(-1 * (var(--toast-offset) + var(--toast-index) * 6px));
-  scale: 1;
-}
-
-[data-slot='toast'][data-starting-style] {
-  transition: none;
-}
-
-[data-slot='toast'][data-starting-style][data-front] {
-  --y: 100%;
-}
-
-[data-slot='toast']:is([data-starting-style]:not([data-front]), [data-ending-style]) {
-  opacity: 0;
-}
-
-[data-slot='toast'][data-swiping] {
-  transition: none;
-}
-
-[data-slot='toast-title'] {
-  font-weight: 600;
-  color: var(--text);
-}
-
-[data-slot='toast']:is([data-type='error'], [data-type='warning']) [data-slot='toast-title'] {
-  color: var(--danger);
-}
-
-[data-slot='toast-description'] {
-  color: var(--muted);
-  margin-top: 2px;
-  word-break: break-word;
-}
-
-[data-slot='toast-close'] button {
-  position: absolute;
-  top: 4px;
-  inset-inline-end: 4px;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border: 0;
-  border-radius: 3px;
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-[data-slot='toast-close'] button svg {
-  width: 10px;
-  height: 10px;
-}
-
-[data-slot='toast-close'] button:hover {
-  background: var(--ghost-hover);
-  color: var(--text);
 }
 
 /* ---- Modals -------------------------------------------------------------- */
@@ -2005,10 +1863,6 @@ ui-menu {
   display: none !important;
 }
 
-.is-disabled {
-  opacity: 0.55;
-}
-
 /* Crisp neutral focus ring on every interactive control */
 :where(a, button, input, [data-slot], ui-menu-context-trigger):focus-visible {
   outline: 1px solid var(--ui-ring);
@@ -2030,7 +1884,6 @@ ui-menu {
   [data-slot='switch-thumb'],
   [data-slot='slider-thumb'],
   [data-slot='meter-indicator'],
-  [data-slot='toast'],
   .clip-card,
   .clip-thumb-wrap::after {
     transition: none;

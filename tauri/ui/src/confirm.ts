@@ -1,7 +1,6 @@
 import { createConfirm } from '@ui-sdk/web/alert-dialog'
 import type { UiAlertDialogElement } from '@ui-sdk/web/alert-dialog'
 import { $ } from './state'
-import { showToast } from './toasts'
 
 export interface ConfirmPayload {
   title: string
@@ -60,7 +59,7 @@ export function wireConfirmDialog() {
     if (!payload) return
     const running = payload.run(event)
     ;(event as CustomEvent<{ waitUntil: (p: Promise<unknown>) => void }>).detail.waitUntil(running)
-    running.catch((e) => showToast('error', payload.title, String(e)))
+    running.catch((e) => console.error(e))
   })
 }
 

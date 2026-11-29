@@ -2,12 +2,10 @@ import { invoke } from './tauri'
 import { $, S, isOwnRender } from './state'
 import {
   fmtBytes,
-  fmtCount,
   fmtStorageSize,
   fmtTtl,
   plural,
 } from './format'
-import { showToast } from './toasts'
 import { askConfirm } from './confirm'
 import { isShareConfigured, refreshClips } from './clips'
 import { renderConfig } from './settings'
@@ -228,7 +226,7 @@ export async function refreshR2Stats({ silent = false } = {}) {
   } catch (e) {
     S.r2Stats = null
     S.r2StatsError = String(e)
-    if (!silent) showToast('error', "Couldn't read R2 storage", String(e))
+    if (!silent) console.error(e)
   } finally {
     S.r2StatsLoading = false
     renderR2()
@@ -248,15 +246,8 @@ async function setR2Ttl(ttl: number) {
   try {
     const saved = Number(await invoke<number>('set_r2_ttl', { ttlSeconds: ttl }))
     if (S.r2Stats) S.r2Stats.ttl_seconds = saved
-    showToast(
-      'info',
-      saved === 0 ? 'Auto-delete off' : 'Auto-delete updated',
-      saved === 0
-        ? 'Clips stay in R2 until you delete them.'
-        : `Your clips are deleted from R2 after ${fmtTtl(saved)}.`,
-    )
   } catch (e) {
-    showToast('error', "Couldn't save auto-delete", String(e))
+    console.error(e)
   } finally {
     S.r2TtlSaving = false
     renderR2()
@@ -267,7 +258,7 @@ async function importR2Invite() {
   const input = document.getElementById('inp-r2-invite') as HTMLInputElement | null
   const invite = (input?.value || '').trim()
   if (!invite) {
-    showToast('error', 'Invite code missing', 'Paste the clip-cf: invite code first.')
+    console.error('Invite code missing')
     return
   }
   const btn = $('btn-r2-import') as unknown as HTMLButtonElement & { disabled: boolean }
@@ -281,9 +272,8 @@ async function importR2Invite() {
     renderConfig()
     void refreshR2Stats({ silent: true })
     if (S.clipsLoadedOnce) await refreshClips({ silent: true })
-    showToast('info', 'Friend invite connected', 'New clips are uploaded to the shared R2 bucket.')
   } catch (e) {
-    showToast('error', "Couldn't use invite code", String(e))
+    console.error(e)
   } finally {
     btn.disabled = false
     btn.querySelector('button')!.textContent = 'Connect'
@@ -295,7 +285,7 @@ async function createR2Invite() {
   const labelInp = document.getElementById('inp-r2-friend-label') as HTMLInputElement
   const label = (labelInp?.value || '').trim()
   if (!label) {
-    showToast('error', 'Friend name missing', 'Enter a name for the invite.')
+    console.error('Friend name missing')
     labelInp?.focus()
     return
   }
@@ -304,16 +294,11 @@ async function createR2Invite() {
   S.r2InviteCreating = true
   renderR2()
   try {
-    const friend = await invoke<Friend>('create_r2_invite', { label, quotaBytes })
+    await invoke<Friend>('create_r2_invite', { label, quotaBytes })
     if (labelInp) labelInp.value = ''
-    showToast(
-      'info',
-      'Invite copied',
-      `Send ${friend?.label || label} the invite code — it's on your clipboard.`,
-    )
     await refreshR2Stats({ silent: true })
   } catch (e) {
-    showToast('error', "Couldn't create invite", String(e))
+    console.error(e)
   } finally {
     S.r2InviteCreating = false
     renderR2()
@@ -337,13 +322,7 @@ export function openR2RevokeModal(friend: Friend): Promise<boolean> {
       const deleteClips = Boolean(checkbox?.checked)
       S.r2Revoking = true
       try {
-        const res = await invoke<RevokeResult>('revoke_r2_invite', { id: friend.id, deleteClips })
-        const deleted = Number(res?.deleted_clips || 0)
-        showToast(
-          'info',
-          `Revoked ${friend.label || 'the invite'}`,
-          deleteClips ? `Deleted ${plural(deleted, 'clip', 'clips')} from R2.` : 'Their clips stay in R2.',
-        )
+        await invoke<RevokeResult>('revoke_r2_invite', { id: friend.id, deleteClips })
         await refreshR2Stats({ silent: true })
         if (deleteClips && S.clipsLoadedOnce) await refreshClips({ silent: true })
       } finally {
@@ -385,15 +364,7 @@ export function openR2PurgeModal(scope: 'mine' | 'all'): Promise<boolean> {
     run: async () => {
       S.r2Purging = true
       try {
-        const res = await invoke<PurgeResult>('delete_all_r2_clips', { scope })
-        const deleted = Number(res?.deleted_objects || 0)
-        showToast(
-          'info',
-          deleted === 1 ? 'Deleted 1 object from R2' : `Deleted ${fmtCount(deleted)} objects from R2`,
-          scope === 'all'
-            ? 'Cached share links were cleared; local .mp4 files are untouched.'
-            : 'Your cached share links were cleared; local .mp4 files are untouched.',
-        )
+        await invoke<PurgeResult>('delete_all_r2_clips', { scope })
         await refreshR2Stats({ silent: true })
         if (S.clipsLoadedOnce) await refreshClips({ silent: true })
       } finally {
@@ -414,13 +385,8 @@ async function disconnectR2() {
     resetR2Stats()
     S.renderedStatsKey = null
     renderConfig()
-    showToast(
-      'info',
-      'Disconnected from Cloudflare R2',
-      'Clips in R2 and cached share links were left untouched.',
-    )
   } catch (e) {
-    showToast('error', "Couldn't disconnect", String(e))
+    console.error(e)
   } finally {
     btn.querySelector('button')!.textContent = 'Disconnect'
     renderR2()

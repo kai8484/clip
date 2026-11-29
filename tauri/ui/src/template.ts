@@ -10,15 +10,6 @@ const I = {
   playCard:
     '<svg class="clips-empty-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="2.5" y="4.5" width="19" height="15" rx="2" stroke="currentColor" stroke-width="1.5" /><path d="M10 9L15.5 12L10 15V9Z" fill="currentColor" /></svg>',
   check: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 8.2L6.4 11.5L13 4.8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>',
-  share: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M10.5 3.5H13V6M12.5 3.5L7.5 8.5M6.5 4.5H3.5C2.95 4.5 2.5 4.95 2.5 5.5V12.5C2.5 13.05 2.95 13.5 3.5 13.5H10.5C11.05 13.5 11.5 13.05 11.5 12.5V9.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" /></svg>',
-  link: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6.6 9.4a2.4 2.4 0 0 0 3.4 0l2-2a2.4 2.4 0 0 0-3.4-3.4l-1 1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" /><path d="M9.4 6.6a2.4 2.4 0 0 0-3.4 0l-2 2a2.4 2.4 0 0 0 3.4 3.4l1-1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" /></svg>',
-  file: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M5.5 5.5H13.5V13.5H5.5V5.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" /><path d="M10.5 5.5V2.5H2.5V10.5H5.5" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" /></svg>',
-  reveal:
-    '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M1.5 3.5H6L7.5 5.2H14.5V12.5H1.5V3.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" /></svg>',
-  rename:
-    '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M11.4 2.4L13.6 4.6L5.2 13H3V10.8L11.4 2.4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" /></svg>',
-  trash:
-    '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 4.5H13M6 4.5V3H10V4.5M5 4.5V13H11V4.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" /></svg>',
 }
 
 const TAB_ICONS = (value: string, label: string, icon: string) => `

@@ -122,13 +122,6 @@ struct MicDevice {
 }
 
 #[derive(Clone, Serialize)]
-struct RecorderToast {
-    kind: String,
-    title: String,
-    message: String,
-}
-
-#[derive(Clone, Serialize)]
 struct HotkeyCapturedPayload {
     cancelled: bool,
     vk: Option<u32>,
@@ -1113,17 +1106,6 @@ fn refresh_clips_count(shared: &AppShared) {
     }
 }
 
-fn emit_toast(app: &AppHandle, kind: &str, title: &str, message: &str) {
-    let _ = app.emit(
-        "recorder-event",
-        RecorderToast {
-            kind: kind.to_string(),
-            title: title.to_string(),
-            message: message.to_string(),
-        },
-    );
-}
-
 fn apply_config(
     shared: &AppShared,
     app: &AppHandle,
@@ -1396,18 +1378,7 @@ fn spawn_hotkey_thread(shared: AppShared, app: AppHandle) -> u32 {
                 (st.cfg.clone(), st.running, st.hotkeys_suspended)
             };
             if !suspended {
-                let failed = register_hotkeys(&cfg, running);
-                if !failed.is_empty() {
-                    emit_toast(
-                        &app,
-                        "warn",
-                        "Hotkey in use",
-                        &format!(
-                            "Another program is using {}. Choose a different one in Settings.",
-                            failed.join(", ")
-                        ),
-                    );
-                }
+                let _ = register_hotkeys(&cfg, running);
             }
 
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1429,18 +1400,7 @@ fn spawn_hotkey_thread(shared: AppShared, app: AppHandle) -> u32 {
                             (st.cfg.clone(), st.running, st.hotkeys_suspended)
                         };
                         if !suspended {
-                            let failed = register_hotkeys(&cfg, running);
-                            if !failed.is_empty() {
-                                emit_toast(
-                                    &app,
-                                    "warn",
-                                    "Hotkey in use",
-                                    &format!(
-                                        "Another program is using {}. Choose a different one in Settings.",
-                                        failed.join(", ")
-                                    ),
-                                );
-                            }
+                            let _ = register_hotkeys(&cfg, running);
                         }
                     }
                     WM_HOTKEY_SUSPEND => {
@@ -1451,18 +1411,7 @@ fn spawn_hotkey_thread(shared: AppShared, app: AppHandle) -> u32 {
                                 let st = shared.0.lock().unwrap();
                                 (st.cfg.clone(), st.running)
                             };
-                            let failed = register_hotkeys(&cfg, running);
-                            if !failed.is_empty() {
-                                emit_toast(
-                                    &app,
-                                    "warn",
-                                    "Hotkey in use",
-                                    &format!(
-                                        "Another program is using {}. Choose a different one in Settings.",
-                                        failed.join(", ")
-                                    ),
-                                );
-                            }
+                            let _ = register_hotkeys(&cfg, running);
                         }
                     }
                     _ => {}
@@ -1497,11 +1446,6 @@ fn spawn_event_thread(shared: AppShared, app: AppHandle, ev_rx: mpsc::Receiver<E
                         emit_state(&app, &shared);
                     }
                     Event::Saved(path) => {
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| path.display().to_string());
-                        emit_toast(&app, "info", "Clip saved", &name);
                         refresh_clips_count(&shared);
                         emit_state(&app, &shared);
                         let _ = app.emit("clips-changed", ());
@@ -1516,42 +1460,28 @@ fn spawn_event_thread(shared: AppShared, app: AppHandle, ev_rx: mpsc::Receiver<E
                             let _ = std::thread::Builder::new()
                                 .name("clip-autoupload".into())
                                 .spawn(move || match upload_or_get_clip(&share, &clip_path) {
-                                    Ok((res, already_uploaded)) => {
+                                    Ok(_) => {
                                         let _ = app.emit("clips-changed", ());
-                                        if !already_uploaded {
-                                            emit_toast(&app, "info", "Clip uploaded", &res.url);
-                                        }
                                     }
                                     Err(e) => {
                                         log(&format!(
                                             "auto-upload failed for {}: {e}",
                                             clip_path.display()
                                         ));
-                                        emit_toast(&app, "warn", "Auto-upload failed", &e);
                                     }
                                 });
                         }
                     }
                     Event::SaveFailed(e) => {
-                        emit_toast(&app, "error", "Couldn't save the clip", &e);
+                        log(&format!("save failed: {e}"));
                     }
                     Event::Error(e) => {
-                        let is_new = {
+                        {
                             let mut st = shared.0.lock().unwrap();
-                            let new = st.error.is_none();
-                            st.error = Some(e.clone());
+                            st.error = Some(e);
                             sync_tray_locked(&st);
-                            new
-                        };
-                        emit_state(&app, &shared);
-                        if is_new {
-                            emit_toast(
-                                &app,
-                                "error",
-                                "clip can't record",
-                                &format!("{e}. Retrying automatically."),
-                            );
                         }
+                        emit_state(&app, &shared);
                     }
                 }
             }
@@ -1771,11 +1701,6 @@ async fn recorder_state(state: State<'_, AppShared>) -> Result<RecorderState, St
 }
 
 #[tauri::command]
-fn toggle_recording(app: AppHandle, state: State<'_, AppShared>) -> RecorderState {
-    perform_toggle_recording(&state, &app, false)
-}
-
-#[tauri::command]
 fn start_recorder(app: AppHandle, state: State<'_, AppShared>) -> Result<RecorderState, String> {
     let mut cfg = {
         let st = state.0.lock().unwrap();
@@ -1804,16 +1729,12 @@ fn pause_resume(app: AppHandle, state: State<'_, AppShared>) -> Result<RecorderS
 }
 
 #[tauri::command]
-fn open_folder(state: State<'_, AppShared>, target: Option<String>) {
+fn open_folder(state: State<'_, AppShared>) {
     if state.0.lock().unwrap().needs_setup {
         return;
     }
-    if target.as_deref() == Some("data") {
-        open_explorer(&app_dir());
-    } else {
-        let dir = state.0.lock().unwrap().cfg.output_dir.clone();
-        open_explorer(&dir);
-    }
+    let dir = state.0.lock().unwrap().cfg.output_dir.clone();
+    open_explorer(&dir);
 }
 
 #[tauri::command]
@@ -1886,17 +1807,6 @@ async fn set_mic_device(
 fn test_sound(state: State<'_, AppShared>, volume: Option<u32>) {
     let vol = volume.unwrap_or_else(|| state.0.lock().unwrap().cfg.sound_volume);
     sound::play_saved(vol);
-}
-
-#[tauri::command]
-async fn get_clips_count(state: State<'_, AppShared>) -> Result<usize, String> {
-    let shared = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        refresh_clips_count(&shared);
-        shared.0.lock().unwrap().clips_count
-    })
-    .await
-    .map_err(|e| format!("Count task failed: {e}"))
 }
 
 #[tauri::command]
@@ -2574,13 +2484,6 @@ async fn install_app(
         emit_config_and_state(&app, &shared);
         // The setup path skipped the updater (nothing was installed yet); start it now.
         spawn_update_checker(app.clone(), shared.clone());
-        let key = hotkey_name(cfg.hotkey_vk, cfg.hotkey_mods);
-        emit_toast(
-            &app,
-            "info",
-            "clip installed",
-            &format!("Ready in {install_dir}. Press {key} to save a clip."),
-        );
         return Ok(InstallResponse { relaunched: false, install_dir });
     }
 
@@ -3123,23 +3026,6 @@ fn main() {
                 }
             }
 
-            if launched_installed && !needs_setup {
-                let key = hotkey_name(cfg.hotkey_vk, cfg.hotkey_mods);
-                emit_toast(
-                    &handle,
-                    "info",
-                    "clip installed",
-                    &format!("Ready in {}. Press {key} to save a clip.", exe_dir().display()),
-                );
-            }
-            if launched_updated && !needs_setup {
-                emit_toast(
-                    &handle,
-                    "info",
-                    "clip updated",
-                    &format!("Now running v{}.", env!("CARGO_PKG_VERSION")),
-                );
-            }
             if !needs_setup {
                 std::thread::spawn(prune_thumb_cache);
                 // First check ~15 s after launch, then every 6 hours until shutdown.
@@ -3160,7 +3046,6 @@ fn main() {
             create_r2_invite,
             revoke_r2_invite,
             recorder_state,
-            toggle_recording,
             start_recorder,
             pause_resume,
             open_folder,
@@ -3168,7 +3053,6 @@ fn main() {
             list_mics,
             set_mic_device,
             test_sound,
-            get_clips_count,
             list_clips,
             get_clip_preview,
             rename_clip,

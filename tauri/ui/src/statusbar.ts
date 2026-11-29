@@ -2,7 +2,6 @@ import { invoke } from './tauri'
 import { $, S, isOwnRender } from './state'
 import { fmtCount, fmtSecs } from './format'
 import { renderHotkey } from './settings'
-import { showToast } from './toasts'
 import type { RecorderState } from './types'
 
 export function renderState() {
@@ -78,7 +77,7 @@ export function wireStatusbar() {
         (S.cfg as unknown as { enabled?: boolean }).enabled = S.recState.enabled
       }
     } catch (err) {
-      showToastError(err)
+      console.error(err)
     } finally {
       togglingPause = false
     }
@@ -88,12 +87,8 @@ export function wireStatusbar() {
     try {
       S.recState = await invoke<RecorderState>('start_recorder')
     } catch (err) {
-      showToastError(err)
+      console.error(err)
     }
     renderState()
   })
-}
-
-function showToastError(err: unknown) {
-  showToast('error', 'Recorder error', String(err))
 }

@@ -1,7 +1,6 @@
 import { invoke } from './tauri'
 import { $, S } from './state'
 import { fmtBytes, fmtCount } from './format'
-import { showToast } from './toasts'
 import { askConfirm } from './confirm'
 import {
   dropPreviewForPath,
@@ -109,17 +108,6 @@ export function openDeleteModal(paths: string[]) {
         S.selectionAnchorIdx = null
       }
       await refreshClips({ silent: true })
-      if (res.failed && res.failed.length > 0) {
-        const first = res.failed[0]
-        showToast('error', `Couldn't delete ${res.failed.length} clip(s)`, `${first.name}: ${first.error}`)
-      } else if (deletedSet.size > 0) {
-        showToast(
-          'info',
-          deletedSet.size === 1
-            ? 'Clip moved to Recycle Bin'
-            : `${fmtCount(deletedSet.size)} clips moved to Recycle Bin`,
-        )
-      }
     },
   })
 }

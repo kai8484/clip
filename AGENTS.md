@@ -8,9 +8,9 @@ This file defines the UI/UX and visual design principles for `clip` across its T
 
 ## 1. Visual Language & Palette
 
-### Desktop App (`tauri/ui/style.css`)
+### Desktop App (`tauri/ui/src/style.css`)
 - **Monochrome dark-neutral system**: Keep the desktop app calm, utilitarian, and distraction-free. Do not introduce saturated brand accents into settings or gallery chrome.
-- **Core tokens** (`:root` in `tauri/ui/style.css`):
+- **Core tokens** (`:root` in `tauri/ui/src/style.css`):
   - Canvas / window background: `#131314` (`--bg`)
   - Cards, bars, modals, toasts, context menus: `#1b1b1b` (`--surface`, `--glass-panel`, `--glass-bar`, `--glass-status`)
   - Interactive controls (buttons, keycaps, segmented options, selects): `#262628` (`--control`), hover `#303033` (`--control-hover`), ghost hover `#242426` (`--ghost-hover`), slider rail `#2E2E30` (`--rail-bg`)
@@ -33,7 +33,7 @@ This file defines the UI/UX and visual design principles for `clip` across its T
 
 ## 2. Typography & Readability
 
-- **Font stack**: Self-hosted `'Google Sans'` variable WOFF2 (`tauri/ui/fonts/`), falling back to `'Segoe UI', system-ui, -apple-system, sans-serif`. Never fetch fonts from external CDNs (blocked by CSP).
+- **Font stack**: Self-hosted `'Google Sans'` variable WOFF2 (`tauri/ui/public/fonts/`), falling back to `'Segoe UI', system-ui, -apple-system, sans-serif`. Never fetch fonts from external CDNs (blocked by CSP).
 - **Type scale**:
   - `--fs-head: 17px` — modal titles
   - `--fs-title: 15px` — empty-state headings, keycaps
@@ -48,7 +48,7 @@ This file defines the UI/UX and visual design principles for `clip` across its T
 ## 3. Layout, Density & Window Behavior
 
 - **Fixed-width, content-fitted frameless window**:
-  - Window width is fixed at `880px` (`tauri/tauri.conf.json`, `resizable: false`, `maximizable: false`) with custom `46px` titlebar, `30px` contextual `#clips-toolbar` (Clips tab only), and `32px` `.status-bar`.
+  - Window width is fixed at `880px` (`tauri/src/main.rs` sets the `880px` width, `resizable: false`, and `maximizable: false`; `tauri/tauri.conf.json` has `"windows": []`) with custom `46px` titlebar, `30px` contextual `#clips-toolbar` (Clips tab only), and `32px` `.status-bar`.
   - Height automatically fits the active view via `syncWindowHeight()` → `fit_window_height` (`tauri/src/main.rs`). Clips caps at `621px` (two rows of 3 cards) and hides its scrollbar (`.is-clips-tab`) so the scrollbar never overlaps cards.
   - Any UI addition that changes page height (new cards, conditional rows, expandable panels) must trigger `syncWindowHeight` and remain measurable by `measureTargetWindowHeight()`.
 - **Pill-row & pill-grid architecture**:

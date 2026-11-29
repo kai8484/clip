@@ -1,7 +1,6 @@
 import { invoke } from './tauri'
 import { $, S } from './state'
 import { fmtBytes, fmtCount, fmtDurationMs, fmtShortDate } from './format'
-import { showToast } from './toasts'
 import { openDeleteModal, openRenameModal } from './modals'
 import type { Clip, ClipPreview, ShareResult } from './types'
 
@@ -660,7 +659,7 @@ export async function refreshClips({ silent = false } = {}) {
       renderClipsGallery()
     }
   } catch (e) {
-    if (!silent) showToast('error', "Couldn't load clips", String(e))
+    if (!silent) console.error(e)
   }
 }
 
@@ -668,7 +667,7 @@ export async function revealClipInExplorer(path: string) {
   try {
     await invoke('reveal_clip', { path })
   } catch (e) {
-    showToast('error', "Couldn't open File Explorer", String(e))
+    console.error(e)
   }
 }
 
@@ -704,9 +703,8 @@ export async function copyClipFile(clip: Clip) {
   if (!clip) return
   try {
     await invoke('copy_clip_file', { path: clip.path })
-    showToast('info', 'File copied', clip.display_name || clip.file_name || '')
   } catch (e) {
-    showToast('error', "Couldn't copy file", String(e))
+    console.error(e)
   }
 }
 
@@ -722,17 +720,14 @@ export async function shareClip(clip: Clip) {
   if (needsUpload) setClipShareState(clip.path, { uploading: true })
   try {
     const res = await invoke<ShareResult>('share_clip', { path: clip.path })
-    let copied = Boolean(res.copied)
-    if (!copied && res.url && navigator.clipboard?.writeText) {
+    if (!res.copied && res.url && navigator.clipboard?.writeText) {
       try {
         await navigator.clipboard.writeText(res.url)
-        copied = true
       } catch {}
     }
-    showToast('info', copied ? 'Link copied' : 'Clip uploaded', res.url || '')
     if (res.url) setClipShareState(clip.path, { uploadedUrl: res.url })
   } catch (e) {
-    showToast('error', "Couldn't share clip", String(e))
+    console.error(e)
   } finally {
     if (needsUpload) setClipShareState(clip.path, { uploading: false })
   }

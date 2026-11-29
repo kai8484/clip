@@ -62,7 +62,3 @@ export function isOwnRender(details: { reason?: string; source?: string }): bool
 export function q<T extends Element = Element>(selector: string): T | null {
   return document.querySelector<T>(selector)
 }
-
-export function qa<T extends Element = Element>(selector: string): T[] {
-  return Array.from(document.querySelectorAll<T>(selector))
-}

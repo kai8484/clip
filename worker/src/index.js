@@ -57,18 +57,9 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    if (request.method === "GET" && path === "/") {
-      return new Response("clip share worker", {
-        status: 200,
-        headers: withSecurityHeaders(
-          new Headers({ "Content-Type": "text/plain; charset=utf-8" }),
-        ),
-      });
-    }
-
     if (path.startsWith("/upload/")) {
-      if (request.method !== "PUT" && request.method !== "POST") {
-        return json({ error: "Method not allowed" }, 405, { Allow: "PUT, POST" });
+      if (request.method !== "PUT") {
+        return json({ error: "Method not allowed" }, 405, { Allow: "PUT" });
       }
       return handleUpload(request, env, url, path.slice("/upload/".length));
     }
@@ -261,7 +252,6 @@ async function handleUpload(request, env, url, rawName) {
     return json({
       ok: true,
       id: slug,
-      thumbUrl: `${url.origin}/${slug}.png`,
     });
   }
 

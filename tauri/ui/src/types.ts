@@ -98,11 +98,6 @@ export interface SetupState {
   default_install_dir: string
 }
 
-export interface InstallResult {
-  install_dir: string
-  relaunched?: boolean
-}
-
 export type UpdatePhase =
   | 'idle'
   | 'checking'
@@ -119,10 +114,6 @@ export interface UpdateStatus {
   error?: string | null
 }
 
-export interface FolderPickResult {
-  output_dir: string
-}
-
 export interface RevokeResult {
   deleted_clips?: number
 }
@@ -130,5 +121,3 @@ export interface RevokeResult {
 export interface PurgeResult {
   deleted_objects?: number
 }
-
-export type ToastKind = 'info' | 'warn' | 'error'

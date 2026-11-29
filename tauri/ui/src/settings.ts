@@ -1,7 +1,6 @@
 import { invoke } from './tauri'
 import { $, S, isOwnRender } from './state'
 import { fmtSecs } from './format'
-import { showToast } from './toasts'
 import { openQuitConfirm } from './modals'
 import { ensureMicsLoaded, renderMicList, loadMics } from './mics'
 import {
@@ -37,7 +36,7 @@ export function commitConfigNow(): Promise<void> {
         if (configEpoch === epoch) S.cfg = saved
       })
       .catch((e) => {
-        showToast('error', 'Save failed', String(e))
+        console.error(e)
       })
       .finally(() => {
         committingCount = Math.max(0, committingCount - 1)
@@ -281,7 +280,7 @@ export function wireSettings() {
         }
       }
     } catch (e) {
-      showToast('error', 'Folder error', String(e))
+      console.error(e)
     }
   })
 
@@ -292,7 +291,7 @@ export function wireSettings() {
     try {
       S.cfg = await invoke<ClipConfig>('set_mic_device', { deviceId: value ?? '' })
     } catch (err) {
-      showToast('error', "Couldn't set input device", String(err))
+      console.error(err)
     }
     renderConfig()
   })
@@ -339,9 +338,8 @@ export function wireSettings() {
         resetR2Stats()
         refreshR2Stats({ silent: true })
       }
-      showToast('info', key ? 'Upload key saved' : 'Upload key cleared')
     } catch (e) {
-      showToast('error', "Couldn't save upload key", String(e))
+      console.error(e)
     }
   }
 

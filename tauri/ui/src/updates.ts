@@ -1,6 +1,5 @@
 import { invoke } from './tauri'
 import { $, S } from './state'
-import { showToast } from './toasts'
 import type { UpdateStatus } from './types'
 
 export function updatePhase(): UpdateStatus['phase'] {
@@ -88,7 +87,7 @@ export async function startUpdateDownload() {
     S.updateBusy = false
     S.updateStatus = { ...(S.updateStatus || {}), phase: 'error', error: String(e) }
     renderUpdateUI()
-    showToast('error', "Couldn't install the update", String(e))
+    console.error(e)
   }
 }
 

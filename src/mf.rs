@@ -2,7 +2,6 @@
 //! recorded by the recorder and mixed and compressed to AAC on save.
 
 use anyhow::Result;
-use windows::Win32::Media::Audio::{WAVEFORMATEX, WAVE_FORMAT_PCM};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
@@ -12,17 +11,6 @@ pub const RATE: i64 = 48_000;
 pub const FRAME_BYTES: usize = 4;
 /// AAC bitrate for saved clips and exports: 192 kbps.
 const AAC_BYTES_PER_SECOND: u32 = 24_000;
-
-/// WASAPI audio format (Windows converts device formats into this).
-pub const WAVE_FORMAT: WAVEFORMATEX = WAVEFORMATEX {
-    wFormatTag: WAVE_FORMAT_PCM as u16,
-    nChannels: 2,
-    nSamplesPerSec: RATE as u32,
-    nAvgBytesPerSec: RATE as u32 * FRAME_BYTES as u32,
-    nBlockAlign: FRAME_BYTES as u16,
-    wBitsPerSample: 16,
-    cbSize: 0,
-};
 
 /// Number of audio frames that fit in `t` (100 ns units).
 pub const fn frames_at(t: i64) -> i64 {
@@ -102,18 +90,3 @@ pub unsafe fn sample(data: &[u8], time: i64, dur: i64) -> Result<IMFSample> {
     Ok(s)
 }
 
-/// Creates a PCM sample starting at `time` (duration derived from byte length).
-pub unsafe fn pcm_sample(pcm: &[u8], time: i64) -> Result<IMFSample> {
-    sample(pcm, time, time_of((pcm.len() / FRAME_BYTES) as i64))
-}
-
-/// Copies the bytes out of a Media Foundation sample.
-pub unsafe fn sample_bytes(s: &IMFSample) -> Result<Vec<u8>> {
-    let b = s.ConvertToContiguousBuffer()?;
-    let mut p = std::ptr::null_mut();
-    let mut len = 0u32;
-    b.Lock(&mut p, None, Some(&mut len))?;
-    let v = std::slice::from_raw_parts(p, len as usize).to_vec();
-    b.Unlock()?;
-    Ok(v)
-}

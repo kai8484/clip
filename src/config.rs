@@ -251,10 +251,6 @@ pub fn save_to(dir: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
     std::fs::rename(&tmp, dir.join("config.json"))
 }
 
-pub fn config_mtime() -> Option<std::time::SystemTime> {
-    std::fs::metadata(config_path()).and_then(|m| m.modified()).ok()
-}
-
 fn default_output_dir() -> PathBuf {
     // Store clips next to the executable so the directory stays self-contained.
     exe_dir().join("clips")
