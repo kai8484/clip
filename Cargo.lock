@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "clip"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "serde",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "clip-tauri"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "clip",
  "png 0.17.16",

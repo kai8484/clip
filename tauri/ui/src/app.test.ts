@@ -121,7 +121,7 @@ async function defaultInvoke(cmd: string, args?: Record<string, unknown>): Promi
     case 'list_clips':
       return M.clips.map((c) => ({ ...c }))
     case 'get_update_status':
-      return { phase: 'up_to_date', current_version: '0.1.10' }
+      return { phase: 'up_to_date', current_version: '0.1.11' }
     case 'list_mics':
       return [{ id: 'mic-1', name: 'Test Microphone' }]
     case 'set_mic_device':
