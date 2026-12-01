@@ -206,6 +206,16 @@ struct SetupState {
     current_exe_dir: String,
 }
 
+/// Placement of the `main` window plus the last fitted content height, persisted in
+/// `data\window.json` so the window reopens where it was closed and is pre-sized before it is
+/// ever shown.
+#[derive(Default, Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+struct WindowGeometry {
+    x: Option<i32>,
+    y: Option<i32>,
+    clips_height: Option<f64>,
+}
+
 struct CoreState {
     cfg: Config,
     running: bool,
@@ -231,6 +241,10 @@ struct CoreState {
     menu_save: Option<MenuItem<tauri::Wry>>,
     ev_tx: mpsc::Sender<Event>,
     height_anim_id: u64,
+    /// Saved placement of `main`, kept in memory so a rebuilt window reopens in place.
+    window_geo: WindowGeometry,
+    /// The frontend finished its first fit, or the safety fallback already showed the window.
+    window_revealed: bool,
     /// First run: no `data\config.json` yet, so nothing may be written before the user installs.
     needs_setup: bool,
     /// Raw `Local\clip.Main` mutex handle, released before handing off to the installed copy.
@@ -1228,16 +1242,87 @@ fn configure_main_window(win: &tauri::WebviewWindow) {
     }
 }
 
+fn window_state_path() -> PathBuf {
+    clip::log::app_dir().join("window.json")
+}
+
+fn load_window_geo() -> WindowGeometry {
+    std::fs::read_to_string(window_state_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default()
+}
+
+/// Atomic write (temp file + rename, like `clip::config::save_to`). Losing the saved placement is
+/// never fatal, so failures are ignored. Callers skip it while `needs_setup` is true.
+fn save_window_geo(geo: WindowGeometry) {
+    let path = window_state_path();
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let tmp = dir.join("window.json.tmp");
+    let Ok(json) = serde_json::to_string_pretty(&geo) else { return };
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// True when the window rect still overlaps some monitor's work area by at least 80x40 physical
+/// px, i.e. the saved position is reachable instead of on a monitor that is no longer attached.
+fn position_fits_monitors(app: &AppHandle, x: i32, y: i32, w_px: i32, h_px: i32) -> bool {
+    let Ok(monitors) = app.available_monitors() else { return false };
+    monitors.iter().any(|m| {
+        let wa = m.work_area();
+        let (mx, my) = (wa.position.x, wa.position.y);
+        let (mw, mh) = (wa.size.width as i32, wa.size.height as i32);
+        let overlap_w = (x + w_px).min(mx + mw) - x.max(mx);
+        let overlap_h = (y + h_px).min(my + mh) - y.max(my);
+        overlap_w >= 80 && overlap_h >= 40
+    })
+}
+
+/// Remembers where `main` sits, ignoring minimized/maximized states and Windows' off-screen
+/// parked coordinates.
+fn capture_main_window_pos(win: &tauri::WebviewWindow, shared: &AppShared) {
+    if win.is_minimized().unwrap_or(false)
+        || win.is_maximized().unwrap_or(false)
+        || !win.is_visible().unwrap_or(false)
+    {
+        return;
+    }
+    let Ok(pos) = win.outer_position() else { return };
+    if pos.x <= -10000 || pos.y <= -10000 {
+        return;
+    }
+    let mut st = shared.0.lock().unwrap();
+    st.window_geo.x = Some(pos.x);
+    st.window_geo.y = Some(pos.y);
+}
+
 /// Builds the `main` webview on demand. Tray-only launches never call this, so no WebView2
 /// process tree, GPU compositor or background DOM refresh exists until the UI is opened.
 fn create_main_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    let shared = app.state::<AppShared>().inner().clone();
+    let geo = {
+        let mut st = shared.0.lock().unwrap();
+        st.window_revealed = false;
+        st.window_geo
+    };
+    // Pre-size to the last fitted height so the first frame already matches the content: the
+    // window is built hidden, so nothing is ever seen at the wrong size.
+    let init_h = geo
+        .clips_height
+        .filter(|h| h.is_finite())
+        .unwrap_or(593.0)
+        .clamp(280.0, 621.0);
     let win = tauri::WebviewWindowBuilder::new(
         app,
         "main",
         tauri::WebviewUrl::App("index.html".into()),
     )
     .title("clip")
-    .inner_size(880.0, 453.0)
+    .inner_size(880.0, init_h)
     .min_inner_size(760.0, 240.0)
     .resizable(false)
     .maximizable(false)
@@ -1246,9 +1331,38 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
     .theme(Some(tauri::Theme::Dark))
     .visible(false)
     .build()?;
+
+    if let (Some(x), Some(y)) = (geo.x, geo.y) {
+        let (w_px, h_px) = win
+            .outer_size()
+            .map(|s| (s.width as i32, s.height as i32))
+            .unwrap_or((880, init_h as i32));
+        if position_fits_monitors(app, x, y, w_px, h_px) {
+            let _ = win
+                .set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
+        }
+    }
     configure_main_window(&win);
-    let _ = win.show();
-    let _ = win.set_focus();
+
+    // Nothing in here shows the window: the frontend reveals it once its first fit is applied.
+    // This only prevents an invisible window if that never happens.
+    let reveal_handle = app.clone();
+    let fallback_handle = app.clone();
+    let fallback_shared = shared.clone();
+    let _ = std::thread::Builder::new()
+        .name("clip-reveal".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            let _ = fallback_handle.run_on_main_thread(move || {
+                if fallback_shared.0.lock().unwrap().window_revealed {
+                    return;
+                }
+                if let Some(w) = reveal_handle.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            });
+        });
     Ok(win)
 }
 
@@ -1312,6 +1426,14 @@ fn begin_exit(shared: &AppShared) {
 
 fn shutdown_app(shared: &AppShared, app: &AppHandle) {
     begin_exit(shared);
+    // Save the placement while the window still exists.
+    if !is_setup_pending(shared) {
+        if let Some(main_win) = app.get_webview_window("main") {
+            capture_main_window_pos(&main_win, shared);
+        }
+        let geo = shared.0.lock().unwrap().window_geo;
+        save_window_geo(geo);
+    }
     let (old_rec, hotkey_tid, cancel_flag) = {
         let mut st = shared.0.lock().unwrap();
         st.running = false;
@@ -2279,7 +2401,8 @@ async fn fit_window_height(
     app: AppHandle,
     state: State<'_, AppShared>,
     height: f64,
-    animate: bool,
+    mut animate: bool,
+    remember_height: Option<bool>,
 ) -> Result<(), String> {
     if !height.is_finite() || height <= 0.0 {
         return Ok(());
@@ -2289,6 +2412,16 @@ async fn fit_window_height(
     };
     if win.is_maximized().unwrap_or(false) {
         return Ok(());
+    }
+
+    if remember_height == Some(true) {
+        state.0.lock().unwrap().window_geo.clips_height = Some(height);
+    }
+
+    // While the window is still hidden (first open) the fit must be one instant step: animating
+    // would run a DwmFlush loop for frames nobody can see and leave the reveal a frame late.
+    if !win.is_visible().unwrap_or(true) {
+        animate = false;
     }
 
     let scale = win.scale_factor().unwrap_or(1.0);
@@ -2390,6 +2523,18 @@ async fn fit_window_height(
 #[tauri::command]
 fn quit_app(app: AppHandle, state: State<'_, AppShared>) {
     shutdown_app(&state, &app);
+}
+
+/// Called by the frontend once its first layout and height fit are done: only now is the window
+/// allowed to appear, already at the right size and position.
+#[tauri::command]
+fn reveal_main_window(app: AppHandle, state: State<'_, AppShared>) {
+    state.0.lock().unwrap().window_revealed = true;
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
 }
 
 fn is_setup_pending(shared: &AppShared) -> bool {
@@ -2876,6 +3021,8 @@ fn main() {
         menu_save: None,
         ev_tx,
         height_anim_id: 0,
+        window_geo: if needs_setup { WindowGeometry::default() } else { load_window_geo() },
+        window_revealed: false,
         needs_setup,
         instance_mutex: Some(instance_mutex),
         exiting: Arc::new(AtomicBool::new(false)),
@@ -2898,14 +3045,37 @@ fn main() {
             });
         })
         .on_window_event(move |window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                if is_setup_pending(&window_shared) {
-                    // No install yet: nothing runs in the tray, so closing must exit cleanly.
-                    api.prevent_close();
-                    shutdown_app(&window_shared, window.app_handle());
+            match event {
+                WindowEvent::Moved(pos) => {
+                    // Windows parks hidden windows far off-screen; only real placements count.
+                    if window.label() == "main"
+                        && !window.is_minimized().unwrap_or(false)
+                        && !window.is_maximized().unwrap_or(false)
+                        && window.is_visible().unwrap_or(false)
+                        && pos.x > -10000
+                        && pos.y > -10000
+                    {
+                        let mut st = window_shared.0.lock().unwrap();
+                        st.window_geo.x = Some(pos.x);
+                        st.window_geo.y = Some(pos.y);
+                    }
                 }
-                // Otherwise the close proceeds: the webview is destroyed and the tray (which
-                // still records) keeps the process alive until the window is opened again.
+                WindowEvent::CloseRequested { api, .. } => {
+                    if is_setup_pending(&window_shared) {
+                        // No install yet: nothing runs in the tray, so closing must exit cleanly.
+                        api.prevent_close();
+                        shutdown_app(&window_shared, window.app_handle());
+                    } else {
+                        // Otherwise the close proceeds: the webview is destroyed and the tray
+                        // (which still records) keeps the process alive until reopened.
+                        if let Some(main_win) = window.app_handle().get_webview_window("main") {
+                            capture_main_window_pos(&main_win, &window_shared);
+                        }
+                        let geo = window_shared.0.lock().unwrap().window_geo;
+                        save_window_geo(geo);
+                    }
+                }
+                _ => {}
             }
         })
         .setup(move |app| {
@@ -3064,6 +3234,7 @@ fn main() {
             begin_hotkey_capture,
             cancel_hotkey_capture,
             fit_window_height,
+            reveal_main_window,
             quit_app,
             get_setup_state,
             pick_install_folder,

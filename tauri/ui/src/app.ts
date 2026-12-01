@@ -33,6 +33,18 @@ import type {
   UpdateStatus,
 } from './types'
 
+const nextPaint = () =>
+  new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
+
+// The window is created hidden and only revealed once the first fit settled. Every fit before
+// that point must be instant: animating a window nobody can see only causes visible jitter.
+let windowRevealed = false
+
+async function revealMainWindow() {
+  windowRevealed = true
+  await invoke('reveal_main_window').catch(() => {})
+}
+
 function measureTargetWindowHeight(): number | null {
   const shell = q('.app-shell')
   const titlebar = q('.titlebar')
@@ -63,6 +75,7 @@ function measureTargetWindowHeight(): number | null {
 
 async function syncWindowHeight(animate?: boolean) {
   if (!S.uiReady) return
+  const animateNow = Boolean(animate) && windowRevealed
   // Until the first list_clips resolves the Clips page is still empty, so fitting it would
   // shrink the window to the empty-state height right before the gallery arrives.
   if (S.activeTab === 'clips' && !S.clipsLoadedOnce && !installWizardOpen()) return
@@ -76,9 +89,14 @@ async function syncWindowHeight(animate?: boolean) {
   S.activeFitHeight = targetHeight
   const token = ++S.resizeToken
   const contentScroll = q('.content-scroll')
-  if (animate && contentScroll) contentScroll.classList.add('is-animating-height')
+  if (animateNow && contentScroll) contentScroll.classList.add('is-animating-height')
   try {
-    await invoke('fit_window_height', { height: targetHeight, animate: Boolean(animate) })
+    await invoke('fit_window_height', {
+      height: targetHeight,
+      animate: animateNow,
+      // Startup fits happen while the window is still hidden, so they must not be persisted.
+      rememberHeight: S.activeTab === 'clips' && !installWizardOpen(),
+    })
   } catch {
   } finally {
     if (token === S.resizeToken) {
@@ -380,10 +398,15 @@ function openInstallWizard(state: SetupState | null) {
   // The pill must never sit over the wizard.
   renderUpdateUI()
   requestAnimationFrame(() => {
-    void syncWindowHeight(false)
-    const inp = document.getElementById('inp-install-dir') as HTMLInputElement
-    inp.focus()
-    inp.select()
+    void (async () => {
+      // Settle the wizard height instantly while the window is still hidden, then reveal.
+      await nextPaint()
+      await syncWindowHeight(false)
+      await revealMainWindow()
+      const inp = document.getElementById('inp-install-dir') as HTMLInputElement
+      inp.focus()
+      inp.select()
+    })()
   })
 }
 
@@ -480,6 +503,7 @@ function wireInstallWizard() {
 }
 
 export async function init() {
+  windowRevealed = false
   bindEvents()
   wireSettings()
   wireStatusbar()
@@ -535,7 +559,11 @@ export async function init() {
 
     S.uiReady = true
     await syncWindowHeight(false)
-    verifyClipsWindowHeight()
+    // Re-verify after layout while the window is still hidden; an animated fit here would
+    // jitter a window the user cannot even see yet.
+    await nextPaint()
+    await syncWindowHeight(false)
+    await revealMainWindow()
   } catch (e) {
     console.error(e)
   }

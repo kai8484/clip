@@ -212,6 +212,18 @@ test('initial load lists clips, renders the gallery and reads recorder state', a
   expect(document.getElementById('status-text')!.textContent).toBe('Recording')
 })
 
+test('startup sizes hidden window before revealing without animated jitter', async () => {
+  await boot()
+  const heightCalls = invoke.mock.calls.filter(([cmd]) => cmd === 'fit_window_height')
+  expect(heightCalls.length).toBeGreaterThan(0)
+  expect(heightCalls[0][1]).toMatchObject({ animate: false, rememberHeight: true })
+  expect(heightCalls.some(([, args]) => (args as { animate?: boolean }).animate === true)).toBe(false)
+  const revealIndex = invoke.mock.calls.findIndex(([cmd]) => cmd === 'reveal_main_window')
+  expect(revealIndex).toBeGreaterThan(-1)
+  const lastHeightIndex = invoke.mock.calls.map(([cmd]) => cmd).lastIndexOf('fit_window_height')
+  expect(revealIndex).toBe(lastHeightIndex + 1)
+})
+
 test('changing a setting through the agent commits set_config', async () => {
   await boot()
   switchTab('settings')
