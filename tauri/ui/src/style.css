@@ -623,7 +623,7 @@ button[data-slot='button'][data-disabled] {
   background: linear-gradient(to top, #141519 0%, #1C1E23 55%, #262930 100%);
   color: var(--text);
   font-family: inherit;
-  font-size: var(--fs-title);
+  font-size: var(--fs-md);
   font-weight: 600;
   cursor: pointer;
   box-shadow: var(--shadow-control);
