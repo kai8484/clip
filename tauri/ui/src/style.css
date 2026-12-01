@@ -1878,9 +1878,9 @@ ui-menu {
   min-width: 0;
 }
 
-/* Every box is exactly 46px tall and centres its content vertically */
+/* Every box is at least 46px tall and centres its content vertically */
 #page-settings .glass-card {
-  height: 46px;
+  min-height: 46px;
   padding: 6px 10px;
   display: flex;
   align-items: center;
@@ -1978,8 +1978,9 @@ ui-menu {
   flex-direction: row;
   align-items: center;
   gap: 8px;
-  height: 46px;
-  padding: 6px 10px;
+  height: auto;
+  min-height: 54px;
+  padding: 9px 10px;
 }
 
 #page-settings .audio-meta {
@@ -1988,19 +1989,19 @@ ui-menu {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 1px;
+  gap: 3px;
 }
 
 #page-settings .audio-title {
   font-size: var(--fs-md);
   color: var(--text);
-  line-height: 1.2;
+  line-height: 1.3;
 }
 
 #page-settings .audio-sub {
   font-size: var(--fs-sm);
   color: var(--muted);
-  line-height: 1.2;
+  line-height: 1.3;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
