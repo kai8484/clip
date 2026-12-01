@@ -86,6 +86,18 @@
   --shadow-control: 0 1px 2px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.05);
   --shadow-accent: 0 1px 2px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.22);
 
+  /* Pressable buttons: a hard lip under the surface that collapses on press. */
+  --btn-lip-rest: 1px;
+  --btn-lip-pressed: 0px;
+  --btn-travel: 1px;
+  --btn-dur: 10ms;
+  --btn-ease: ease;
+  --btn-lip-dark: rgba(5, 5, 7, 0.8);
+  --btn-lip-primary: rgba(138, 139, 146, 1);
+  --btn-lip-danger: rgba(127, 29, 29, 1);
+  --btn-bevel-top: 0.16;
+  --btn-bevel-active: 0.08;
+
   --fs-head: 17px;
   --fs-title: 15px;
   --fs-md: 13.5px;
@@ -546,7 +558,7 @@ button[data-slot='button'][data-disabled] {
   background: linear-gradient(to top, #C4C5CC 0%, #E4E4E8 55%, #F6F6F8 100%);
   color: #09090B;
   font-weight: 700;
-  box-shadow: var(--shadow-accent);
+  --btn-lip: var(--btn-lip-primary);
 }
 
 :is(button[data-slot='button'].btn-primary, .btn-primary > button[data-slot='button']):hover {
@@ -561,7 +573,7 @@ button[data-slot='button'][data-disabled] {
   border-bottom-color: var(--bevel-control-bottom);
   background: linear-gradient(to top, #141519 0%, #1C1E23 55%, #262930 100%);
   color: var(--text);
-  box-shadow: var(--shadow-control);
+  --btn-lip: var(--btn-lip-dark);
 }
 
 :is(button[data-slot='button'].btn-secondary, .btn-secondary > button[data-slot='button']):hover {
@@ -593,7 +605,7 @@ button[data-slot='button'][data-disabled] {
   background: linear-gradient(to top, #B91C1C 0%, #DC2626 55%, #EF4444 100%);
   color: #FFFFFF;
   font-weight: 700;
-  box-shadow: var(--shadow-accent);
+  --btn-lip: var(--btn-lip-danger);
 }
 
 :is(button[data-slot='button'].btn-danger-solid, .btn-danger-solid > button[data-slot='button']):hover {
@@ -1737,7 +1749,7 @@ ui-menu {
   border-bottom-color: var(--bevel-control-bottom);
   background: linear-gradient(to top, #141519 0%, #1C1E23 55%, #262930 100%);
   color: var(--text);
-  box-shadow: var(--shadow-control);
+  --btn-lip: var(--btn-lip-dark);
 }
 
 .clip-share-btn button:hover {
@@ -1775,7 +1787,7 @@ ui-menu {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  box-shadow: var(--shadow-control);
+  --btn-lip: var(--btn-lip-dark);
 }
 
 .clip-icon-btn button svg {
@@ -1801,6 +1813,34 @@ ui-menu {
 .clip-share-btn.is-busy button {
   opacity: 0.6;
   cursor: progress;
+}
+
+/* Pressable buttons: rest depth and collapse-on-press, shared by the four groups. */
+:is(button[data-slot='button'].btn-primary, .btn-primary > button[data-slot='button']),
+:is(button[data-slot='button'].btn-secondary, .btn-secondary > button[data-slot='button']),
+:is(button[data-slot='button'].btn-danger-solid, .btn-danger-solid > button[data-slot='button']),
+.clip-share-btn button,
+.clip-icon-btn button {
+  box-shadow:
+    0 var(--btn-lip-rest) 0 var(--btn-lip),
+    inset 0 1px 0 rgba(255, 255, 255, var(--btn-bevel-top));
+  transition:
+    box-shadow var(--btn-dur) var(--btn-ease),
+    transform var(--btn-dur) var(--btn-ease),
+    background var(--btn-dur) var(--btn-ease),
+    border-color var(--btn-dur) var(--btn-ease),
+    color var(--btn-dur) var(--btn-ease);
+}
+
+:is(button[data-slot='button'].btn-primary, .btn-primary > button[data-slot='button']):active:not(:disabled):not([data-disabled]),
+:is(button[data-slot='button'].btn-secondary, .btn-secondary > button[data-slot='button']):active:not(:disabled):not([data-disabled]),
+:is(button[data-slot='button'].btn-danger-solid, .btn-danger-solid > button[data-slot='button']):active:not(:disabled):not([data-disabled]),
+.clip-share-btn:not(.is-busy) button:active:not(:disabled):not([data-disabled]),
+.clip-icon-btn:not(.is-busy) button:active:not(:disabled):not([data-disabled]) {
+  box-shadow:
+    0 var(--btn-lip-pressed) 0 var(--btn-lip),
+    inset 0 1px 0 rgba(255, 255, 255, var(--btn-bevel-active));
+  transform: translateY(var(--btn-travel));
 }
 
 /* Audio 3-column row */
@@ -2082,7 +2122,13 @@ ui-menu {
   [data-slot='slider-thumb'],
   [data-slot='meter-indicator'],
   .clip-card,
-  .clip-thumb-wrap::after {
+  .clip-thumb-wrap::after,
+  :is(button[data-slot='button'].btn-primary, .btn-primary > button[data-slot='button']),
+  :is(button[data-slot='button'].btn-secondary, .btn-secondary > button[data-slot='button']),
+  :is(button[data-slot='button'].btn-danger-solid, .btn-danger-solid > button[data-slot='button']),
+  .clip-share-btn button,
+  .clip-icon-btn button {
     transition: none;
+    transform: none !important;
   }
 }
