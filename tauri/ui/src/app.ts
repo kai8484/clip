@@ -37,10 +37,9 @@ function measureTargetWindowHeight(): number | null {
   const shell = q('.app-shell')
   const titlebar = q('.titlebar')
   const clipsToolbar = $('clips-toolbar')
-  const statusBar = q('.status-bar')
   const contentScroll = q('.content-scroll')
   const activePage = $(`page-${S.activeTab}`) ?? q('[data-slot="tabs-panel"][data-selected]')
-  if (!shell || !titlebar || !statusBar || !contentScroll || !activePage) return null
+  if (!shell || !titlebar || !contentScroll || !activePage) return null
 
   const csStyle = getComputedStyle(contentScroll)
   const shellStyle = getComputedStyle(shell)
@@ -48,8 +47,7 @@ function measureTargetWindowHeight(): number | null {
   const borderY = parseFloat(shellStyle.borderTopWidth) + parseFloat(shellStyle.borderBottomWidth)
   const pageH = activePage.getBoundingClientRect().height
   const toolbarH = clipsToolbar ? clipsToolbar.getBoundingClientRect().height : 0
-  const chromeH =
-    titlebar.getBoundingClientRect().height + toolbarH + statusBar.getBoundingClientRect().height
+  const chromeH = titlebar.getBoundingClientRect().height + toolbarH
 
   const raw = Math.ceil(chromeH + borderY + padY + pageH)
   // The first-run wizard is a fixed overlay: make sure its card is never vertically clipped.
@@ -377,8 +375,6 @@ function openInstallWizard(state: SetupState | null) {
   $('status-text').textContent = 'Setup required'
   $('status-dot').classList.add('is-muted')
   $('status-toggle-wrap').classList.add('is-hidden')
-  $('status-hotkey-hint').textContent = ''
-  $('status-meta').textContent = ''
   ;(($('modal-install') as unknown as { open: boolean }).open = true)
   setInstallError('')
   // The pill must never sit over the wizard.

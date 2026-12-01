@@ -1,6 +1,5 @@
 import { invoke } from './tauri'
 import { $, S, isOwnRender } from './state'
-import { fmtCount, fmtSecs } from './format'
 import { renderHotkey } from './settings'
 import type { RecorderState } from './types'
 
@@ -16,10 +15,12 @@ export function renderState() {
   const toggleWrap = $('status-toggle-wrap')
   const statusSwitch = $('chk-status-enabled') as unknown as { checked: boolean }
   const startBtn = $('btn-start-recorder')
-  const hint = $('status-hotkey-hint')
 
   dot.classList.remove('is-muted', 'is-error')
   txt.classList.remove('is-muted')
+  const errorTitle = st.error || ''
+  txt.title = errorTitle
+  dot.title = errorTitle
 
   if (!st.running) {
     dot.classList.add('is-muted')
@@ -27,26 +28,22 @@ export function renderState() {
     txt.textContent = 'Recorder closed'
     toggleWrap.classList.add('is-hidden')
     startBtn.classList.remove('is-hidden')
-    hint.textContent = ''
   } else if (st.error) {
     dot.classList.add('is-error')
     txt.textContent = 'Error'
     toggleWrap.classList.remove('is-hidden')
     statusSwitch.checked = Boolean(st.enabled)
     startBtn.classList.add('is-hidden')
-    hint.textContent = `· ${st.error}`
   } else if (st.idle_waiting) {
     txt.textContent = 'Waiting for game'
     toggleWrap.classList.remove('is-hidden')
     statusSwitch.checked = true
     startBtn.classList.add('is-hidden')
-    hint.textContent = `· 0% GPU idle · ${st.hotkey_label} saves ${fmtSecs(st.seconds)}`
   } else if (st.enabled) {
     txt.textContent = 'Recording'
     toggleWrap.classList.remove('is-hidden')
     statusSwitch.checked = true
     startBtn.classList.add('is-hidden')
-    hint.textContent = `· ${st.hotkey_label} saves the last ${fmtSecs(st.seconds)}`
   } else {
     dot.classList.add('is-muted')
     txt.classList.add('is-muted')
@@ -54,12 +51,7 @@ export function renderState() {
     toggleWrap.classList.remove('is-hidden')
     statusSwitch.checked = false
     startBtn.classList.add('is-hidden')
-    hint.textContent = ''
   }
-
-  const clips = st.clips_count || 0
-  const clipLabel = `${fmtCount(clips)} ${clips === 1 ? 'clip' : 'clips'}`
-  $('status-meta').textContent = st.running ? `~${st.ram_mb} MB RAM · ${clipLabel}` : clipLabel
 }
 
 let togglingPause = false

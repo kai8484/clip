@@ -147,9 +147,9 @@ body {
 }
 
 .titlebar {
-  height: 46px;
+  height: 40px;
   flex-shrink: 0;
-  padding: 0 10px 0 14px;
+  padding: 0 10px 0 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -169,7 +169,7 @@ body {
 .tabs {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   border-bottom: 0;
 }
 
@@ -192,18 +192,28 @@ body {
 }
 
 .tab-icon-btn {
-  width: 32px;
-  height: 30px;
-  padding: 0;
+  height: 28px;
+  padding: 0 10px;
+  gap: 6px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  line-height: 1;
   color: var(--muted);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* Active pill is bright, so icon and label both flip to near-black */
+[data-slot='tabs-tab'][data-selected] .tab-icon-btn {
+  color: #09090B;
+  font-weight: 600;
 }
 
 .tab-icon {
-  width: 17px;
-  height: 17px;
+  width: 15px;
+  height: 15px;
   flex-shrink: 0;
 }
 
@@ -508,6 +518,7 @@ button[data-slot='button'] {
   justify-content: center;
   gap: 7px;
   height: 30px;
+  line-height: 1;
   padding: 0 12px;
   border: 0;
   border-radius: var(--radius);
@@ -601,6 +612,7 @@ button[data-slot='button'][data-disabled] {
 .keycap button {
   min-width: 76px;
   height: 30px;
+  line-height: 1;
   padding: 0 14px;
   border: 1px solid;
   border-top-color: var(--bevel-control-top);
@@ -655,6 +667,12 @@ button[data-slot='button'][data-disabled] {
   position: relative;
   z-index: 1;
   height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  /* Segoe UI's ascent sits high in the 28px box; 1px pulls the label to the optical centre */
+  padding-bottom: 1px;
   border: 0;
   border-radius: 3px;
   background: transparent;
@@ -747,13 +765,18 @@ button[data-slot='button'][data-disabled] {
   border: 2px solid #09090B;
   border-radius: 50%;
   background: var(--accent);
-  box-shadow: 0 0 6px rgba(228, 228, 231, 0.45);
-  transition: transform 120ms ease, box-shadow 120ms ease;
+  box-shadow: none;
+  transition: transform 120ms ease;
 }
 
 [data-slot='slider-thumb']:hover {
   transform: scale(1.12);
-  box-shadow: 0 0 8px rgba(228, 228, 231, 0.7);
+  box-shadow: none;
+}
+
+[data-slot='slider-thumb']:active,
+[data-slot='slider-thumb']:focus-visible {
+  box-shadow: none;
 }
 
 [data-slot='slider-value'] {
@@ -1279,34 +1302,14 @@ ui-menu {
   flex-wrap: wrap;
 }
 
-/* ---- Status bar ---------------------------------------------------------- */
-
-.status-bar {
-  height: 32px;
-  flex-shrink: 0;
-  padding: 0 14px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  background: var(--glass-status);
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  z-index: 2;
-}
-
-.status-left,
-.status-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
+/* ---- Inline recording status (toolbar subbar) --------------------------- */
 
 .status-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: #34D399;
-  box-shadow: 0 0 6px rgba(52, 211, 153, 0.5);
+  box-shadow: none;
   flex-shrink: 0;
 }
 
@@ -1317,25 +1320,18 @@ ui-menu {
 
 .status-dot.is-error {
   background: var(--danger);
-  box-shadow: 0 0 6px rgba(239, 68, 68, 0.55);
+  box-shadow: none;
 }
 
 .status-text {
   font-size: var(--fs-sm);
+  font-weight: 600;
   color: var(--text);
   white-space: nowrap;
 }
 
 .status-text.is-muted {
   color: var(--muted);
-}
-
-.status-muted {
-  font-size: var(--fs-sm);
-  color: var(--muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .status-toggle {
@@ -1502,14 +1498,14 @@ ui-menu {
 }
 
 .clips-toolbar {
-  height: 30px;
+  height: 38px;
   flex-shrink: 0;
-  padding: 0 14px;
+  padding: 0 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  background: var(--glass-status);
+  background: var(--bg);
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   z-index: 3;
   user-select: none;
@@ -1522,9 +1518,16 @@ ui-menu {
   min-width: 0;
 }
 
+.clips-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
 .clips-summary {
   font-size: var(--fs-sm);
-  color: var(--text);
+  color: var(--muted);
   font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
@@ -1855,6 +1858,205 @@ ui-menu {
 
 .mic-control {
   justify-content: space-between;
+}
+
+/* ---- Settings page: two balanced 54px columns ---------------------------- */
+
+/* 880px window minus 2 × 12px gutter = the 856px the 412/436 split is tuned for */
+.content-scroll:has(#page-settings[data-selected]) {
+  padding-inline: 12px;
+}
+
+#page-settings .settings-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 412fr) minmax(0, 436fr);
+  gap: 8px;
+  align-items: start;
+}
+
+#page-settings .settings-col {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  align-items: start;
+  align-content: start;
+  min-width: 0;
+}
+
+/* Every box is exactly 54px tall and centres its content vertically */
+#page-settings .glass-card {
+  height: 54px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* The hotkey card also carries the hint and error line, so it grows when they show */
+#page-settings .hotkey-card {
+  height: auto;
+  min-height: 54px;
+  flex-direction: column;
+  justify-content: center;
+  align-items: stretch;
+  gap: 4px;
+  padding: 0 12px;
+}
+
+#page-settings .pill-row-inner {
+  min-height: 52px;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+#page-settings .pill-field {
+  padding: 0 12px;
+  gap: 10px;
+}
+
+#page-settings .pill-field-row {
+  padding: 0;
+  width: 100%;
+}
+
+/* Left column keeps the fixed label rail so every slider and segmented control starts at the same x */
+#page-settings .settings-col-left .pill-label,
+#page-settings .settings-col-left [data-slot='field-label'] {
+  width: 102px;
+  flex: 0 0 102px;
+  display: flex;
+  align-items: center;
+  line-height: 1.15;
+  margin: 0;
+}
+
+/* The narrower right column sizes each label to its own text instead */
+#page-settings .settings-col-right .pill-label,
+#page-settings .settings-col-right [data-slot='field-label'] {
+  width: auto;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  line-height: 1.15;
+  margin: 0;
+}
+
+#page-settings button[data-slot='button'],
+#page-settings .keycap button,
+#page-settings .select-input {
+  height: 32px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+#page-settings .select-input {
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+}
+
+/* ui-select-trigger is an unstyled custom element, so it must stretch for the button to fill */
+#page-settings ui-select,
+#page-settings ui-select-trigger {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  display: block;
+}
+
+#page-settings [data-slot='segmented-control'] {
+  flex: 1;
+  min-width: 0;
+}
+
+#page-settings [data-slot='slider-value'] {
+  min-width: 56px;
+}
+
+/* Two-line audio cards: title + sub stacked left, slider and switch centred on the right */
+#page-settings .audio-pill {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  height: 54px;
+  padding: 0 12px;
+}
+
+#page-settings .audio-meta {
+  flex: 0 0 156px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+}
+
+#page-settings .audio-title {
+  font-size: var(--fs-md);
+  color: var(--text);
+  line-height: 1.2;
+}
+
+#page-settings .audio-sub {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#page-settings .audio-pill [data-slot='slider'] {
+  margin-top: 0;
+  padding-top: 0;
+  flex: 1;
+  min-width: 0;
+  gap: 6px;
+}
+
+#page-settings .audio-pill [data-slot='slider-control'] {
+  min-width: 40px;
+  padding-inline: 4px;
+}
+
+#page-settings .audio-pill [data-slot='slider-value'] {
+  min-width: 40px;
+  font-size: var(--fs-sm);
+}
+
+#page-settings .sound-card [data-slot='slider-control'] {
+  min-width: 40px;
+  padding-inline: 4px;
+}
+
+#page-settings .sound-card [data-slot='slider-value'] {
+  min-width: 38px;
+  font-size: var(--fs-sm);
+}
+
+#page-settings .update-control {
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+/* Tighter button padding keeps "Up to date" on one line without ellipsis */
+#page-settings .update-control button[data-slot='button'] {
+  padding: 0 9px;
+}
+
+#btn-quit button[data-slot='button'] {
+  padding: 0 7px;
+}
+
+#page-settings .update-control .hint-text {
+  flex: 1;
+  min-width: 0;
 }
 
 /* ---- Utility ------------------------------------------------------------- */

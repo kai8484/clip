@@ -12,10 +12,11 @@ const I = {
   check: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 8.2L6.4 11.5L13 4.8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>',
 }
 
-const TAB_ICONS = (value: string, label: string, icon: string) => `
+const TAB_ICONS = (value: string, label: string, shortLabel: string, icon: string) => `
   <ui-tabs-tab value="${value}">
     <button type="button" class="tab-icon-btn" aria-label="${label}" title="${label}">
       <svg class="tab-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">${icon}</svg>
+      <span>${shortLabel}</span>
     </button>
   </ui-tabs-tab>`
 
@@ -64,9 +65,9 @@ export function shellMarkup(): string {
 <ui-tabs id="main-tabs" default-value="clips" class="app-shell">
   <header class="titlebar glass-bar" data-tauri-drag-region="deep">
     <ui-tabs-list class="tabs" aria-label="Sections">
-      ${TAB_ICONS('clips', 'Clips', I.video)}
-      ${TAB_ICONS('settings', 'Settings', I.settings)}
-      ${TAB_ICONS('cloudflare', 'Cloudflare R2', I.cloud)}
+      ${TAB_ICONS('clips', 'Clips', 'Clips', I.video)}
+      ${TAB_ICONS('settings', 'Settings', 'Settings', I.settings)}
+      ${TAB_ICONS('cloudflare', 'Cloudflare R2', 'Cloud', I.cloud)}
     </ui-tabs-list>
     <div class="titlebar-actions">
       <ui-button id="btn-titlebar-update" class="update-pill is-hidden" disabled pending-announcement="Downloading update">
@@ -81,16 +82,24 @@ export function shellMarkup(): string {
 
   <div id="clips-toolbar" class="clips-toolbar glass-bar">
     <div class="clips-toolbar-left">
+      <span id="status-dot" class="status-dot"></span>
+      <span id="status-text" class="status-text">Recording</span>
+      <div id="status-toggle-wrap" class="status-toggle" title="Pause or resume recording">
+        ${SWITCH('chk-status-enabled', 'Pause or resume recording')}
+      </div>
+      <ui-button id="btn-start-recorder" class="btn-primary is-hidden"><button type="button">Start recorder</button></ui-button>
+    </div>
+    <div class="clips-toolbar-right">
       <span id="clips-summary" class="clips-summary">0 clips</span>
-    </div>
-    <div id="clips-actions-normal" class="clips-toolbar-actions">
-      <ui-button id="btn-clips-select"><button type="button">Select clips</button></ui-button>
-      <ui-button id="btn-clips-open-folder"><button type="button" title="Open clips folder in File Explorer">Open folder</button></ui-button>
-    </div>
-    <div id="clips-actions-select" class="clips-toolbar-actions is-hidden">
-      <ui-button id="btn-clips-select-all"><button type="button">Select all</button></ui-button>
-      <ui-button id="btn-clips-delete-bulk" class="btn-danger-solid" disabled><button type="button">Delete</button></ui-button>
-      <ui-button id="btn-clips-cancel-select"><button type="button">Cancel</button></ui-button>
+      <div id="clips-actions-normal" class="clips-toolbar-actions">
+        <ui-button id="btn-clips-select"><button type="button">Select clips</button></ui-button>
+        <ui-button id="btn-clips-open-folder"><button type="button" title="Open clips folder in File Explorer">Open folder</button></ui-button>
+      </div>
+      <div id="clips-actions-select" class="clips-toolbar-actions is-hidden">
+        <ui-button id="btn-clips-select-all"><button type="button">Select all</button></ui-button>
+        <ui-button id="btn-clips-delete-bulk" class="btn-danger-solid" disabled><button type="button">Delete</button></ui-button>
+        <ui-button id="btn-clips-cancel-select"><button type="button">Cancel</button></ui-button>
+      </div>
     </div>
   </div>
 
@@ -108,192 +117,180 @@ export function shellMarkup(): string {
       </ui-tabs-panel>
 
       <ui-tabs-panel id="page-settings" value="settings" class="page">
-        <div class="pill-grid pill-grid-hotkey-len">
-          <div class="glass-card pill-stack">
-            <div class="pill-row-inner">
-              <span class="pill-label" title="Global shortcut that saves the last seconds as a clip">Hotkey</span>
-              <div class="pill-control space-between-control">
-                <div class="hotkey-control">
-                  <ui-button id="btn-hotkey" class="keycap"><button type="button" title="Click to change shortcut">F9</button></ui-button>
+        <div class="settings-columns">
+          <div class="settings-col settings-col-left">
+            <div class="glass-card pill-stack hotkey-card">
+              <div class="pill-row-inner">
+                <span class="pill-label" title="Global shortcut that saves the last seconds as a clip">Hotkey</span>
+                <div class="pill-control space-between-control">
+                  <div class="hotkey-control">
+                    <ui-button id="btn-hotkey" class="keycap"><button type="button" title="Click to change shortcut">F9</button></ui-button>
+                  </div>
+                </div>
+              </div>
+              <span id="hotkey-hint" class="hint-text is-hidden">Esc cancels · Ctrl/Shift/Alt ok</span>
+              <div id="hotkey-note" class="danger-note is-hidden"></div>
+            </div>
+
+            <ui-field class="glass-card pill-field" name="clip-seconds">
+              <ui-field-label class="pill-label" title="How much gets saved before you press the shortcut">Clip length</ui-field-label>
+              ${SLIDER('slider-seconds', 'Clip length', 'min="5" max="300" step="5" value="30"', 'val-seconds')}
+            </ui-field>
+
+            <ui-field class="glass-card pill-field" name="bitrate">
+              <ui-field-label class="pill-label" title="Target video bitrate in Mbps — higher means a sharper image and larger clips">Bitrate</ui-field-label>
+              ${SLIDER('slider-bitrate', 'Bitrate', 'min="2" max="150" step="1" value="2"', 'val-bitrate')}
+            </ui-field>
+
+            <ui-field class="glass-card pill-field" name="codec">
+              <ui-field-label class="pill-label" title="HEVC (H.265) gives smaller files at the same quality; H.264 plays everywhere">Codec</ui-field-label>
+              ${SEGMENTED(
+                'seg-codec',
+                'Video codec',
+                [
+                  { value: 'h264', label: 'H.264' },
+                  { value: 'hevc', label: 'HEVC' },
+                ],
+                'hevc',
+              )}
+            </ui-field>
+
+            <ui-field class="glass-card pill-field" name="fps">
+              <ui-field-label class="pill-label" title="MP4 video: plays on Windows, iOS, Android and Discord">Frame rate</ui-field-label>
+              ${SEGMENTED(
+                'seg-fps',
+                'Frame rate',
+                [
+                  { value: '30', label: '30' },
+                  { value: '60', label: '60' },
+                  { value: '120', label: '120' },
+                ],
+                '30',
+              )}
+            </ui-field>
+
+            <ui-field class="glass-card pill-field" name="max-height">
+              <ui-field-label class="pill-label" title="Downscale 1440p/4K captures to save space; never upscales smaller monitors">Resolution</ui-field-label>
+              ${SEGMENTED(
+                'seg-res',
+                'Resolution',
+                [
+                  { value: '0', label: 'Native' },
+                  { value: '1080', label: '1080p' },
+                  { value: '720', label: '720p' },
+                ],
+                '720',
+              )}
+            </ui-field>
+
+            <ui-field class="glass-card pill-field" name="capture-mode">
+              <ui-field-label class="pill-label" title="Record only while a fullscreen game is running, or continuously record the screen">Capture</ui-field-label>
+              ${SEGMENTED(
+                'seg-capture',
+                'Capture mode',
+                [
+                  { value: 'games', label: 'Games only' },
+                  { value: 'screen', label: 'Screen' },
+                ],
+                'games',
+              )}
+            </ui-field>
+
+            <div class="glass-card pill-stack">
+              <div class="pill-row-inner">
+                <span class="pill-label" title="Approximate MP4 file size at your selected clip length and bitrate">Est. clip size</span>
+                <div class="pill-control right-control">
+                  <span id="val-est-size" class="body-text">~8.2 MB</span>
                 </div>
               </div>
             </div>
-            <span id="hotkey-hint" class="hint-text is-hidden">Esc cancels · Ctrl/Shift/Alt ok</span>
-            <div id="hotkey-note" class="danger-note is-hidden"></div>
           </div>
 
-          <ui-field class="glass-card pill-field" name="clip-seconds">
-            <ui-field-label class="pill-label" title="How much gets saved before you press the shortcut">Clip length</ui-field-label>
-            ${SLIDER('slider-seconds', 'Clip length', 'min="5" max="300" step="5" value="30"', 'val-seconds')}
-          </ui-field>
-        </div>
-
-        <div class="pill-grid pill-grid-bitrate-codec">
-          <ui-field class="glass-card pill-field" name="bitrate">
-            <ui-field-label class="pill-label" title="Target video bitrate in Mbps — higher means a sharper image and larger clips">Bitrate</ui-field-label>
-            ${SLIDER('slider-bitrate', 'Bitrate', 'min="2" max="150" step="1" value="2"', 'val-bitrate')}
-          </ui-field>
-
-          <ui-field class="glass-card pill-field" name="codec">
-            <ui-field-label class="pill-label" title="HEVC (H.265) gives smaller files at the same quality; H.264 plays everywhere">Codec</ui-field-label>
-            ${SEGMENTED(
-              'seg-codec',
-              'Video codec',
-              [
-                { value: 'h264', label: 'H.264' },
-                { value: 'hevc', label: 'HEVC' },
-              ],
-              'hevc',
-            )}
-          </ui-field>
-        </div>
-
-        <div class="pill-grid pill-grid-2">
-          <ui-field class="glass-card pill-field" name="fps">
-            <ui-field-label class="pill-label" title="MP4 video: plays on Windows, iOS, Android and Discord">Frame rate</ui-field-label>
-            ${SEGMENTED(
-              'seg-fps',
-              'Frame rate',
-              [
-                { value: '30', label: '30' },
-                { value: '60', label: '60' },
-                { value: '120', label: '120' },
-              ],
-              '30',
-            )}
-          </ui-field>
-
-          <ui-field class="glass-card pill-field" name="max-height">
-            <ui-field-label class="pill-label" title="Downscale 1440p/4K captures to save space; never upscales smaller monitors">Resolution</ui-field-label>
-            ${SEGMENTED(
-              'seg-res',
-              'Resolution',
-              [
-                { value: '0', label: 'Native' },
-                { value: '1080', label: '1080p' },
-                { value: '720', label: '720p' },
-              ],
-              '720',
-            )}
-          </ui-field>
-        </div>
-
-        <div class="pill-grid pill-grid-capture-size">
-          <ui-field class="glass-card pill-field" name="capture-mode">
-            <ui-field-label class="pill-label" title="Record only while a fullscreen game is running, or continuously record the screen">Capture</ui-field-label>
-            ${SEGMENTED(
-              'seg-capture',
-              'Capture mode',
-              [
-                { value: 'games', label: 'Games only' },
-                { value: 'screen', label: 'Screen' },
-              ],
-              'games',
-            )}
-          </ui-field>
-
-          <div class="glass-card pill-stack">
-            <div class="pill-row-inner">
-              <span class="pill-label" title="Approximate MP4 file size at your selected clip length and bitrate">Est. clip size</span>
-              <div class="pill-control right-control">
-                <span id="val-est-size" class="body-text">~8.2 MB</span>
+          <div class="settings-col settings-col-right">
+            <div class="glass-card audio-pill">
+              <div class="audio-meta">
+                <span class="audio-title" title="The fullscreen game, detected automatically. When none is running, all audio goes here">Game</span>
+                <div class="audio-sub">Record game audio</div>
               </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="section-spacer"></div>
-
-        <div class="audio-grid">
-          <div class="glass-card audio-pill">
-            <div class="audio-head">
-              <span class="audio-title" title="The fullscreen game, detected automatically. When none is running, all audio goes here">Game</span>
+              ${SLIDER('slider-game-vol', 'Game volume', 'min="0" max="100" step="1" value="100"', 'val-game-vol')}
               ${SWITCH('chk-game-audio', 'Game audio', 'name="game-audio"')}
             </div>
-            <div class="audio-sub">Record game audio</div>
-            ${SLIDER('slider-game-vol', 'Game volume', 'min="0" max="100" step="1" value="100"', 'val-game-vol')}
-          </div>
 
-          <div class="glass-card audio-pill">
-            <div class="audio-head">
-              <span class="audio-title" title="Everything else: Discord, music, browser">Desktop</span>
+            <div class="glass-card audio-pill">
+              <div class="audio-meta">
+                <span class="audio-title" title="Everything else: Discord, music, browser">Desktop</span>
+                <div class="audio-sub">Record entire desktop audio</div>
+              </div>
+              ${SLIDER('slider-desktop-vol', 'Desktop volume', 'min="0" max="100" step="1" value="100"', 'val-desktop-vol')}
               ${SWITCH('chk-desktop-audio', 'Desktop audio', 'name="desktop-audio"')}
             </div>
-            <div class="audio-sub">Record entire desktop audio</div>
-            ${SLIDER('slider-desktop-vol', 'Desktop volume', 'min="0" max="100" step="1" value="100"', 'val-desktop-vol')}
-          </div>
 
-          <div class="glass-card audio-pill">
-            <div class="audio-head">
-              <span class="audio-title" title="Records your voice into the clip. You can also toggle it from the tray icon">Microphone</span>
+            <div class="glass-card audio-pill">
+              <div class="audio-meta">
+                <span class="audio-title" title="Records your voice into the clip. You can also toggle it from the tray icon">Microphone</span>
+                <div class="audio-sub">Record microphone audio</div>
+              </div>
+              ${SLIDER('slider-mic-vol', 'Microphone volume', 'min="0" max="200" step="1" value="100"', 'val-mic-vol')}
               ${SWITCH('chk-mic-audio', 'Microphone audio', 'name="mic-audio"')}
             </div>
-            <div class="audio-sub">Record microphone audio</div>
-            ${SLIDER('slider-mic-vol', 'Microphone volume', 'min="0" max="200" step="1" value="100"', 'val-mic-vol')}
-          </div>
-        </div>
 
-        <div id="row-mic-device" class="glass-card pill-row is-hidden">
-          <ui-field class="pill-field pill-field-row" name="mic-device">
-            <ui-field-label class="pill-label" title="Select which microphone to record">Input device</ui-field-label>
-            <div class="pill-control mic-control">
-              <ui-select id="sel-mic-device" aria-label="Input device" placeholder="Windows default">
-                <ui-select-trigger><button type="button" class="select-input" aria-label="Input device"><ui-select-value></ui-select-value></button></ui-select-trigger>
-                <ui-select-content class="select-popup" hidden>
-                  <ui-select-list></ui-select-list>
-                </ui-select-content>
-                <template>
-                  <ui-select-item class="select-item">
-                    <ui-select-item-indicator class="select-item-indicator">${I.check}</ui-select-item-indicator>
-                  </ui-select-item>
-                </template>
-              </ui-select>
-              <ui-button id="btn-refresh-mics" class="btn-secondary"><button type="button" title="Search for connected microphones">Refresh</button></ui-button>
+            <div id="row-mic-device" class="glass-card pill-row is-hidden">
+              <ui-field class="pill-field pill-field-row" name="mic-device">
+                <ui-field-label class="pill-label" title="Select which microphone to record">Input device</ui-field-label>
+                <div class="pill-control mic-control">
+                  <ui-select id="sel-mic-device" aria-label="Input device" placeholder="Windows default">
+                    <ui-select-trigger><button type="button" class="select-input" aria-label="Input device"><ui-select-value></ui-select-value></button></ui-select-trigger>
+                    <ui-select-content class="select-popup" hidden>
+                      <ui-select-list></ui-select-list>
+                    </ui-select-content>
+                    <template>
+                      <ui-select-item class="select-item">
+                        <ui-select-item-indicator class="select-item-indicator">${I.check}</ui-select-item-indicator>
+                      </ui-select-item>
+                    </template>
+                  </ui-select>
+                  <ui-button id="btn-refresh-mics" class="btn-secondary"><button type="button" title="Search for connected microphones">Refresh</button></ui-button>
+                </div>
+              </ui-field>
             </div>
-          </ui-field>
-        </div>
 
-        <div class="section-spacer"></div>
-
-        <div class="pill-grid pill-grid-sound-auto">
-          <div class="glass-card pill-stack">
-            <div class="pill-row-inner">
-              <span class="pill-label" title="Plays a short sound when a clip is saved">Sound on save</span>
-              <div class="pill-control">
-                ${SLIDER('slider-sound-vol', 'Sound on save volume', 'min="0" max="100" step="1" value="100"', 'val-sound-vol')}
-                <ui-button id="btn-test-sound" class="btn-secondary"><button type="button">Test sound</button></ui-button>
-                ${SWITCH('chk-sound-on-save', 'Sound on save', 'name="sound-on-save"')}
+            <div class="glass-card pill-stack sound-card">
+              <div class="pill-row-inner">
+                <span class="pill-label" title="Plays a short sound when a clip is saved">Sound on save</span>
+                <div class="pill-control">
+                  ${SLIDER('slider-sound-vol', 'Sound on save volume', 'min="0" max="100" step="1" value="100"', 'val-sound-vol')}
+                  <ui-button id="btn-test-sound" class="btn-secondary"><button type="button">Test sound</button></ui-button>
+                  ${SWITCH('chk-sound-on-save', 'Sound on save', 'name="sound-on-save"')}
+                </div>
               </div>
             </div>
-          </div>
 
-          <div class="glass-card pill-stack">
-            <div class="pill-row-inner">
-              <span class="pill-label" title="Starts the recorder in the tray when you sign in">Start with Windows</span>
-              <div class="pill-control right-control">
-                ${SWITCH('chk-autostart', 'Start with Windows', 'name="autostart"')}
+            <div class="glass-card pill-stack">
+              <div class="pill-row-inner">
+                <span class="pill-label" title="Starts the recorder in the tray when you sign in">Start with Windows</span>
+                <div class="pill-control right-control">
+                  ${SWITCH('chk-autostart', 'Start with Windows', 'name="autostart"')}
+                </div>
               </div>
             </div>
-          </div>
-        </div>
 
-        <div class="section-spacer"></div>
+            <div class="glass-card pill-row">
+              <span class="pill-label" title="Where saved clips are stored">Clip folder</span>
+              <div class="pill-control path-control">
+                <span id="txt-output-dir" class="path-text"></span>
+                <ui-button id="btn-change-folder" class="btn-secondary"><button type="button">Change folder</button></ui-button>
+              </div>
+            </div>
 
-        <div class="glass-card pill-row">
-          <span class="pill-label" title="Where saved clips are stored">Clip folder</span>
-          <div class="pill-control path-control">
-            <span id="txt-output-dir" class="path-text"></span>
-            <ui-button id="btn-change-folder" class="btn-secondary"><button type="button">Change folder</button></ui-button>
-          </div>
-        </div>
-
-        <div class="glass-card pill-row">
-          <span class="pill-label" title="clip checks GitHub for new versions a few seconds after launch and every 6 hours">Updates</span>
-          <div class="pill-control update-control">
-            <span id="txt-update-version" class="update-version" title="Installed version">v0.1.11</span>
-            <span id="txt-update-status" class="hint-text">Not checked yet</span>
-            <ui-button id="btn-check-updates" class="btn-secondary"><button type="button">Check for updates</button></ui-button>
-            <ui-button id="btn-quit" class="btn-danger"><button type="button">Quit clip</button></ui-button>
+            <div class="glass-card pill-row">
+              <span class="pill-label" title="clip checks GitHub for new versions a few seconds after launch and every 6 hours">Updates</span>
+              <div class="pill-control update-control">
+                <span id="txt-update-version" class="update-version" title="Installed version">v0.1.11</span>
+                <span id="txt-update-status" class="hint-text">Not checked yet</span>
+                <ui-button id="btn-check-updates" class="btn-secondary"><button type="button">Check for updates</button></ui-button>
+                <ui-button id="btn-quit" class="btn-danger"><button type="button">Quit clip</button></ui-button>
+              </div>
+            </div>
           </div>
         </div>
       </ui-tabs-panel>
@@ -412,20 +409,6 @@ export function shellMarkup(): string {
     </div>
   </main>
 
-  <footer class="status-bar glass-bar">
-    <div class="status-left">
-      <span id="status-dot" class="status-dot"></span>
-      <span id="status-text" class="status-text">Recording</span>
-      <div id="status-toggle-wrap" class="status-toggle" title="Pause or resume recording">
-        ${SWITCH('chk-status-enabled', 'Pause or resume recording')}
-      </div>
-      <ui-button id="btn-start-recorder" class="btn-primary is-hidden"><button type="button">Start recorder</button></ui-button>
-      <span id="status-hotkey-hint" class="status-muted"></span>
-    </div>
-    <div class="status-right">
-      <span id="status-meta" class="status-muted">0 clips</span>
-    </div>
-  </footer>
 </ui-tabs>
 </div>
 

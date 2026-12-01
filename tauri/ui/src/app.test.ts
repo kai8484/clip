@@ -470,3 +470,32 @@ test('the shared alert dialog renders dynamic copy from its payload', async () =
   const confirmPart = document.getElementById('btn-confirm-confirm')!
   expect(confirmPart.getAttribute('data-agent-confirm')).toContain('2 clips')
 })
+
+test('recording status and toggle live in the clips toolbar only on the clips tab with no footer bar', async () => {
+  await boot()
+  expect(document.querySelector('.status-bar')).toBeNull()
+  expect(document.getElementById('status-hotkey-hint')).toBeNull()
+  expect(document.getElementById('status-meta')).toBeNull()
+  expect(document.getElementById('subbar-context')).toBeNull()
+  expect(document.getElementById('clips-toolbar')!.contains(document.getElementById('status-text'))).toBe(true)
+  expect(document.getElementById('clips-toolbar')!.contains(document.getElementById('chk-status-enabled'))).toBe(true)
+  expect(document.getElementById('clips-toolbar')!.classList.contains('is-hidden')).toBe(false)
+
+  switchTab('settings')
+  expect(document.getElementById('clips-toolbar')!.classList.contains('is-hidden')).toBe(true)
+
+  switchTab('cloudflare')
+  expect(document.getElementById('clips-toolbar')!.classList.contains('is-hidden')).toBe(true)
+})
+
+test('settings layout keeps two columns of eight cards each', async () => {
+  await boot({ cfg: { ...baseCfg, mic_audio: true } })
+  switchTab('settings')
+  const cols = document.querySelectorAll('#page-settings .settings-columns .settings-col')
+  expect(cols.length).toBe(2)
+  for (const col of cols) {
+    expect(col.querySelectorAll(':scope > .glass-card').length).toBe(8)
+  }
+  // The mic device picker is the last-but-four card and lives in the right column.
+  expect(cols[1].contains(document.getElementById('row-mic-device'))).toBe(true)
+})
