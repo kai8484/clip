@@ -1336,8 +1336,11 @@ ui-menu {
 }
 
 .status-text {
+  display: inline-flex;
+  align-items: center;
   font-size: var(--fs-sm);
   font-weight: 600;
+  line-height: 1.35;
   color: var(--text);
   white-space: nowrap;
 }
@@ -1518,6 +1521,7 @@ ui-menu {
   justify-content: space-between;
   gap: 8px;
   background: var(--bg);
+  border-top: 1px solid transparent;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   z-index: 3;
   user-select: none;
@@ -1527,6 +1531,7 @@ ui-menu {
   display: flex;
   align-items: center;
   gap: 8px;
+  height: 100%;
   min-width: 0;
 }
 
@@ -1534,13 +1539,17 @@ ui-menu {
   display: flex;
   align-items: center;
   gap: 10px;
+  height: 100%;
   min-width: 0;
 }
 
 .clips-summary {
+  display: inline-flex;
+  align-items: center;
   font-size: var(--fs-sm);
   color: var(--muted);
   font-weight: 500;
+  line-height: 1.35;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1557,6 +1566,7 @@ ui-menu {
   height: 22px;
   padding: 0 9px;
   font-size: var(--fs-sm);
+  line-height: 1.35;
 }
 
 .clips-empty {
@@ -1731,7 +1741,7 @@ ui-menu {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
 }
 
 .clip-share-btn button {
@@ -1758,7 +1768,19 @@ ui-menu {
   background: linear-gradient(to top, #1A1C21 0%, #24272E 55%, #30343D 100%);
 }
 
+.clip-share-btn.is-copied .share-icon {
+  color: #34D399;
+}
+
+.clip-share-btn .share-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
 .clip-share-btn button svg {
+  display: block;
   width: 12px;
   height: 12px;
   flex-shrink: 0;
@@ -1767,7 +1789,7 @@ ui-menu {
 .clip-icon-actions {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   flex-shrink: 0;
 }
 
@@ -1791,8 +1813,9 @@ ui-menu {
 }
 
 .clip-icon-btn button svg {
-  width: 13px;
-  height: 13px;
+  width: 14px;
+  height: 14px;
+  display: block;
 }
 
 .clip-icon-btn button:hover {

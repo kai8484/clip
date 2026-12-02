@@ -5,11 +5,13 @@ import { openDeleteModal, openRenameModal } from './modals'
 import type { Clip, ClipPreview, ShareResult } from './types'
 
 const PREVIEW_CACHE_LIMIT = 200
+const COPIED_FEEDBACK_MS = 1800
 
 export const SHARE_ICONS: Record<string, string> = {
-  share: `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M10.5 3.5H13V6M12.5 3.5L7.5 8.5M6.5 4.5H3.5C2.95 4.5 2.5 4.95 2.5 5.5V12.5C2.5 13.05 2.95 13.5 3.5 13.5H10.5C11.05 13.5 11.5 13.05 11.5 12.5V9.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" /></svg>`,
-  link: `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6.6 9.4a2.4 2.4 0 0 0 3.4 0l2-2a2.4 2.4 0 0 0-3.4-3.4l-1 1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" /><path d="M9.4 6.6a2.4 2.4 0 0 0-3.4 0l-2 2a2.4 2.4 0 0 0 3.4 3.4l1-1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" /></svg>`,
-  file: `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M5.5 5.5H13.5V13.5H5.5V5.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" /><path d="M10.5 5.5V2.5H2.5V10.5H5.5" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" /></svg>`,
+  share: `<svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M7.5 2.5H9.5V4.5M9.5 2.5L5.5 6.5M5 3.5H2.5C1.95 3.5 1.5 3.95 1.5 4.5V9.5C1.5 10.05 1.95 10.5 2.5 10.5H7.5C8.05 10.5 8.5 10.05 8.5 9.5V7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" /></svg>`,
+  link: `<svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M4.9 7.1a1.8 1.8 0 0 0 2.6 0l1.5-1.5a1.8 1.8 0 0 0-2.6-2.6l-.8.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" /><path d="M7.1 4.9a1.8 1.8 0 0 0-2.6 0L3 6.4A1.8 1.8 0 0 0 5.6 9l.8-.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" /></svg>`,
+  file: `<svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M4.5 4.5H10.5V10.5H4.5V4.5Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" /><path d="M7.5 4.5V1.5H1.5V7.5H4.5" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" /></svg>`,
+  check: `<svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 6.2L4.9 8.6L9.5 3.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" /></svg>`,
 }
 
 interface CardRefs {
@@ -30,6 +32,7 @@ let previewQueue: { clip: Clip; key: string }[] = []
 let activePreviewWorkers = 0
 let thumbObserver: IntersectionObserver | null = null
 const cardRefs = new WeakMap<HTMLElement, CardRefs>()
+const copiedTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
 export function clipCacheKey(c: Clip): string {
   return `${c.path}|${c.size_bytes}|${c.modified_ms}`
@@ -105,6 +108,7 @@ interface ShareSpec {
   aria: string
   icon: string | null
   busy: boolean
+  copied?: boolean
 }
 
 function shareButtonSpec(clip: Clip | null): ShareSpec {
@@ -113,6 +117,9 @@ function shareButtonSpec(clip: Clip | null): ShareSpec {
   }
   if (!isShareConfigured()) {
     return { label: 'Copy file', title: 'Copy file to clipboard', aria: 'Copy file to clipboard', icon: SHARE_ICONS.file, busy: false }
+  }
+  if (clip?.uploaded_url && copiedTimers.has(clip.path)) {
+    return { label: 'Link copied', title: 'Link copied to clipboard', aria: 'Link copied to clipboard', icon: SHARE_ICONS.check, busy: false, copied: true }
   }
   if (clip?.uploaded_url) {
     return { label: 'Copy link', title: 'Copy link to clipboard', aria: 'Copy link to clipboard', icon: SHARE_ICONS.link, busy: false }
@@ -126,6 +133,7 @@ function applyShareButtonUI(refs: CardRefs | undefined, clip: Clip | null) {
   const btn = refs.share as HTMLElement & { disabled: boolean }
   btn.disabled = spec.busy
   btn.classList.toggle('is-busy', spec.busy)
+  btn.classList.toggle('is-copied', Boolean(spec.copied))
   const inner = btn.querySelector('button')
   if (inner) {
     inner.title = spec.title
@@ -308,9 +316,9 @@ function buildClipCard(clip: Clip): HTMLElement {
     return b
   }
   const labelWith = (label: string) => `${label} ${clip.display_name}`
-  const revealBtn = iconBtn('clip-icon-btn', labelWith('View in File Explorer'), `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M1.5 3.5H6L7.5 5.2H14.5V12.5H1.5V3.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" /></svg>`)
-  const renameBtn = iconBtn('clip-icon-btn', labelWith('Rename clip'), `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M11.4 2.4L13.6 4.6L5.2 13H3V10.8L11.4 2.4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" /></svg>`)
-  const deleteBtn = iconBtn('clip-icon-btn is-danger', labelWith('Delete clip'), `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 4.5H13M6 4.5V3H10V4.5M5 4.5V13H11V4.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" /></svg>`)
+  const revealBtn = iconBtn('clip-icon-btn', labelWith('View in File Explorer'), `<svg viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M1.5 2.5H5.5L7 4.5H12.5V11.5H1.5V2.5Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" /></svg>`)
+  const renameBtn = iconBtn('clip-icon-btn', labelWith('Rename clip'), `<svg viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M10 2L12 4L4.5 11.5H2.5V9.5L10 2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" /></svg>`)
+  const deleteBtn = iconBtn('clip-icon-btn is-danger', labelWith('Delete clip'), `<svg viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M2.5 3.5H11.5M5.5 3.5V1.5H8.5V3.5M4.5 3.5V11.5H9.5V3.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" /></svg>`)
 
   actions.append(shareBtn, iconActions)
   body.append(title, meta, actions)
@@ -553,6 +561,8 @@ export function updateClipCard(wrapper: HTMLElement, clip: Clip, idx: number) {
 }
 
 export function resetClipsView() {
+  for (const timer of copiedTimers.values()) clearTimeout(timer)
+  copiedTimers.clear()
   clipPreviewCache = new Map()
   previewQueue = []
   queuedPreviewKeys.clear()
@@ -588,6 +598,9 @@ export function renderClipsGallery() {
   }
   for (const p of Array.from(S.sharingPaths)) {
     if (!validPaths.has(p)) S.sharingPaths.delete(p)
+  }
+  for (const p of Array.from(copiedTimers.keys())) {
+    if (!validPaths.has(p)) clearCopiedTimer(p)
   }
   if (S.clips.length === 0) {
     S.selectMode = false
@@ -684,6 +697,24 @@ export function refreshAllCardShareUI() {
   }
 }
 
+function clearCopiedTimer(path: string) {
+  const timer = copiedTimers.get(path)
+  if (timer !== undefined) clearTimeout(timer)
+  copiedTimers.delete(path)
+}
+
+function markClipCopied(path: string) {
+  clearCopiedTimer(path)
+  copiedTimers.set(
+    path,
+    setTimeout(() => {
+      copiedTimers.delete(path)
+      updateCardShareByPath(path)
+    }, COPIED_FEEDBACK_MS),
+  )
+  updateCardShareByPath(path)
+}
+
 export function setClipShareState(
   path: string,
   { uploading, uploadedUrl }: { uploading?: boolean; uploadedUrl?: string } = {},
@@ -720,12 +751,15 @@ export async function shareClip(clip: Clip) {
   if (needsUpload) setClipShareState(clip.path, { uploading: true })
   try {
     const res = await invoke<ShareResult>('share_clip', { path: clip.path })
-    if (!res.copied && res.url && navigator.clipboard?.writeText) {
+    let copied = Boolean(res.copied)
+    if (!copied && res.url && navigator.clipboard?.writeText) {
       try {
         await navigator.clipboard.writeText(res.url)
+        copied = true
       } catch {}
     }
     if (res.url) setClipShareState(clip.path, { uploadedUrl: res.url })
+    if (res.url && copied) markClipCopied(clip.path)
   } catch (e) {
     console.error(e)
   } finally {

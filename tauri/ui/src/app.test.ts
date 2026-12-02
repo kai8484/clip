@@ -165,6 +165,14 @@ async function defaultInvoke(cmd: string, args?: Record<string, unknown>): Promi
       return { ...M.cfg }
     case 'install_app':
       return { install_dir: String(args?.installDir), relaunched: false }
+    case 'share_clip': {
+      const path = String(args?.path ?? '')
+      const clip = M.clips.find((c) => c.path === path)
+      return {
+        url: clip?.uploaded_url || 'https://clips.example.com/shared.mp4',
+        copied: true,
+      }
+    }
     default:
       return undefined
   }
@@ -510,4 +518,34 @@ test('settings layout keeps two columns of eight cards each', async () => {
   }
   // The mic device picker is the last-but-four card and lives in the right column.
   expect(cols[1].contains(document.getElementById('row-mic-device'))).toBe(true)
+})
+
+test('clip action icons use their designed viewBoxes and copy-link feedback resets', async () => {
+  await boot({
+    cfg: { ...baseCfg, share_url: 'https://clips.example.com', has_share_key: true },
+    clips: clips.map((c, i) => (i === 0 ? { ...c, uploaded_url: 'https://clips.example.com/boss-fight.mp4' } : { ...c })),
+  })
+  const card = document.querySelector<HTMLElement>(`.clip-menu[data-path="${CSS.escape(clips[0].path)}"]`)!
+  const shareBtn = card.querySelector<HTMLElement>('.clip-share-btn')!
+  expect(shareBtn.querySelector('.share-label')!.textContent).toBe('Copy link')
+  expect(shareBtn.querySelector('svg')!.getAttribute('viewBox')).toBe('0 0 12 12')
+  const iconSvgs = card.querySelectorAll('.clip-icon-btn svg')
+  expect(iconSvgs.length).toBeGreaterThan(0)
+  for (const svg of iconSvgs) expect(svg.getAttribute('viewBox')).toBe('0 0 14 14')
+
+  vi.useFakeTimers()
+  try {
+    shareBtn.querySelector('button')!.click()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(invoke).toHaveBeenCalledWith('share_clip', { path: clips[0].path })
+    expect(shareBtn.querySelector('.share-label')!.textContent).toBe('Link copied')
+    expect(shareBtn.classList.contains('is-copied')).toBe(true)
+
+    vi.advanceTimersByTime(1800)
+    expect(shareBtn.querySelector('.share-label')!.textContent).toBe('Copy link')
+    expect(shareBtn.classList.contains('is-copied')).toBe(false)
+  } finally {
+    vi.useRealTimers()
+  }
 })
