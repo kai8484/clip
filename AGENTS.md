@@ -90,3 +90,7 @@ This file defines the UI/UX and visual design principles for `clip` across its T
 - **Strict self-containment & secret hygiene**:
   - Desktop UI must obey `tauri.conf.json` CSP (`default-src 'self'`, no remote scripts, styles, or fonts).
   - Never send secrets (such as `share_key`) to the webview (`FrontendConfig` only exposes `has_share_key: bool`).
+
+## 6. Post-Change Workflow
+
+- **After finishing changes, close the app, rebuild, and reopen**: Stop any running `clip.exe`, run `npm --prefix tauri/ui run build` and `cargo build --release --workspace`, copy `target/release/clip.exe` to `../clip.exe`, and reopen `../clip.exe`.

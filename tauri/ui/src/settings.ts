@@ -195,9 +195,6 @@ export function wireSettings() {
   wireSegmented('seg-res', (v) => {
     if (S.cfg) S.cfg.max_height = Number(v)
   })
-  wireSegmented('seg-codec', (v) => {
-    if (S.cfg) S.cfg.codec = v as ClipConfig['codec']
-  })
   wireSegmented('seg-capture', (v) => {
     if (S.cfg) S.cfg.capture_mode = v as ClipConfig['capture_mode']
   })
@@ -378,7 +375,6 @@ export function renderConfig() {
   }
   seg('seg-fps', String(S.cfg.fps))
   seg('seg-res', String(Number(S.cfg.max_height || 0)))
-  seg('seg-codec', S.cfg.codec || 'h264')
   seg('seg-capture', S.cfg.capture_mode || 'games')
 
   const outDir = S.cfg.output_dir || ''

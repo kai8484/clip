@@ -128,7 +128,7 @@ impl Default for Config {
             hotkey_mods: 0,
             fps: 30,
             bitrate_mbps: 2,
-            codec: VideoCodec::Hevc,
+            codec: VideoCodec::H264,
             max_height: 720,
             game_audio: true,
             game_volume: 100,
@@ -166,6 +166,8 @@ impl Config {
             self.fps = 60;
         }
         self.bitrate_mbps = self.bitrate_mbps.clamp(MIN_MBPS, MAX_MBPS);
+        // H.264 is the only supported codec; force it even if an older config says otherwise.
+        self.codec = VideoCodec::H264;
         if !matches!(self.max_height, 0 | 720 | 1080) {
             self.max_height = 0;
         }
@@ -264,7 +266,7 @@ mod tests {
     fn defaults_use_lightweight_clip_settings() {
         let cfg = Config::default();
         assert_eq!(cfg.capture_mode, CaptureMode::GamesOnly);
-        assert_eq!(cfg.codec, VideoCodec::Hevc);
+        assert_eq!(cfg.codec, VideoCodec::H264);
         assert_eq!(cfg.fps, 30);
         assert_eq!(cfg.max_height, 720);
         assert_eq!(cfg.bitrate_mbps, 2);
@@ -273,6 +275,14 @@ mod tests {
         let mut sanitized = cfg.clone();
         sanitized.sanitize();
         assert_eq!(sanitized.video_params(), cfg.video_params());
+    }
+
+    #[test]
+    fn sanitize_forces_h264() {
+        let mut cfg = Config::default();
+        cfg.codec = VideoCodec::Hevc;
+        cfg.sanitize();
+        assert_eq!(cfg.codec, VideoCodec::H264);
     }
 
     #[test]

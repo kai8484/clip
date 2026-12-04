@@ -45,7 +45,7 @@ use clip::app::install;
 use clip::app::keys::{self, hotkey_name};
 use clip::app::mode::{Window, TRAY_MUTEX};
 use clip::app::update;
-use clip::config::{self, CaptureMode, Config, GlobalAction, VideoCodec};
+use clip::config::{self, CaptureMode, Config, GlobalAction};
 use clip::library;
 use clip::log::{app_dir, exe_dir, log};
 use clip::record::audio;
@@ -141,7 +141,6 @@ struct FrontendConfig {
     hotkey_mods: u32,
     fps: u32,
     bitrate_mbps: u32,
-    codec: VideoCodec,
     max_height: u32,
     game_audio: bool,
     game_volume: u32,
@@ -171,7 +170,6 @@ impl FrontendConfig {
             hotkey_mods: cfg.hotkey_mods,
             fps: cfg.fps,
             bitrate_mbps: cfg.bitrate_mbps,
-            codec: cfg.codec,
             max_height: cfg.max_height,
             game_audio: cfg.game_audio,
             game_volume: cfg.game_volume,
@@ -393,7 +391,7 @@ fn default_true() -> bool {
     true
 }
 
-const THUMB_CACHE_VERSION: u32 = 1;
+const THUMB_CACHE_VERSION: u32 = 2;
 const THUMB_WIDTH: u32 = 320;
 const THUMB_UNUSED_FOR: Duration = Duration::from_secs(60 * 24 * 60 * 60);
 /// Only bump the cache file's mtime when it has not been used for this long: keeps reads free of

@@ -142,19 +142,6 @@ export function shellMarkup(): string {
               ${SLIDER('slider-bitrate', 'Bitrate', 'min="2" max="150" step="1" value="2"', 'val-bitrate')}
             </ui-field>
 
-            <ui-field class="glass-card pill-field" name="codec">
-              <ui-field-label class="pill-label" title="HEVC (H.265) gives smaller files at the same quality; H.264 plays everywhere">Codec</ui-field-label>
-              ${SEGMENTED(
-                'seg-codec',
-                'Video codec',
-                [
-                  { value: 'h264', label: 'H.264' },
-                  { value: 'hevc', label: 'HEVC' },
-                ],
-                'hevc',
-              )}
-            </ui-field>
-
             <ui-field class="glass-card pill-field" name="fps">
               <ui-field-label class="pill-label" title="MP4 video: plays on Windows, iOS, Android and Discord">Frame rate</ui-field-label>
               ${SEGMENTED(
@@ -259,7 +246,7 @@ export function shellMarkup(): string {
                 <span class="pill-label" title="Plays a short sound when a clip is saved">Sound on save</span>
                 <div class="pill-control">
                   ${SLIDER('slider-sound-vol', 'Sound on save volume', 'min="0" max="100" step="1" value="100"', 'val-sound-vol')}
-                  <ui-button id="btn-test-sound" class="btn-secondary"><button type="button">Test sound</button></ui-button>
+                  <ui-button id="btn-test-sound" class="btn-secondary"><button type="button" title="Test sound">Test</button></ui-button>
                   ${SWITCH('chk-sound-on-save', 'Sound on save', 'name="sound-on-save"')}
                 </div>
               </div>

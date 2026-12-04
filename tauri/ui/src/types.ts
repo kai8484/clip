@@ -1,4 +1,3 @@
-export type Codec = 'h264' | 'hevc'
 export type CaptureMode = 'games' | 'screen'
 
 export interface ClipConfig {
@@ -7,7 +6,6 @@ export interface ClipConfig {
   bitrate_mbps: number
   fps: number
   max_height: number
-  codec: Codec
   capture_mode: CaptureMode
   game_audio: boolean
   game_volume: number

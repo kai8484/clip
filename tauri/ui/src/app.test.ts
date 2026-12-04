@@ -26,7 +26,6 @@ const baseCfg: ClipConfig = {
   bitrate_mbps: 12,
   fps: 60,
   max_height: 1080,
-  codec: 'h264',
   capture_mode: 'games',
   game_audio: true,
   game_volume: 80,
@@ -238,7 +237,7 @@ test('changing a setting through the agent commits set_config', async () => {
   const agent = createAgent()
   const result = await agent.act({
     steps: [
-      { ref: 'Codec', action: 'setValue', args: ['hevc'] },
+      { ref: 'Frame rate', action: 'setValue', args: ['60'] },
       { ref: 'Clip length', action: 'setValue', args: [60] },
     ],
   })
@@ -248,7 +247,7 @@ test('changing a setting through the agent commits set_config', async () => {
       const commits = invoke.mock.calls.filter(([cmd]) => cmd === 'set_config')
       expect(commits.length).toBeGreaterThan(0)
       const last = (commits.at(-1)![1] as { cfg: ClipConfig }).cfg
-      expect(last.codec).toBe('hevc')
+      expect(last.fps).toBe(60)
       expect(last.seconds).toBe(60)
     },
     { timeout: 1000 },
@@ -282,6 +281,19 @@ test('disabled audio sliders show saved volume values immediately on load', asyn
   switchTab('settings')
   expect(document.getElementById('val-desktop-vol')!.textContent).toBe('35 %')
   expect(document.getElementById('val-mic-vol')!.textContent).toBe('42 %')
+  await vi.waitFor(() => {
+    expect(document.getElementById('slider-desktop-vol')!.hasAttribute('data-disabled')).toBe(true)
+  })
+
+  const desktopSwitch = document.getElementById('chk-desktop-audio') as HTMLElement & { checked: boolean }
+  desktopSwitch.click()
+  await vi.waitFor(() => {
+    expect(document.getElementById('slider-desktop-vol')!.hasAttribute('data-disabled')).toBe(false)
+  })
+  desktopSwitch.click()
+  await vi.waitFor(() => {
+    expect(document.getElementById('slider-desktop-vol')!.hasAttribute('data-disabled')).toBe(true)
+  })
 })
 
 test('clicking a clip thumbnail selects the card and there is no card menu button', async () => {
@@ -416,7 +428,6 @@ test('an agent finds and can operate controls across tabs', async () => {
   expectLabels([
     'Clip length',
     'Bitrate',
-    'Codec',
     'Frame rate',
     'Resolution',
     'Capture',
@@ -428,6 +439,9 @@ test('an agent finds and can operate controls across tabs', async () => {
     'Share URL',
     'Upload key',
   ])
+  const labels = named(agent.snapshot()).map((entry) => entry.label)
+  expect(labels).not.toContain('Codec')
+  expect(document.getElementById('seg-codec')).toBeNull()
 
   switchTab('cloudflare')
   expectLabels([
@@ -508,14 +522,13 @@ test('recording status and toggle live in the clips toolbar only on the clips ta
   expect(document.getElementById('clips-toolbar')!.classList.contains('is-hidden')).toBe(true)
 })
 
-test('settings layout keeps two columns of eight cards each', async () => {
+test('settings layout keeps two columns of seven and eight cards', async () => {
   await boot({ cfg: { ...baseCfg, mic_audio: true } })
   switchTab('settings')
   const cols = document.querySelectorAll('#page-settings .settings-columns .settings-col')
   expect(cols.length).toBe(2)
-  for (const col of cols) {
-    expect(col.querySelectorAll(':scope > .glass-card').length).toBe(8)
-  }
+  expect(cols[0].querySelectorAll(':scope > .glass-card').length).toBe(7)
+  expect(cols[1].querySelectorAll(':scope > .glass-card').length).toBe(8)
   // The mic device picker is the last-but-four card and lives in the right column.
   expect(cols[1].contains(document.getElementById('row-mic-device'))).toBe(true)
 })
