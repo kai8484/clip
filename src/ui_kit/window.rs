@@ -5,10 +5,42 @@ use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
 /// Top-level window with `title` belonging to this app binary, avoiding collisions with
 /// Explorer folders of the same name.
 pub fn find_own_window(title: &str) -> Option<HWND> {
+    find_window(title, Owner::ClipBinary)
+}
+
+/// Top-level window with `title` owned by this exact process.
+///
+/// Unlike [`find_own_window`], which matches any `clip.exe`-named binary, this can never latch
+/// onto the window of a separate `clip.exe` while running as `clip-gpui.exe`.
+pub fn find_current_process_window(title: &str) -> Option<HWND> {
+    let me = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+    find_window(title, Owner::Process(me))
+}
+
+/// Which process a matching window may belong to.
+#[derive(Clone, Copy)]
+enum Owner {
+    /// Any process running a `clip.exe`-named binary (across instances).
+    ClipBinary,
+    /// Exactly this process.
+    Process(u32),
+}
+
+impl Owner {
+    fn matches(self, pid: u32) -> bool {
+        match self {
+            Owner::ClipBinary => is_own_process(pid),
+            Owner::Process(me) => pid == me,
+        }
+    }
+}
+
+fn find_window(title: &str, owner: Owner) -> Option<HWND> {
     use windows::Win32::Foundation::BOOL;
     use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId};
     struct State {
         title: Vec<u16>,
+        owner: Owner,
         found: Option<HWND>,
     }
     unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
@@ -18,14 +50,18 @@ pub fn find_own_window(title: &str) -> Option<HWND> {
         if n == s.title.len() && buf[..n] == s.title[..] {
             let mut pid = 0u32;
             GetWindowThreadProcessId(h, Some(&mut pid));
-            if is_own_process(pid) {
+            if s.owner.matches(pid) {
                 s.found = Some(h);
                 return false.into();
             }
         }
         true.into()
     }
-    let mut s = State { title: title.encode_utf16().collect(), found: None };
+    let mut s = State {
+        title: title.encode_utf16().collect(),
+        owner,
+        found: None,
+    };
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut s as *mut State as isize));
     }

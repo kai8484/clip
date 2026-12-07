@@ -99,7 +99,7 @@ export default {
     if (!SLUG_RE.test(name)) {
       return notFound();
     }
-    return serveCached(request, ctx, () => handlePage(request, env, url, name));
+    return serveCached(request, ctx, () => handlePage(request, env, url, name), true);
   },
 
   // Hourly Cron trigger: deletes objects whose age exceeds the current TTL setting.
@@ -112,7 +112,7 @@ export default {
 // cacheable; misses are (re)stored in the background, but only when the response is actually
 // cacheable. Expiring responses (a short max-age from a shortened TTL) must never be pinned at the
 // edge, otherwise they would outlive the TTL they were capped for.
-async function serveCached(request, ctx, render) {
+async function serveCached(request, ctx, render, varyUserAgent = false) {
   if (request.method !== "GET" || !edgeCache) {
     return render();
   }
@@ -120,16 +120,30 @@ async function serveCached(request, ctx, render) {
     return render();
   }
 
-  const cached = await edgeCache.match(request);
+  const cacheKey = varyUserAgent ? userAgentCacheKey(request) : request;
+  const cached = await edgeCache.match(cacheKey);
   if (cached) {
     return cached;
   }
 
   const response = await render();
   if (response.status === 200 && isCacheableResponse(response)) {
-    ctx?.waitUntil(edgeCache.put(request, response.clone()));
+    ctx?.waitUntil(edgeCache.put(cacheKey, response.clone()));
   }
   return response;
+}
+
+// Discord's crawler is answered with a redirect (never cached), but the edge cache is keyed by URL
+// and ignores Vary. Split the cache key by user-agent class so a cached browser page can never be
+// served to Discord, or a Discord response to a browser.
+function userAgentCacheKey(request) {
+  const url = new URL(request.url);
+  url.searchParams.set("__embed", isDiscordBot(request) ? "discord" : "browser");
+  return new Request(url.toString(), { method: "GET" });
+}
+
+function isDiscordBot(request) {
+  return /discordbot/i.test(request.headers.get("User-Agent") || "");
 }
 
 // A response is only stored at the edge when its Cache-Control opts into a positive lifetime.
@@ -549,6 +563,22 @@ async function handlePage(request, env, url, slug) {
     return notFound();
   }
 
+  // Discord's crawler renders an HTML OpenGraph page as an embed box and falls back to the URL
+  // slug as a blue title when og:title is missing. Bounce it straight to the MP4 instead: Discord
+  // then shows a native video player with just the link, no embed box and no title. no-store keeps
+  // the redirect out of the edge cache so it can never be served to a browser (or vice versa).
+  if (isDiscordBot(request)) {
+    return new Response(null, {
+      status: 302,
+      headers: withSecurityHeaders(
+        new Headers({
+          Location: `${url.origin}/${slug}.mp4`,
+          "Cache-Control": "no-store",
+        }),
+      ),
+    });
+  }
+
   const headers = new Headers({
     "Content-Type": "text/html; charset=utf-8",
     "Cache-Control": pageCacheControl(ttlSeconds, remaining),
@@ -569,6 +599,7 @@ async function handlePage(request, env, url, slug) {
   const thumbUrl = hasThumb ? `${url.origin}/${slug}.png` : null;
 
   const escTitle = escapeHtml(title);
+  const titleTag = `  <title>${escTitle} — clip</title>\n`;
   const escPageUrl = escapeHtml(pageUrl);
   const escVideoUrl = escapeHtml(videoUrl);
   const componentEmbedTag = buildComponentEmbedTag(title, pageUrl, videoUrl);
@@ -595,9 +626,7 @@ async function handlePage(request, env, url, slug) {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${escTitle} — clip</title>
-  <meta property="og:type" content="video.other" />
-  <meta property="og:title" content="${escTitle}" />
+${titleTag}  <meta property="og:type" content="video.other" />
   <meta property="og:url" content="${escPageUrl}" />
   <meta property="og:video" content="${escVideoUrl}" />
   <meta property="og:video:secure_url" content="${escVideoUrl}" />
@@ -927,6 +956,12 @@ async function handleAdmin(request, env, ctx, url) {
     }
     return adminDeleteClips(env, ctx, url, auth);
   }
+  if (path.startsWith("/admin/clips/")) {
+    if (request.method !== "DELETE") {
+      return methodNotAllowed("DELETE");
+    }
+    return adminDeleteClip(env, ctx, url, auth, path.slice("/admin/clips/".length));
+  }
   if (path === "/admin/invites") {
     if (request.method !== "POST") {
       return methodNotAllowed("POST");
@@ -1081,6 +1116,31 @@ async function adminDeleteClips(env, ctx, url, auth) {
   await purgeEdgeCache(ctx, url, keys);
 
   return json({ ok: true, scope, deletedObjects, deletedClips });
+}
+
+// Deletes one clip's video and thumbnail. Friends may only remove objects they own; the owner may
+// remove any clip.
+async function adminDeleteClip(env, ctx, url, auth, rawSlug) {
+  let slug;
+  try {
+    slug = decodeURIComponent(rawSlug);
+  } catch {
+    return json({ error: "Invalid clip name" }, 400);
+  }
+  if (!SLUG_RE.test(slug)) {
+    return json({ error: "Slug must match [A-Za-z0-9_-]{1,80}" }, 400);
+  }
+
+  const keys = (await listAllObjects(env))
+    .filter((obj) => obj.key === `${slug}.mp4` || obj.key === `${slug}.png`)
+    .filter((obj) => auth.role === "owner" || objectOwner(obj) === auth.ownerId)
+    .map((obj) => obj.key);
+
+  const deletedClips = keys.filter((key) => key.endsWith(".mp4")).length;
+  const deletedObjects = await deleteKeys(env, keys);
+  await purgeEdgeCache(ctx, url, keys);
+
+  return json({ ok: true, slug, deletedObjects, deletedClips });
 }
 
 async function adminCreateInvite(request, env, auth) {

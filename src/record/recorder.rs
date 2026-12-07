@@ -30,8 +30,6 @@ pub enum Cmd {
     Stop,
 }
 
-/// Tray uses a subset of events; `devtools` modes print all of them.
-#[cfg_attr(not(feature = "devtools"), allow(dead_code))]
 pub enum Event {
     Started(String),
     Saved(std::path::PathBuf),
@@ -169,11 +167,20 @@ impl Channel {
     /// Ensures `want` (or `fallback`) is open. Opens the new source before dropping the old one
     /// so a failed retry never cuts off currently recording audio.
     fn sync(&mut self, want: Option<Source>, fallback: Option<Source>, now: i64, name: &str) {
+        // Fast path on every capture frame: already recording the primary requested source.
+        if let (Some(a), Some(w)) = (&self.audio, &want) {
+            if a.source == *w {
+                return;
+            }
+        }
         let sources = [want, fallback];
         let sources = || sources.iter().flatten();
         if sources().next().is_none() {
-            self.audio = None;
-            self.buf = AudioBuf::default();
+            if self.audio.is_some() {
+                self.audio = None;
+                self.buf = AudioBuf::default();
+            }
+            self.failed.clear();
             return;
         }
         // Only retain failures for currently requested sources (don't accumulate old games).
@@ -238,7 +245,12 @@ impl AudioState {
         let pid = self.game.pid();
         let game = pid.filter(|_| cfg.game_audio).map(Source::Only);
         self.game_ch.sync(game, None, now, "game");
-        self.mic.sync(cfg.mic_audio.then(|| Source::Mic(cfg.mic_device.clone())), None, now, "microphone");
+        // Skip cloning `mic_device` on every capture frame when the mic is already open on it.
+        let mic_already_ok = cfg.mic_audio
+            && matches!(&self.mic.audio, Some(a) if matches!(&a.source, Source::Mic(id) if id == &cfg.mic_device));
+        if !mic_already_ok {
+            self.mic.sync(cfg.mic_audio.then(|| Source::Mic(cfg.mic_device.clone())), None, now, "microphone");
+        }
         // Desktop = everything except the game; fall back to full system if exclusion fails.
         let (desk, fallback) = match pid {
             Some(p) => (Source::AllBut(p), Some(Source::System)),

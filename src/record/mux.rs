@@ -146,7 +146,7 @@ impl TopBox {
 /// Moves `moov` ahead of `mdat` ("faststart") so playback can start from the first bytes instead of
 /// seeking to the end of the file. Rewrites into a sibling temp file created with `create_new`, then
 /// replaces the muxed file in one rename. Returns `true` when the file was rewritten.
-fn faststart(path: &Path) -> Result<bool> {
+pub(crate) fn faststart(path: &Path) -> Result<bool> {
     let mut src = File::open(path)?;
     let len = src.metadata()?.len();
     let boxes = read_boxes(&mut src, len)?;

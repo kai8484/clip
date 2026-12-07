@@ -14,4 +14,5 @@ pub mod log;
 pub mod mf;
 pub mod record;
 pub mod share;
+pub mod trim;
 pub mod ui_kit;

@@ -366,6 +366,41 @@ test("the clip page puts a compact download clip software CTA and 5 distinct dan
   assert.match(html, /Download MP4<\/a>/);
 });
 
+test("Discordbot is redirected to the MP4 while a browser gets the HTML watch page", async () => {
+  const bucket = new MockBucket();
+  await upload(bucket, "embed", mp4Body("embed"));
+
+  // Discord's crawler gets a 302 straight to the video so it renders a native player with no
+  // embed box and no title (case-insensitive User-Agent match).
+  for (const method of ["GET", "HEAD"]) {
+    const botRes = await get(bucket, "/embed", {
+      method,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (compatible; DiScOrDbOt/2.0; +https://discordapp.com)",
+      },
+    });
+    assert.equal(botRes.status, 302, `${method} should redirect Discordbot`);
+    assert.equal(botRes.headers.get("Location"), "https://clips.test/embed.mp4");
+    assert.equal(botRes.headers.get("Cache-Control"), "no-store");
+    assert.equal(await botRes.text(), "");
+  }
+
+  // A missing clip still 404s for Discordbot instead of redirecting to a dead MP4.
+  const missing = await get(bucket, "/nope", {
+    headers: { "User-Agent": "Discordbot/2.0" },
+  });
+  assert.equal(missing.status, 404);
+
+  // A normal browser keeps the full HTML watch page with its <title>.
+  const browserRes = await get(bucket, "/embed", { headers: { "User-Agent": "Mozilla/5.0" } });
+  assert.equal(browserRes.status, 200);
+  assert.equal(browserRes.headers.get("Content-Type"), "text/html; charset=utf-8");
+  const browserHtml = await browserRes.text();
+  assert.match(browserHtml, /<title>embed — clip<\/title>/);
+  assert.match(browserHtml, /<meta property="og:video" content="https:\/\/clips\.test\/embed\.mp4" \/>/);
+  assert.match(browserHtml, /<video /);
+});
+
 test("upload requires the right key", async () => {
   const bucket = new MockBucket();
   const bytes = mp4Body();
@@ -819,6 +854,44 @@ test("friends can only delete their own clips", async () => {
   });
   assert.equal(invalid.status, 400);
   assert.deepEqual(keys(bucket), [INVITES_KEY, "owner-clip.mp4"].sort());
+});
+
+test("deletes one clip by slug and leaves the rest", async () => {
+  const bucket = new MockBucket();
+  const invite = await createInvite(bucket, { label: "Ada" });
+  await upload(bucket, "keep-me", mp4Body("keep-me"));
+  await uploadAs(bucket, invite.token, "friend-clip", mp4Body("friend-clip"));
+  await uploadAs(bucket, invite.token, "friend-clip", pngBody(), "png");
+
+  const deleted = await adminFetch(bucket, "/admin/clips/friend-clip", {
+    method: "DELETE",
+    token: invite.token,
+  });
+  assert.equal(deleted.status, 200);
+  assert.deepEqual(await deleted.json(), {
+    ok: true,
+    slug: "friend-clip",
+    deletedObjects: 2,
+    deletedClips: 1,
+  });
+  assert.deepEqual(keys(bucket), [INVITES_KEY, "keep-me.mp4"].sort());
+
+  // A friend cannot delete the owner's clip, and an invalid slug is rejected.
+  const forbidden = await adminFetch(bucket, "/admin/clips/keep-me", {
+    method: "DELETE",
+    token: invite.token,
+  });
+  assert.equal(forbidden.status, 200);
+  assert.deepEqual(await forbidden.json(), {
+    ok: true,
+    slug: "keep-me",
+    deletedObjects: 0,
+    deletedClips: 0,
+  });
+  assert.deepEqual(keys(bucket), [INVITES_KEY, "keep-me.mp4"].sort());
+
+  const invalid = await adminFetch(bucket, "/admin/clips/bad.slug", { method: "DELETE" });
+  assert.equal(invalid.status, 400);
 });
 
 test("owner deletes mine vs all and never the meta objects", async () => {

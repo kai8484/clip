@@ -22,20 +22,35 @@ jobs:
         with:
           components: clippy
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: tauri/ui/package-lock.json
-
-      - name: Build frontend
-        run: |
-          npm --prefix tauri/ui ci
-          npm --prefix tauri/ui run build
-
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ hashFiles('.github/workflows/build.yml') }}
+
+      # gpui compiles its HLSL shaders with the Windows SDK's fxc.exe; the runner only has it on
+      # PATH for some SDK layouts, so point the build script at the newest one we can find.
+      # This must run before any cargo step: clippy also builds gpui's build script.
+      - name: Locate fxc.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GPUI_FXC_PATH) {
+            Write-Host "GPUI_FXC_PATH already set: $env:GPUI_FXC_PATH"
+            exit 0
+          }
+          $root = 'C:\Program Files (x86)\Windows Kits\10\bin'
+          $preferred = Join-Path $root '10.0.26100.0\x64\fxc.exe'
+          $fxc = if (Test-Path $preferred) {
+            $preferred
+          } else {
+            Get-ChildItem -Path $root -Directory |
+              Sort-Object { try { [version]$_.Name } catch { [version]'0.0' } } -Descending |
+              ForEach-Object { Join-Path $_.FullName 'x64\fxc.exe' } |
+              Where-Object { Test-Path $_ } |
+              Select-Object -First 1
+          }
+          if (-not $fxc) { throw "fxc.exe not found under $root" }
+          Write-Host "GPUI_FXC_PATH=$fxc"
+          "GPUI_FXC_PATH=$fxc" >> $env:GITHUB_ENV
 
       - name: Check (devtools)
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}

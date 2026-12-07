@@ -6,5 +6,5 @@ pub mod clock;
 mod convert;
 mod encoder;
 mod game;
-mod mux;
+pub(crate) mod mux;
 pub mod recorder;

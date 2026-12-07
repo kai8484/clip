@@ -5,20 +5,26 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 /// Directory containing the running executable (without the filename).
 pub fn exe_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_else(std::env::temp_dir)
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(std::env::temp_dir)
+    })
+    .clone()
 }
 
 /// Data and log directory: `<exe>\data`.
 pub fn app_dir() -> PathBuf {
-    exe_dir().join("data")
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| exe_dir().join("data")).clone()
 }
 
 fn timestamp() -> String {

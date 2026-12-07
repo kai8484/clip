@@ -40,17 +40,37 @@ pub fn is_video(p: &Path) -> bool {
 }
 
 /// `"clip_2026-11-15_23-38-30"` (or legacy `"Clippy_..."`) -> `"15/11 · 23:38:30"`.
-pub fn pretty_name(p: &Path) -> String {
-    let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let rest = stem.strip_prefix("clip_").or_else(|| stem.strip_prefix("Clippy_"));
-    if let Some(rest) = rest {
-        let parts: Vec<&str> = rest.split(['_', '-']).collect();
-        if parts.len() >= 6 && parts[..6].iter().all(|x| x.chars().all(|c| c.is_ascii_digit())) {
-            let extra = if parts.len() > 6 { format!(" ({})", parts[6..].join(" ")) } else { String::new() };
-            return format!("{}/{} · {}:{}:{}{}", parts[2], parts[1], parts[3], parts[4], parts[5], extra);
+pub fn pretty_stem(stem: &str) -> String {
+    if let Some(rest) = stem.strip_prefix("clip_").or_else(|| stem.strip_prefix("Clippy_")) {
+        let mut it = rest.split(['_', '-']);
+        let parts = [it.next(), it.next(), it.next(), it.next(), it.next(), it.next()];
+        if let [Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(s)] = parts {
+            if [y, mo, d, h, mi, s]
+                .iter()
+                .all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
+            {
+                let mut out = format!("{d}/{mo} · {h}:{mi}:{s}");
+                if let Some(first) = it.next() {
+                    out.push_str(" (");
+                    out.push_str(first);
+                    for extra in it {
+                        out.push(' ');
+                        out.push_str(extra);
+                    }
+                    out.push(')');
+                }
+                return out;
+            }
         }
     }
-    stem
+    stem.to_string()
+}
+
+pub fn pretty_name(p: &Path) -> String {
+    match p.file_stem() {
+        Some(s) => pretty_stem(&s.to_string_lossy()),
+        None => String::new(),
+    }
 }
 
 /// Valid Windows folder name: non-empty, no trailing period, and no forbidden characters.
@@ -167,10 +187,10 @@ pub fn recycle(p: &Path) -> std::io::Result<()> {
 // --- Media Foundation probe and cover ---------------------------------------------------
 
 /// What is known about a file without decoding it.
-struct Probe {
-    duration: i64,
-    width: u32,
-    height: u32,
+pub(crate) struct Probe {
+    pub(crate) duration: i64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
     subtype: GUID,
 }
 
@@ -186,16 +206,16 @@ impl Probe {
     }
 }
 
-fn unpack(v: u64) -> (u32, u32) {
+pub(crate) fn unpack(v: u64) -> (u32, u32) {
     ((v >> 32) as u32, v as u32)
 }
 
-fn pack(a: u32, b: u32) -> u64 {
+pub(crate) fn pack(a: u32, b: u32) -> u64 {
     ((a as u64) << 32) | b as u64
 }
 
 /// `low_latency`: the decoder outputs each frame as soon as it has it (for single frames).
-unsafe fn reader(path: &Path, video_processing: bool, d3d: Option<&IMFDXGIDeviceManager>, low_latency: bool) -> Result<IMFSourceReader> {
+pub(crate) unsafe fn reader(path: &Path, video_processing: bool, d3d: Option<&IMFDXGIDeviceManager>, low_latency: bool) -> Result<IMFSourceReader> {
     let mut a = None;
     MFCreateAttributes(&mut a, 4)?;
     let a = a.unwrap();
@@ -226,7 +246,7 @@ fn d3d_slot() -> &'static Mutex<Option<SharedMgr>> {
 }
 
 /// Shared GPU device manager, created on first use.
-fn d3d_manager() -> Result<IMFDXGIDeviceManager> {
+pub(crate) fn d3d_manager() -> Result<IMFDXGIDeviceManager> {
     let mut slot = d3d_slot().lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(m) = slot.as_ref() {
         return Ok(m.0.clone());
@@ -268,14 +288,14 @@ unsafe fn create_d3d_manager() -> Result<IMFDXGIDeviceManager> {
     Ok(mgr)
 }
 
-unsafe fn seek(r: &IMFSourceReader, t: i64) -> Result<()> {
+pub(crate) unsafe fn seek(r: &IMFSourceReader, t: i64) -> Result<()> {
     r.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(t.max(0)))?;
     Ok(())
 }
 
 /// Metadata read through the probe reader, returned with that same open reader so the cover decode
 /// does not open the file a second time.
-fn probe(path: &Path) -> Result<(Probe, IMFSourceReader)> {
+pub(crate) fn probe(path: &Path) -> Result<(Probe, IMFSourceReader)> {
     unsafe {
         let r = reader(path, true, None, true)?;
         let duration = r
@@ -636,21 +656,41 @@ fn nv12_to_rgb(y: &[u8], uv: &[u8], w: usize, h: usize, stride: usize) -> Result
         .and_then(|n| n.checked_mul(3))
         .ok_or_else(|| anyhow!("video frame size overflow"))?;
     let mut rgb = vec![0u8; out_len];
+    let uv_row_w = w.div_ceil(2) * 2;
+    let fast_bounds = w <= stride
+        && h.checked_mul(stride).is_some_and(|n| y.len() >= n)
+        && h.div_ceil(2).checked_mul(stride).is_some_and(|n| uv.len() >= n)
+        && uv_row_w <= stride;
     for row in 0..h {
         let y0 = row * stride;
         let uv0 = (row / 2) * stride;
-        for x in 0..w {
-            let c = x & !1;
-            let (luma, u, v) = match (y.get(y0 + x), uv.get(uv0 + c), uv.get(uv0 + c + 1)) {
-                (Some(&a), Some(&b), Some(&d)) => (a, b, d),
-                _ => (16, 128, 128),
-            };
-            // `d` is Cb and `e` is Cr; both are centred on 128.
-            let (c, d, e) = ((luma as i32 - 16).max(0), u as i32 - 128, v as i32 - 128);
-            let i = (row * w + x) * 3;
-            rgb[i] = ((298 * c + 459 * e + 128) >> 8).clamp(0, 255) as u8;
-            rgb[i + 1] = ((298 * c - 55 * d - 136 * e + 128) >> 8).clamp(0, 255) as u8;
-            rgb[i + 2] = ((298 * c + 541 * d + 128) >> 8).clamp(0, 255) as u8;
+        let out_row = &mut rgb[row * w * 3..(row + 1) * w * 3];
+        if fast_bounds {
+            let y_row = &y[y0..y0 + w];
+            let uv_row = &uv[uv0..uv0 + uv_row_w];
+            for (x, dst) in out_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let c = (y_row[x] as i32 - 16).max(0);
+                let uv_i = x & !1;
+                let d = uv_row[uv_i] as i32 - 128;
+                let e = uv_row[uv_i + 1] as i32 - 128;
+                let c298 = 298 * c + 128;
+                dst[0] = ((c298 + 459 * e) >> 8).clamp(0, 255) as u8;
+                dst[1] = ((c298 - 55 * d - 136 * e) >> 8).clamp(0, 255) as u8;
+                dst[2] = ((c298 + 541 * d) >> 8).clamp(0, 255) as u8;
+            }
+        } else {
+            for (x, dst) in out_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let uv_i = x & !1;
+                let (luma, u, v) = match (y.get(y0 + x), uv.get(uv0 + uv_i), uv.get(uv0 + uv_i + 1)) {
+                    (Some(&a), Some(&b), Some(&d)) => (a, b, d),
+                    _ => (16, 128, 128),
+                };
+                let (c, d, e) = ((luma as i32 - 16).max(0), u as i32 - 128, v as i32 - 128);
+                let c298 = 298 * c + 128;
+                dst[0] = ((c298 + 459 * e) >> 8).clamp(0, 255) as u8;
+                dst[1] = ((c298 - 55 * d - 136 * e) >> 8).clamp(0, 255) as u8;
+                dst[2] = ((c298 + 541 * d) >> 8).clamp(0, 255) as u8;
+            }
         }
     }
     Ok(rgb)
@@ -664,7 +704,10 @@ fn downscale_rgb(src: &[u8], sw: usize, sh: usize, max_w: u32) -> (u32, u32, Vec
     let Some(src_len) = sw.checked_mul(sh).and_then(|n| n.checked_mul(3)) else {
         return (0, 0, Vec::new());
     };
-    let src = &src[..src.len().min(src_len)];
+    if src.len() < src_len {
+        return (0, 0, Vec::new());
+    }
+    let src = &src[..src_len];
     let target_w = max_w as usize;
     if sw <= target_w {
         return (sw as u32, sh as u32, src.to_vec());
@@ -674,28 +717,28 @@ fn downscale_rgb(src: &[u8], sw: usize, sh: usize, max_w: u32) -> (u32, u32, Vec
     let Some(cap) = dw.checked_mul(dh).and_then(|n| n.checked_mul(3)) else {
         return (0, 0, Vec::new());
     };
-    let mut rgb = Vec::with_capacity(cap);
+    let mut rgb = vec![0u8; cap];
+    let row_bytes = sw * 3;
     for y in 0..dh {
         let y0 = y * sh / dh;
         let y1 = ((y + 1) * sh / dh).max(y0 + 1).min(sh);
-        for x in 0..dw {
+        let dst_row = &mut rgb[y * dw * 3..(y + 1) * dw * 3];
+        for (x, dst) in dst_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let x0 = x * sw / dw;
             let x1 = ((x + 1) * sw / dw).max(x0 + 1).min(sw);
-            let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+            let n = ((y1 - y0) * (x1 - x0)) as u32;
             for sy in y0..y1 {
-                let row = sy * sw * 3;
-                for sx in x0..x1 {
-                    let i = row + sx * 3;
-                    if let Some(px) = src.get(i..i + 3) {
-                        r += px[0] as u32;
-                        g += px[1] as u32;
-                        b += px[2] as u32;
-                        n += 1;
-                    }
+                let slice = &src[sy * row_bytes + x0 * 3..sy * row_bytes + x1 * 3];
+                for px in slice.as_chunks::<3>().0 {
+                    r += px[0] as u32;
+                    g += px[1] as u32;
+                    b += px[2] as u32;
                 }
             }
-            let n = n.max(1);
-            rgb.extend_from_slice(&[(r / n) as u8, (g / n) as u8, (b / n) as u8]);
+            dst[0] = (r / n) as u8;
+            dst[1] = (g / n) as u8;
+            dst[2] = (b / n) as u8;
         }
     }
     (dw as u32, dh as u32, rgb)
@@ -748,7 +791,7 @@ fn check_lock2d(p_non_null: bool, pitch: i32, len: usize, row: usize, h: usize) 
 }
 
 /// Validates a plain contiguous RGB32 buffer and returns the pointer of row 0.
-unsafe fn check_contiguous(p: *const u8, stride: i32, len: usize, row: usize, h: usize) -> Result<*const u8> {
+pub(crate) unsafe fn check_contiguous(p: *const u8, stride: i32, len: usize, row: usize, h: usize) -> Result<*const u8> {
     if p.is_null() || stride == 0 || (stride.unsigned_abs() as usize) < row {
         return Err(anyhow!("decoder returned an invalid RGB32 stride"));
     }

@@ -1,18 +1,6 @@
-//! Shared motion timing and text helpers used by the Tauri UI.
+//! Shared motion accessibility and formatting helpers.
 
 use std::sync::OnceLock;
-
-pub const T_TOGGLE: f32 = 0.15;
-
-/// Cubic ease-in-out (0..1 -> 0..1).
-pub fn ease_in_out(t: f32) -> f32 {
-    if t < 0.5 {
-        4.0 * t * t * t
-    } else {
-        let f = 2.0 * t - 2.0;
-        0.5 * f * f * f + 1.0
-    }
-}
 
 /// Respects Windows "Animation effects" setting: disables motion when turned off.
 pub fn reduced_motion() -> bool {

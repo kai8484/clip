@@ -649,7 +649,6 @@ pub fn parse_release_json(json: &str) -> Option<ReleaseInfo> {
 /// A verified update, ready to download.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateInfo {
-    pub tag: String,
     pub version: String,
     pub notes_url: String,
     pub asset_url: String,
@@ -760,7 +759,6 @@ pub fn check_for_update(
 
     Ok(CheckOutcome {
         status: CheckStatus::Available(UpdateInfo {
-            tag: release.tag,
             version: release.version,
             notes_url: release.notes_url,
             asset_url,
@@ -1126,7 +1124,6 @@ mod tests {
 
     fn update_info(asset_url: &str, bytes: &[u8]) -> UpdateInfo {
         UpdateInfo {
-            tag: "v0.1.1".into(),
             version: "0.1.1".into(),
             notes_url: "https://github.com/kai8484/clip/releases/tag/v0.1.1".into(),
             asset_url: asset_url.to_string(),

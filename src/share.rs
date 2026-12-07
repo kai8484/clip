@@ -26,9 +26,6 @@ const DROPEFFECT_COPY: u32 = 1;
 const CLIPBOARD_OPEN_ATTEMPTS: u32 = 10;
 const CLIPBOARD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
 
-/// Clips below this size are shared automatically instead of waiting for an explicit upload.
-pub const AUTO_UPLOAD_MAX_BYTES: u64 = 10 * 1024 * 1024;
-
 // 9 random bytes encode to exactly 12 base64url characters (72 bits of entropy).
 const SHARE_SLUG_BYTES: usize = 9;
 const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
@@ -372,12 +369,17 @@ fn winhttp_request(
             if WinHttpQueryDataAvailable(req.0, &mut avail).is_err() || avail == 0 {
                 break;
             }
-            let mut chunk = vec![0u8; avail as usize];
+            let start = resp_bytes.len();
+            resp_bytes.resize(start + avail as usize, 0);
             let mut read: u32 = 0;
-            if WinHttpReadData(req.0, chunk.as_mut_ptr().cast(), avail, &mut read).is_err() || read == 0 {
+            if WinHttpReadData(req.0, resp_bytes[start..].as_mut_ptr().cast(), avail, &mut read)
+                .is_err()
+                || read == 0
+            {
+                resp_bytes.truncate(start);
                 break;
             }
-            resp_bytes.extend_from_slice(&chunk[..read as usize]);
+            resp_bytes.truncate(start + read as usize);
         }
 
         Ok((status, String::from_utf8_lossy(&resp_bytes).into_owned()))
@@ -444,14 +446,6 @@ unsafe fn write_all_winhttp(req: *mut c_void, mut data: &[u8]) -> Result<(), Str
         data = &data[written as usize..];
     }
     Ok(())
-}
-
-/// Whether a just-saved clip is small enough to share automatically.
-pub fn should_auto_upload(size_bytes: u64, share_url: &str, share_key: &str) -> bool {
-    size_bytes > 0
-        && size_bytes < AUTO_UPLOAD_MAX_BYTES
-        && !share_url.trim().is_empty()
-        && !share_key.trim().is_empty()
 }
 
 /// Uploads a clip (and optional thumbnail) to the configured Cloudflare Worker without re-encoding.
@@ -563,14 +557,10 @@ pub struct R2Stats {
     pub clip_count: u64,
     #[serde(rename(deserialize = "objectCount"))]
     pub object_count: u64,
-    #[serde(rename(deserialize = "expiredCount"))]
-    pub expired_count: u64,
     #[serde(rename(deserialize = "bucketUsedBytes"))]
     pub bucket_used_bytes: u64,
     #[serde(rename(deserialize = "bucketClipCount"))]
     pub bucket_clip_count: u64,
-    #[serde(rename(deserialize = "bucketObjectCount"))]
-    pub bucket_object_count: u64,
     #[serde(rename(deserialize = "freeTierBytes"))]
     pub free_tier_bytes: u64,
     #[serde(rename(deserialize = "quotaBytes"))]
@@ -589,23 +579,15 @@ pub struct R2Friend {
     pub ttl_seconds: u64,
     #[serde(rename(deserialize = "quotaBytes"))]
     pub quota_bytes: u64,
-    /// Epoch milliseconds, as sent by the Worker (`Date.now()`).
-    #[serde(rename(deserialize = "createdAt"))]
-    pub created_at: u64,
     #[serde(rename(deserialize = "usedBytes"))]
     pub used_bytes: u64,
     #[serde(rename(deserialize = "clipCount"))]
     pub clip_count: u64,
-    #[serde(rename(deserialize = "objectCount"))]
-    pub object_count: u64,
 }
 
-/// Outcome of deleting clips (`scope` = `mine` or `all`).
+/// Outcome of deleting clips.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PurgeR2Result {
-    pub scope: String,
-    #[serde(rename(deserialize = "deletedObjects"))]
-    pub deleted_objects: u64,
     #[serde(rename(deserialize = "deletedClips"))]
     pub deleted_clips: u64,
 }
@@ -620,9 +602,6 @@ pub struct CreatedR2Invite {
 /// Outcome of revoking one friend invite.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RevokeInviteResult {
-    pub id: String,
-    #[serde(rename(deserialize = "deletedObjects"))]
-    pub deleted_objects: u64,
     #[serde(rename(deserialize = "deletedClips"))]
     pub deleted_clips: u64,
 }
@@ -752,6 +731,29 @@ pub fn delete_all_r2_clips(
     parse_worker_json("delete", &body)
 }
 
+/// Deletes one shared clip's video and thumbnail from R2, returning how many objects went away.
+pub fn delete_r2_clip(base_url: &str, upload_key: &str, slug: &str) -> Result<u64, String> {
+    let slug = slug.trim();
+    if slug.is_empty()
+        || !slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("Clip slug is invalid.".into());
+    }
+    let path = format!("{ADMIN_CLIPS_PATH}/{slug}");
+    let (status, body) = admin_request(base_url, upload_key, w!("DELETE"), &path, None)?;
+    if !(200..300).contains(&status) {
+        return Err(admin_failure("delete the shared clip", status, &body));
+    }
+    #[derive(Deserialize)]
+    struct DeleteClipResult {
+        #[serde(rename(deserialize = "deletedObjects"))]
+        deleted_objects: u64,
+    }
+    parse_worker_json("delete", &body).map(|r: DeleteClipResult| r.deleted_objects)
+}
+
 /// Worker's `POST /admin/invites` payload back to us; `token` is the secret half of the invite.
 #[derive(Deserialize)]
 struct WorkerInviteResponse {
@@ -762,9 +764,6 @@ struct WorkerInviteResponse {
     ttl_seconds: u64,
     #[serde(rename = "quotaBytes")]
     quota_bytes: u64,
-    /// Epoch milliseconds, as sent by the Worker (`Date.now()`).
-    #[serde(rename = "createdAt")]
-    created_at: u64,
 }
 
 impl WorkerInviteResponse {
@@ -775,10 +774,8 @@ impl WorkerInviteResponse {
                 label: self.label,
                 ttl_seconds: self.ttl_seconds,
                 quota_bytes: self.quota_bytes,
-                created_at: self.created_at,
                 used_bytes: 0,
                 clip_count: 0,
-                object_count: 0,
             },
             invite_code,
         }
@@ -1065,9 +1062,13 @@ impl ShareStore {
         modified_ms: u64,
         base_url: &str,
     ) -> Option<ShareRecord> {
+        let records = self.lock_records();
+        if records.is_empty() {
+            return None;
+        }
         let key = share_record_key(path);
         let wanted_base = base_url.trim().trim_end_matches('/');
-        self.lock_records()
+        records
             .get(&key)
             .filter(|rec| {
                 rec.size_bytes == size_bytes
@@ -1077,15 +1078,24 @@ impl ShareStore {
             .cloned()
     }
 
+    /// Runs `f` with a single lock over the stored records (used by gallery scans to avoid
+    /// locking the mutex once per clip).
+    pub fn with_records<R>(&self, f: impl FnOnce(&HashMap<String, ShareRecord>) -> R) -> R {
+        f(&self.lock_records())
+    }
+
     pub fn record(&self, path: &Path, record: ShareRecord) {
         self.lock_records().insert(share_record_key(path), record);
         self.persist();
     }
 
-    pub fn remove(&self, path: &Path) {
-        if self.lock_records().remove(&share_record_key(path)).is_some() {
+    /// Drops the record for `path` and returns it, so callers can clean up its R2 object too.
+    pub fn remove(&self, path: &Path) -> Option<ShareRecord> {
+        let removed = self.lock_records().remove(&share_record_key(path));
+        if removed.is_some() {
             self.persist();
         }
+        removed
     }
 
     /// Forgets every cached upload pointing at `base_url`, e.g. after the bucket was wiped.
@@ -1209,26 +1219,6 @@ mod tests {
             assert_eq!(slug.len(), 12);
             assert!(seen.insert(slug), "duplicate share slug generated");
         }
-    }
-
-    #[test]
-    fn should_auto_upload_respects_size_boundaries() {
-        let base = "https://clips.example.com";
-        let key = "upload-key";
-        assert!(!should_auto_upload(0, base, key));
-        assert!(should_auto_upload(1, base, key));
-        assert!(should_auto_upload(AUTO_UPLOAD_MAX_BYTES - 1, base, key));
-        assert!(!should_auto_upload(AUTO_UPLOAD_MAX_BYTES, base, key));
-        assert!(!should_auto_upload(AUTO_UPLOAD_MAX_BYTES + 1, base, key));
-    }
-
-    #[test]
-    fn should_auto_upload_requires_share_target() {
-        assert!(!should_auto_upload(1024, "", "upload-key"));
-        assert!(!should_auto_upload(1024, "   ", "upload-key"));
-        assert!(!should_auto_upload(1024, "https://clips.example.com", ""));
-        assert!(!should_auto_upload(1024, "https://clips.example.com", " \t"));
-        assert!(should_auto_upload(1024, " https://clips.example.com ", " upload-key "));
     }
 
     fn hdrop_u32(bytes: &[u8], offset: usize) -> u32 {
@@ -1441,8 +1431,9 @@ mod tests {
         let clip = Path::new(r"C:\clips\clip.mp4");
         let base = "https://clips.example.com";
         store.record(clip, sample_record(base));
-        store.remove(clip);
+        let removed = store.remove(clip).expect("existing record is returned");
 
+        assert_eq!(removed.slug, "abc123");
         assert!(!matches(&store, clip, base));
         assert!(!matches(&ShareStore::load(path), clip, base));
         store.remove(clip);
@@ -1463,10 +1454,8 @@ mod tests {
                 used_bytes: 44_302_417,
                 clip_count: 4,
                 object_count: 8,
-                expired_count: 1,
                 bucket_used_bytes: 90_000_000,
                 bucket_clip_count: 9,
-                bucket_object_count: 18,
                 free_tier_bytes: 10_000_000_000,
                 quota_bytes: 0,
                 ttl_seconds: 259_200,
@@ -1475,29 +1464,26 @@ mod tests {
                     label: "Alex".to_string(),
                     ttl_seconds: 604_800,
                     quota_bytes: 2_000_000_000,
-                    created_at: 1_795_785_000_000,
                     used_bytes: 1_234,
                     clip_count: 2,
-                    object_count: 4,
                 }],
             }
         );
         assert_eq!(
             serde_json::to_string(&stats).unwrap(),
             concat!(
-                r#"{"role":"owner","label":null,"used_bytes":44302417,"clip_count":4,"object_count":8,"expired_count":1,"bucket_used_bytes":90000000,"bucket_clip_count":9,"bucket_object_count":18,"free_tier_bytes":10000000000,"quota_bytes":0,"ttl_seconds":259200,"friends":["#,
-                r#"{"id":"inv_1","label":"Alex","ttl_seconds":604800,"quota_bytes":2000000000,"created_at":1795785000000,"used_bytes":1234,"clip_count":2,"object_count":4}]}"#,
+                r#"{"role":"owner","label":null,"used_bytes":44302417,"clip_count":4,"object_count":8,"bucket_used_bytes":90000000,"bucket_clip_count":9,"free_tier_bytes":10000000000,"quota_bytes":0,"ttl_seconds":259200,"friends":["#,
+                r#"{"id":"inv_1","label":"Alex","ttl_seconds":604800,"quota_bytes":2000000000,"used_bytes":1234,"clip_count":2}]}"#,
             )
         );
     }
 
     #[test]
-    fn invite_response_deserialize_numeric_created_at_ms() {
+    fn invite_response_deserialize_and_convert() {
         let resp: WorkerInviteResponse = serde_json::from_str(
             r#"{"ok":true,"id":"f_1a2b3c4d","label":"Alex","token":"dG9rZW4","ttlSeconds":604800,"quotaBytes":2000000000,"createdAt":1795785000000}"#,
         )
         .unwrap();
-        assert_eq!(resp.created_at, 1_795_785_000_000u64);
         assert_eq!(resp.ttl_seconds, 604_800);
         assert_eq!(resp.quota_bytes, 2_000_000_000);
 
@@ -1510,10 +1496,8 @@ mod tests {
                 label: "Alex".to_string(),
                 ttl_seconds: 604_800,
                 quota_bytes: 2_000_000_000,
-                created_at: 1_795_785_000_000,
                 used_bytes: 0,
                 clip_count: 0,
-                object_count: 0,
             }
         );
     }
@@ -1536,17 +1520,10 @@ mod tests {
             r#"{"ok":true,"scope":"all","deletedObjects":8,"deletedClips":4}"#,
         )
         .unwrap();
-        assert_eq!(
-            result,
-            PurgeR2Result {
-                scope: "all".to_string(),
-                deleted_objects: 8,
-                deleted_clips: 4,
-            }
-        );
+        assert_eq!(result, PurgeR2Result { deleted_clips: 4 });
         assert_eq!(
             serde_json::to_string(&result).unwrap(),
-            r#"{"scope":"all","deleted_objects":8,"deleted_clips":4}"#
+            r#"{"deleted_clips":4}"#
         );
     }
 
@@ -1556,17 +1533,10 @@ mod tests {
             r#"{"ok":true,"id":"inv_1","deletedObjects":3,"deletedClips":2}"#,
         )
         .unwrap();
-        assert_eq!(
-            result,
-            RevokeInviteResult {
-                id: "inv_1".to_string(),
-                deleted_objects: 3,
-                deleted_clips: 2,
-            }
-        );
+        assert_eq!(result, RevokeInviteResult { deleted_clips: 2 });
         assert_eq!(
             serde_json::to_string(&result).unwrap(),
-            r#"{"id":"inv_1","deleted_objects":3,"deleted_clips":2}"#
+            r#"{"deleted_clips":2}"#
         );
     }
 

@@ -1,0 +1,1286 @@
+//! Clip trimmer: the in-app H.264 preview player, its scrub timeline and the export actions.
+//!
+//! The decoder and the WASAPI renderer live on their own thread (a `ClipPlayerReader` owns COM
+//! objects, which stay on the thread that created them); this view only sends commands and paints
+//! the frames the worker hands back.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::channel::mpsc::{unbounded, UnboundedSender};
+use futures::StreamExt;
+
+use gpui::prelude::*;
+use gpui::{
+    canvas, div, px, relative, rgb, rgba, AnyElement, Bounds, ClickEvent, Context, Corners,
+    EventEmitter, FocusHandle, FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render, RenderImage, Rgba,
+    SharedString, Window,
+};
+
+use clip::app::clips::ClipEntry;
+use clip::app::runtime::SharedApp;
+use clip::mf::RATE;
+use clip::trim::{
+    extract_filmstrip, probe_timeline, ClipPlayerReader, DecodedFrame, TimelineMeta, WasapiAudioOut,
+};
+
+use crate::theme::{
+    ACCENT, BG, BORDER, CONTROL, CONTROL_HOVER, DANGER, FS_CAP, FS_MD, FS_SM, MUTED, RADIUS,
+    SURFACE_DEEP, TEXT,
+};
+use crate::widgets::{
+    bgra_to_render_image, button, fitted_image, meter, spawn_bg, tabular_font, ButtonSize,
+    ButtonVariant, PAGE_PADDING,
+};
+
+// ---- metrics ------------------------------------------------------------------------------
+
+const MIN_GAP_MS: u64 = 200;
+const FILMSTRIP_FRAMES: usize = 12;
+const FILMSTRIP_WIDTH: u32 = 160;
+const HEADER_HEIGHT: f32 = 46.0;
+const FOOTER_HEIGHT: f32 = 58.0;
+const TRACK_HEIGHT: f32 = 46.0;
+const HANDLE_WIDTH: f32 = 8.0;
+const HANDLE_HIT: f32 = 7.0;
+const AUDIO_HEADROOM_MS: f64 = 60.0;
+/// Back-arrow glyph box; the Material path is authored on a 24-unit grid.
+const ICON_SIZE: f32 = 18.0;
+const ICON_UNITS: f32 = 24.0;
+
+const NO_CORNERS: Corners<Pixels> = Corners {
+    top_left: px(0.0),
+    top_right: px(0.0),
+    bottom_right: px(0.0),
+    bottom_left: px(0.0),
+};
+
+// ---- events -------------------------------------------------------------------------------
+
+pub enum TrimmerEvent {
+    Close,
+    ConfirmReplace,
+}
+
+impl EventEmitter<TrimmerEvent> for TrimmerView {}
+
+// ---- playback worker ---------------------------------------------------------------------
+
+enum PlaybackCommand {
+    Play,
+    Pause,
+    Seek(u64),
+    SetMuted(bool),
+    SetRange(u64, u64),
+    Stop,
+}
+
+enum PlaybackUpdate {
+    Frame {
+        image: Arc<RenderImage>,
+        pts_ms: u64,
+    },
+    Failed(SharedString),
+}
+
+struct Player {
+    duration_ms: u64,
+    in_ms: u64,
+    out_ms: u64,
+    playhead_ms: u64,
+    playing: bool,
+    muted: bool,
+    next: Option<DecodedFrame>,
+    anchor: Instant,
+    anchor_ms: u64,
+    audio_buf: Vec<i16>,
+    audio_pos: usize,
+    audio_queued_ms: f64,
+    audio_clock: Instant,
+}
+
+impl Player {
+    fn new(duration_ms: u64) -> Self {
+        let now = Instant::now();
+        Self {
+            duration_ms,
+            in_ms: 0,
+            out_ms: duration_ms,
+            playhead_ms: 0,
+            playing: false,
+            muted: false,
+            next: None,
+            anchor: now,
+            anchor_ms: 0,
+            audio_buf: Vec::new(),
+            audio_pos: 0,
+            audio_queued_ms: 0.0,
+            audio_clock: now,
+        }
+    }
+
+    fn send_frame(&self, tx: &UnboundedSender<PlaybackUpdate>, frame: DecodedFrame) {
+        let pts_ms = frame.pts_ms;
+        if let Some(image) = bgra_to_render_image(frame.width, frame.height, frame.bgra) {
+            let _ = tx.unbounded_send(PlaybackUpdate::Frame { image, pts_ms });
+        }
+    }
+
+    fn clear_audio_buf(&mut self) {
+        self.audio_buf.clear();
+        self.audio_pos = 0;
+        self.audio_queued_ms = 0.0;
+        self.audio_clock = Instant::now();
+    }
+
+    fn service_audio(&mut self, reader: &mut ClipPlayerReader, audio: &mut Option<WasapiAudioOut>) {
+        let Some(out) = audio.as_mut() else { return };
+        let elapsed = self.audio_clock.elapsed().as_secs_f64() * 1000.0;
+        self.audio_clock = Instant::now();
+        self.audio_queued_ms = (self.audio_queued_ms - elapsed).max(0.0);
+        if self.audio_queued_ms > AUDIO_HEADROOM_MS {
+            return;
+        }
+        out.set_muted(self.muted);
+        if self.audio_pos >= self.audio_buf.len() {
+            self.audio_buf.clear();
+            self.audio_pos = 0;
+            match reader.read_audio_chunk() {
+                Ok(Some(pcm)) => self.audio_buf = pcm,
+                Ok(None) | Err(_) => return,
+            }
+        }
+        if let Ok(frames) = out.write_pcm(&self.audio_buf[self.audio_pos..]) {
+            if frames > 0 {
+                self.audio_pos = (self.audio_pos + frames * 2).min(self.audio_buf.len());
+                self.audio_queued_ms += frames as f64 * 1000.0 / RATE as f64;
+            }
+        }
+    }
+
+    fn seek(
+        &mut self,
+        reader: &mut ClipPlayerReader,
+        audio: &mut Option<WasapiAudioOut>,
+        target: u64,
+        tx: &UnboundedSender<PlaybackUpdate>,
+    ) -> Result<(), String> {
+        let target = target.min(self.duration_ms);
+        reader.seek(target)?;
+        if let Some(out) = audio.as_mut() {
+            let _ = out.flush();
+        }
+        self.clear_audio_buf();
+        self.next = None;
+        self.playhead_ms = target;
+        self.anchor = Instant::now();
+        self.anchor_ms = target;
+
+        let mut before: Option<DecodedFrame> = None;
+        let mut after: Option<DecodedFrame> = None;
+        while let Some(frame) = reader.read_video_frame()? {
+            if frame.pts_ms < target {
+                before = Some(frame);
+            } else {
+                after = Some(frame);
+                break;
+            }
+        }
+        self.next = after;
+        if let Some(frame) = before.or_else(|| self.next.take()) {
+            self.send_frame(tx, frame);
+        }
+        Ok(())
+    }
+
+    fn pause(&mut self, audio: &mut Option<WasapiAudioOut>) {
+        if !self.playing {
+            return;
+        }
+        self.playing = false;
+        if let Some(out) = audio.as_mut() {
+            let _ = out.stop();
+            let _ = out.flush();
+        }
+        self.audio_queued_ms = 0.0;
+        self.audio_clock = Instant::now();
+    }
+
+    fn end_or_loop(
+        &mut self,
+        reader: &mut ClipPlayerReader,
+        audio: &mut Option<WasapiAudioOut>,
+        tx: &UnboundedSender<PlaybackUpdate>,
+    ) -> Result<(), String> {
+        // Looping is always on in the trimmer: reaching the out point wraps back to the in point.
+        self.seek(reader, audio, self.in_ms, tx)
+    }
+
+    fn advance(
+        &mut self,
+        reader: &mut ClipPlayerReader,
+        audio: &mut Option<WasapiAudioOut>,
+        tx: &UnboundedSender<PlaybackUpdate>,
+    ) -> Result<(), String> {
+        let now_ms = self.anchor_ms + self.anchor.elapsed().as_millis() as u64;
+        if now_ms >= self.out_ms {
+            return self.end_or_loop(reader, audio, tx);
+        }
+        if self.next.is_none() {
+            self.next = reader.read_video_frame()?;
+            if self.next.is_none() {
+                return self.end_or_loop(reader, audio, tx);
+            }
+        }
+        if self.next.as_ref().is_some_and(|frame| frame.pts_ms <= now_ms) {
+            if let Some(frame) = self.next.take() {
+                self.playhead_ms = frame.pts_ms;
+                self.send_frame(tx, frame);
+            }
+            self.service_audio(reader, audio);
+            return Ok(());
+        }
+        let wait = self
+            .next
+            .as_ref()
+            .map(|frame| frame.pts_ms.saturating_sub(now_ms))
+            .unwrap_or(5)
+            .clamp(1, 12);
+        self.service_audio(reader, audio);
+        std::thread::sleep(Duration::from_millis(wait));
+        Ok(())
+    }
+
+    /// Applies one command, deferring `Seek` into `pending_seek` so rapid scrub drags coalesce
+    /// into a single decode at the latest playhead position.
+    fn apply_non_seek(
+        &mut self,
+        command: PlaybackCommand,
+        reader: &mut ClipPlayerReader,
+        audio: &mut Option<WasapiAudioOut>,
+        tx: &UnboundedSender<PlaybackUpdate>,
+        pending_seek: &mut Option<u64>,
+    ) -> bool {
+        match command {
+            PlaybackCommand::Seek(target) => {
+                *pending_seek = Some(target);
+            }
+            PlaybackCommand::Play => {
+                if !self.playing {
+                    if let Some(target) = pending_seek.take() {
+                        if let Err(e) = self.seek(reader, audio, target, tx) {
+                            let _ = tx.unbounded_send(PlaybackUpdate::Failed(e.into()));
+                            return true;
+                        }
+                    } else if self.playhead_ms < self.in_ms || self.playhead_ms >= self.out_ms {
+                        if let Err(e) = self.seek(reader, audio, self.in_ms, tx) {
+                            let _ = tx.unbounded_send(PlaybackUpdate::Failed(e.into()));
+                            return true;
+                        }
+                    } else {
+                        self.anchor = Instant::now();
+                        self.anchor_ms = self.playhead_ms;
+                    }
+                    self.playing = true;
+                    if let Some(out) = audio.as_mut() {
+                        out.set_muted(self.muted);
+                        let _ = out.start();
+                    }
+                }
+            }
+            PlaybackCommand::Pause => self.pause(audio),
+            PlaybackCommand::SetMuted(muted) => {
+                self.muted = muted;
+                if let Some(out) = audio.as_mut() {
+                    out.set_muted(muted);
+                }
+            }
+            PlaybackCommand::SetRange(in_ms, out_ms) => {
+                self.in_ms = in_ms;
+                self.out_ms = out_ms.max(in_ms);
+            }
+            PlaybackCommand::Stop => return false,
+        }
+        true
+    }
+
+    fn flush_seek(
+        &mut self,
+        target: u64,
+        reader: &mut ClipPlayerReader,
+        audio: &mut Option<WasapiAudioOut>,
+        tx: &UnboundedSender<PlaybackUpdate>,
+    ) {
+        if let Err(e) = self.seek(reader, audio, target, tx) {
+            let _ = tx.unbounded_send(PlaybackUpdate::Failed(e.into()));
+            return;
+        }
+        if self.playing {
+            if let Some(out) = audio.as_mut() {
+                let _ = out.start();
+            }
+        }
+    }
+}
+
+fn run_player(
+    path: PathBuf,
+    rx: Receiver<PlaybackCommand>,
+    tx: UnboundedSender<PlaybackUpdate>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut reader = match ClipPlayerReader::open(&path) {
+        Ok(reader) => reader,
+        Err(e) => {
+            let _ = tx.unbounded_send(PlaybackUpdate::Failed(e.into()));
+            return;
+        }
+    };
+    let mut audio = reader
+        .has_audio()
+        .then(|| WasapiAudioOut::new().ok())
+        .flatten();
+    let mut player = Player::new(reader.duration_ms());
+    if let Err(e) = player.seek(&mut reader, &mut audio, 0, &tx) {
+        let _ = tx.unbounded_send(PlaybackUpdate::Failed(e.into()));
+    }
+
+    while !stop.load(Ordering::Relaxed) {
+        // Drain all queued commands before seeking so rapid scrub drags decode only the latest frame.
+        let mut pending_seek = None;
+        let mut exit = false;
+        loop {
+            match rx.try_recv() {
+                Ok(cmd) => {
+                    if !player.apply_non_seek(cmd, &mut reader, &mut audio, &tx, &mut pending_seek) {
+                        exit = true;
+                        break;
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    exit = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        if exit {
+            break;
+        }
+        if let Some(target) = pending_seek {
+            player.flush_seek(target, &mut reader, &mut audio, &tx);
+            continue;
+        }
+        if player.playing {
+            if let Err(e) = player.advance(&mut reader, &mut audio, &tx) {
+                let _ = tx.unbounded_send(PlaybackUpdate::Failed(e.into()));
+                player.pause(&mut audio);
+            }
+            continue;
+        }
+        match rx.recv_timeout(Duration::from_millis(30)) {
+            Ok(cmd) => {
+                if !player.apply_non_seek(cmd, &mut reader, &mut audio, &tx, &mut pending_seek) {
+                    break;
+                }
+                if let Some(target) = pending_seek {
+                    player.flush_seek(target, &mut reader, &mut audio, &tx);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    player.pause(&mut audio);
+}
+
+// ---- view state ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragTarget {
+    In,
+    Out,
+    Playhead,
+}
+
+struct ExportState {
+    replace: bool,
+    progress: f32,
+}
+
+struct Loaded {
+    meta: TimelineMeta,
+    filmstrip: Vec<Arc<RenderImage>>,
+}
+
+pub struct TrimmerView {
+    core: SharedApp,
+    focus: FocusHandle,
+    clip: ClipEntry,
+    path: PathBuf,
+    meta: Option<TimelineMeta>,
+    filmstrip: Vec<Arc<RenderImage>>,
+    error: Option<SharedString>,
+    preview: Option<Arc<RenderImage>>,
+    pending_frame: Option<(Arc<RenderImage>, u64)>,
+    duration_ms: u64,
+    fps: f32,
+    has_audio: bool,
+    in_ms: u64,
+    out_ms: u64,
+    playhead_ms: u64,
+    playing: bool,
+    muted: bool,
+    commands: Option<Sender<PlaybackCommand>>,
+    stop: Arc<AtomicBool>,
+    player_thread: Option<std::thread::JoinHandle<()>>,
+    export: Option<ExportState>,
+    drag: Option<DragTarget>,
+    track_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+}
+
+impl TrimmerView {
+    pub fn new(core: SharedApp, clip: ClipEntry, cx: &mut Context<Self>) -> Self {
+        let path = PathBuf::from(&clip.path);
+        let mut this = Self {
+            core,
+            focus: cx.focus_handle(),
+            clip,
+            path,
+            meta: None,
+            filmstrip: Vec::new(),
+            error: None,
+            preview: None,
+            pending_frame: None,
+            duration_ms: 0,
+            fps: 30.0,
+            has_audio: false,
+            in_ms: 0,
+            out_ms: 0,
+            playhead_ms: 0,
+            playing: false,
+            muted: false,
+            commands: None,
+            stop: Arc::new(AtomicBool::new(true)),
+            player_thread: None,
+            export: None,
+            drag: None,
+            track_bounds: Default::default(),
+        };
+        this.start_loading(cx);
+        this.start_player(cx);
+        this
+    }
+
+    fn start_player(&mut self, cx: &mut Context<Self>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (commands, command_rx) = mpsc::channel();
+        let (update_tx, mut update_rx) = unbounded::<PlaybackUpdate>();
+        let path = self.path.clone();
+        let thread = {
+            let stop = stop.clone();
+            std::thread::Builder::new()
+                .name("clip-trim-player".into())
+                .spawn(move || run_player(path, command_rx, update_tx, stop))
+                .ok()
+        };
+        self.stop = stop;
+        self.commands = Some(commands);
+        self.player_thread = thread;
+
+        self.send(PlaybackCommand::SetRange(self.in_ms, self.out_ms));
+        self.send(PlaybackCommand::SetMuted(self.muted));
+        self.send(PlaybackCommand::Seek(self.playhead_ms));
+
+        cx.spawn(async move |this, cx| {
+            while let Some(update) = update_rx.next().await {
+                if this
+                    .update(cx, |this, cx| this.on_playback_update(update, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn start_loading(&mut self, cx: &mut Context<Self>) {
+        let path = self.path.clone();
+        spawn_bg(cx, move || load(&path), |this, loaded, cx| {
+            this.apply_loaded(loaded, cx);
+        });
+    }
+
+    fn apply_loaded(&mut self, loaded: Result<Loaded, String>, cx: &mut Context<Self>) {
+        match loaded {
+            Ok(loaded) => {
+                let meta = loaded.meta;
+                self.duration_ms = meta.duration_ms;
+                self.fps = if meta.fps.is_finite() && meta.fps > 0.0 {
+                    meta.fps
+                } else {
+                    30.0
+                };
+                self.has_audio = meta.has_audio;
+                self.in_ms = 0;
+                self.out_ms = meta.duration_ms;
+                self.playhead_ms = self.playhead_ms.min(meta.duration_ms);
+                self.filmstrip = loaded.filmstrip;
+                self.meta = Some(meta);
+                self.send(PlaybackCommand::SetRange(self.in_ms, self.out_ms));
+            }
+            Err(e) => self.error = Some(e.into()),
+        }
+        cx.notify();
+    }
+
+    // ---- transport ------------------------------------------------------------------------
+
+    fn send(&self, command: PlaybackCommand) {
+        if let Some(tx) = &self.commands {
+            let _ = tx.send(command);
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.export.is_some()
+    }
+
+    fn clip_duration(&self) -> u64 {
+        self.duration_ms.max(1)
+    }
+
+    fn set_playing(&mut self, playing: bool, cx: &mut Context<Self>) {
+        if self.playing == playing {
+            return;
+        }
+        self.playing = playing;
+        self.send(if playing {
+            PlaybackCommand::Play
+        } else {
+            PlaybackCommand::Pause
+        });
+        cx.notify();
+    }
+
+    fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        if self.meta.is_some() && !self.busy() {
+            self.set_playing(!self.playing, cx);
+        }
+    }
+
+    fn step_frames(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if self.meta.is_none() || self.busy() {
+            return;
+        }
+        let step = (1000.0 / self.fps.max(1.0)).round().max(1.0) as u64;
+        let target = if delta < 0 {
+            self.playhead_ms.saturating_sub(step)
+        } else {
+            (self.playhead_ms + step).min(self.duration_ms)
+        };
+        self.set_playing(false, cx);
+        self.seek_to(target, cx);
+    }
+
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if !self.has_audio {
+            return;
+        }
+        self.muted = !self.muted;
+        self.send(PlaybackCommand::SetMuted(self.muted));
+        cx.notify();
+    }
+
+    fn set_in(&mut self, ms: u64, cx: &mut Context<Self>) {
+        if self.meta.is_none() {
+            return;
+        }
+        self.in_ms = ms
+            .min(self.out_ms.saturating_sub(MIN_GAP_MS))
+            .min(self.duration_ms);
+        self.send(PlaybackCommand::SetRange(self.in_ms, self.out_ms));
+        cx.notify();
+    }
+
+    fn set_out(&mut self, ms: u64, cx: &mut Context<Self>) {
+        if self.meta.is_none() {
+            return;
+        }
+        let floor = (self.in_ms + MIN_GAP_MS).min(self.duration_ms);
+        self.out_ms = ms.max(floor).min(self.duration_ms);
+        self.send(PlaybackCommand::SetRange(self.in_ms, self.out_ms));
+        cx.notify();
+    }
+
+    fn seek_to(&mut self, ms: u64, cx: &mut Context<Self>) {
+        self.playhead_ms = ms.min(self.duration_ms);
+        self.send(PlaybackCommand::Seek(self.playhead_ms));
+        cx.notify();
+    }
+
+    // ---- keyboard -------------------------------------------------------------------------
+
+    pub fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let ks = &event.keystroke;
+        if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
+            return false;
+        }
+        match ks.key.as_str() {
+            "escape" if !self.busy() => {
+                cx.emit(TrimmerEvent::Close);
+                cx.notify();
+            }
+            "space" => self.toggle_play(cx),
+            "left" => self.step_frames(-1, cx),
+            "right" => self.step_frames(1, cx),
+            "m" => self.toggle_mute(cx),
+            "i" if !self.busy() => self.set_in(self.playhead_ms, cx),
+            "o" if !self.busy() => self.set_out(self.playhead_ms, cx),
+            "i" | "o" => {}
+            _ => return false,
+        }
+        true
+    }
+
+    // ---- player updates -------------------------------------------------------------------
+
+    fn on_playback_update(&mut self, update: PlaybackUpdate, cx: &mut Context<Self>) {
+        match update {
+            PlaybackUpdate::Frame { image, pts_ms } => {
+                self.pending_frame = Some((image, pts_ms));
+            }
+            PlaybackUpdate::Failed(message) => {
+                self.playing = false;
+                if self.error.is_none() {
+                    self.error = Some(message);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    // ---- export ---------------------------------------------------------------------------
+
+    pub fn start_export(&mut self, replace: bool, cx: &mut Context<Self>) {
+        if self.busy() || self.meta.is_none() {
+            return;
+        }
+        if self.out_ms <= self.in_ms || self.out_ms - self.in_ms < MIN_GAP_MS {
+            self.error = Some("The selection has to be at least 200 ms long.".into());
+            cx.notify();
+            return;
+        }
+        self.playing = false;
+        self.send(PlaybackCommand::Stop);
+        self.stop.store(true, Ordering::Relaxed);
+        let thread = self.player_thread.take();
+
+        self.export = Some(ExportState {
+            replace,
+            progress: 0.0,
+        });
+        self.drag = None;
+        cx.notify();
+
+        let core = self.core.clone();
+        let path = self.clip.path.clone();
+        let (start, end) = (self.in_ms, self.out_ms);
+        let (progress_tx, mut progress_rx) = unbounded::<f32>();
+
+        cx.spawn(async move |this, cx| {
+            while let Some(progress) = progress_rx.next().await {
+                if this
+                    .update(cx, |this, cx| {
+                        if let Some(export) = &mut this.export {
+                            export.progress = progress;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        spawn_bg(
+            cx,
+            move || {
+                if let Some(thread) = thread {
+                    let _ = thread.join();
+                }
+                core.trim_clip(path, start, end, replace, move |progress| {
+                    let _ = progress_tx.unbounded_send(progress);
+                })
+            },
+            |this, result, cx| this.finish_export(result, cx),
+        );
+    }
+
+    fn finish_export(&mut self, result: Result<ClipEntry, String>, cx: &mut Context<Self>) {
+        let _ = self.export.take();
+        match result {
+            Ok(_) => {
+                cx.emit(TrimmerEvent::Close);
+            }
+            Err(e) => {
+                self.error = Some(e.into());
+                self.start_player(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    // ---- teardown -------------------------------------------------------------------------
+
+    pub fn shutdown(&mut self) -> Vec<Arc<RenderImage>> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.send(PlaybackCommand::Stop);
+        if let Some(thread) = self.player_thread.take() {
+            let _ = thread.join();
+        }
+        let mut images = Vec::new();
+        images.extend(self.preview.take());
+        images.extend(self.pending_frame.take().map(|(img, _)| img));
+        images.append(&mut self.filmstrip);
+        images
+    }
+
+    pub fn suspend(&mut self, cx: &mut Context<Self>) {
+        self.set_playing(false, cx);
+    }
+
+    // ---- timeline interaction -------------------------------------------------------------
+
+    fn track_hit(&self, x: f32) -> Option<(f32, f32, u64)> {
+        let bounds = (*self.track_bounds.borrow())?;
+        let width = f32::from(bounds.size.width).max(1.0);
+        let local = (x - f32::from(bounds.origin.x)).clamp(0.0, width);
+        let ms = (local / width * self.clip_duration() as f32).round() as u64;
+        Some((local, width, ms.min(self.clip_duration())))
+    }
+
+    fn on_track_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if self.busy() || self.meta.is_none() {
+            return;
+        }
+        let Some((local, width, ms)) = self.track_hit(f32::from(event.position.x)) else {
+            return;
+        };
+        let duration = self.clip_duration() as f32;
+        let in_x = self.in_ms as f32 / duration * width;
+        let out_x = self.out_ms as f32 / duration * width;
+        self.drag = Some(if (local - in_x).abs() <= HANDLE_HIT {
+            DragTarget::In
+        } else if (local - out_x).abs() <= HANDLE_HIT {
+            DragTarget::Out
+        } else {
+            DragTarget::Playhead
+        });
+        self.apply_drag(ms, cx);
+    }
+
+    fn on_track_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.drag = None;
+            return;
+        }
+        if self.drag.is_some() {
+            if let Some((_, _, ms)) = self.track_hit(f32::from(event.position.x)) {
+                self.apply_drag(ms, cx);
+            }
+        }
+    }
+
+    fn on_track_up(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.drag.take() else { return };
+        let ms = match target {
+            DragTarget::In => self.in_ms,
+            DragTarget::Out => self.out_ms.saturating_sub(1),
+            DragTarget::Playhead => self.playhead_ms,
+        };
+        self.seek_to(ms, cx);
+    }
+
+    fn apply_drag(&mut self, ms: u64, cx: &mut Context<Self>) {
+        match self.drag {
+            Some(DragTarget::In) => {
+                self.set_in(ms, cx);
+                self.playhead_ms = self.in_ms;
+            }
+            Some(DragTarget::Out) => {
+                self.set_out(ms, cx);
+                self.playhead_ms = self.out_ms.saturating_sub(1);
+            }
+            Some(DragTarget::Playhead) => {
+                if self.playing {
+                    self.set_playing(false, cx);
+                }
+                self.seek_to(ms, cx);
+            }
+            None => {}
+        }
+    }
+
+    fn fraction(&self, ms: u64) -> f32 {
+        (ms.min(self.clip_duration()) as f32 / self.clip_duration() as f32).clamp(0.0, 1.0)
+    }
+
+    // ---- rendering ------------------------------------------------------------------------
+
+    fn header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.busy();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .flex_shrink_0()
+            .h(px(HEADER_HEIGHT))
+            .px(px(PAGE_PADDING))
+            .border_b_1()
+            .border_color(rgba(BORDER))
+            .child(
+                div()
+                    .id("trimmer-back")
+                    .flex().items_center().justify_center()
+                    .w(px(18.0)).h(px(28.0)).rounded(px(RADIUS)).cursor_pointer()
+                    .hover(|s| s.bg(rgb(CONTROL_HOVER)))
+                    .when(!busy, |el| el.on_click(cx.listener(|_, _: &ClickEvent, _, cx| { cx.emit(TrimmerEvent::Close); cx.notify(); })))
+                    .child(arrow_back_icon(rgb(TEXT))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(FS_MD))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child(self.clip.display_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(FS_CAP))
+                            .text_color(rgb(MUTED))
+                            .child(meta_line(self.meta.as_ref())),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn export_row(&self) -> Option<AnyElement> {
+        let export = self.export.as_ref()?;
+        let percent = (export.progress * 100.0).round().clamp(0.0, 100.0) as u32;
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .px(px(PAGE_PADDING))
+                .py(px(6.0))
+                .border_b_1()
+                .border_color(rgba(BORDER))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(FS_SM))
+                        .text_color(rgb(TEXT))
+                        .child(if export.replace {
+                            format!("Replacing original… {percent}%")
+                        } else {
+                            format!("Saving copy… {percent}%")
+                        }),
+                )
+                .child(div().flex_1().min_w(px(0.0)).child(meter("trimmer-export", export.progress)))
+                .into_any_element(),
+        )
+    }
+
+    fn preview_area(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ready = self.meta.is_some() && !self.busy();
+        let inner: AnyElement = if let Some(image) = &self.preview {
+            fitted_image(image.clone(), NO_CORNERS, false)
+        } else {
+            div()
+                .max_w(px(420.0))
+                .p_3()
+                .line_height(relative(1.35))
+                .text_size(px(FS_SM))
+                .text_color(rgb(MUTED))
+                .child(self.error.clone().unwrap_or_else(|| "Loading preview…".into()))
+                .into_any_element()
+        };
+        div()
+            .id("trimmer-preview")
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .bg(rgb(SURFACE_DEEP))
+            .when(ready, |el| {
+                el.cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_play(cx)))
+            })
+            .child(inner)
+            .into_any_element()
+    }
+
+    /// Play/pause control: a subtly rounded rectangle, not a full circle.
+    fn play_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ready = self.meta.is_some() && !self.busy();
+        div()
+            .id("trimmer-play")
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(34.0))
+            .w(px(58.0))
+            .rounded(px(8.0))
+            .bg(rgb(CONTROL))
+            .border_1()
+            .border_color(rgba(BORDER))
+            .text_size(px(FS_SM))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(TEXT))
+            .when(ready, |el| {
+                el.cursor_pointer()
+                    .hover(|style| style.bg(rgb(CONTROL_HOVER)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_play(cx)))
+            })
+            .when(!ready, |el| el.opacity(0.45).cursor_not_allowed())
+            .child(if self.playing { "Pause" } else { "Play" })
+            .into_any_element()
+    }
+
+    /// Tier 2 of the two-tier footer: transport on the left, export actions on the right.
+    fn footer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.busy();
+        let ready = self.meta.is_some() && !busy;
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_shrink_0()
+            .h(px(FOOTER_HEIGHT))
+            .px(px(PAGE_PADDING))
+            .border_t_1()
+            .border_color(rgba(BORDER))
+            .bg(rgb(SURFACE_DEEP))
+            .child(self.play_button(cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(button(
+                        "trimmer-save-copy",
+                        "Save as copy",
+                        ButtonVariant::Secondary,
+                        ButtonSize::Regular,
+                        !ready,
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.start_export(false, cx)),
+                    ))
+                    .child(button(
+                        "trimmer-save",
+                        "Save",
+                        ButtonVariant::Primary,
+                        ButtonSize::Regular,
+                        !ready,
+                        cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(TrimmerEvent::ConfirmReplace)),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn timeline(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ready = self.meta.is_some();
+        let can_drag = ready && !self.busy();
+        let in_f = self.fraction(self.in_ms);
+        let out_f = self.fraction(self.out_ms);
+        let head_f = self.fraction(self.playhead_ms);
+
+        let strip = div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .overflow_hidden()
+            .rounded(px(RADIUS))
+            .bg(rgb(SURFACE_DEEP))
+            .children(self.filmstrip.iter().cloned().map(film_cell));
+
+        let overlays = div()
+            .absolute()
+            .inset_0()
+            .child(div().absolute().top_0().bottom_0().left_0().w(relative(in_f)).bg(rgba(0x09090BD0)))
+            .child(div().absolute().top_0().bottom_0().right_0().w(relative((1.0 - out_f).max(0.0))).bg(rgba(0x09090BD0)))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(relative(in_f))
+                    .w(relative((out_f - in_f).max(0.0)))
+                    .rounded(px(2.0))
+                    .border_2()
+                    .border_color(rgb(ACCENT)),
+            );
+
+        let handles = div()
+            .absolute()
+            .inset_0()
+            .child(handle("trimmer-handle-in", can_drag, in_f))
+            .child(handle("trimmer-handle-out", can_drag, out_f))
+            .child(playhead(can_drag, head_f));
+
+        let bounds = self.track_bounds.clone();
+        let track = div()
+            .relative()
+            .w_full()
+            .h(px(TRACK_HEIGHT))
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(rgba(BORDER))
+            .when(can_drag, |el| el.cursor_pointer())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| this.on_track_down(event, cx)),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.on_track_move(event, cx)
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| this.on_track_up(cx)),
+            )
+            .child(
+                canvas(
+                    move |track_bounds, _, _| *bounds.borrow_mut() = Some(track_bounds),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(strip)
+            .when(ready, |el| el.child(overlays).child(handles));
+
+        let labels = div()
+            .relative()
+            .h(px(16.0))
+            .w_full()
+            .child(stamp(in_f, fmt_time(self.in_ms), false))
+            .child(stamp(out_f, fmt_time(self.out_ms), true));
+
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .px(px(PAGE_PADDING))
+            .pt(px(8.0))
+            .pb(px(10.0))
+            .child(labels)
+            .child(track)
+            .into_any_element()
+    }
+}
+
+impl Render for TrimmerView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((image, pts_ms)) = self.pending_frame.take() {
+            if let Some(previous) = self.preview.replace(image) {
+                let _ = window.drop_image(previous);
+            }
+            if self.drag != Some(DragTarget::Playhead) {
+                self.playhead_ms = pts_ms;
+            }
+        }
+
+        div()
+            .id("trimmer-view")
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(BG))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.on_key(event, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(self.header(cx))
+            .children(self.export_row())
+            .child(self.preview_area(cx))
+            .child(self.timeline(cx))
+            .child(self.footer(cx))
+    }
+}
+
+impl Drop for TrimmerView {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.send(PlaybackCommand::Stop);
+    }
+}
+
+// ---- helpers ------------------------------------------------------------------------------
+
+/// Probes timeline metadata and decodes the filmstrip concurrently on two worker threads.
+fn load(path: &Path) -> Result<Loaded, String> {
+    std::thread::scope(|scope| {
+        let strip_job = scope.spawn(|| {
+            extract_filmstrip(path, FILMSTRIP_FRAMES, FILMSTRIP_WIDTH)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|f| bgra_to_render_image(f.width, f.height, f.bgra))
+                .collect()
+        });
+        let meta = probe_timeline(path, 0)?;
+        let filmstrip = strip_job.join().unwrap_or_default();
+        Ok(Loaded { meta, filmstrip })
+    })
+}
+
+fn meta_line(meta: Option<&TimelineMeta>) -> SharedString {
+    let Some(meta) = meta else {
+        return "Reading clip…".into();
+    };
+    let mut out = format!("{}×{}", meta.width, meta.height);
+    if meta.fps.is_finite() && meta.fps > 0.0 {
+        out.push_str(&format!(" · {:.0} fps", meta.fps.round()));
+    }
+    out.push_str(" · ");
+    out.push_str(&fmt_time(meta.duration_ms));
+    if !meta.has_audio {
+        out.push_str(" · no audio");
+    }
+    out.into()
+}
+
+fn fmt_time(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    let seconds = (ms % 60_000) as f64 / 1000.0;
+    format!("{minutes}:{seconds:06.3}")
+}
+
+/// Google Material Icons `arrow_back`, painted as a filled vector path on its 24-unit grid so it
+/// stays crisp at any scale instead of relying on a font glyph.
+fn arrow_back_icon(color: Rgba) -> AnyElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let scale = f32::from(bounds.size.width).min(f32::from(bounds.size.height)) / ICON_UNITS;
+            let at = |x: f32, y: f32| Point {
+                x: bounds.origin.x + px(x * scale),
+                y: bounds.origin.y + px(y * scale),
+            };
+            let mut path = PathBuilder::fill();
+            path.move_to(at(20.0, 11.0));
+            path.line_to(at(7.83, 11.0));
+            path.line_to(at(13.42, 5.41));
+            path.line_to(at(12.0, 4.0));
+            path.line_to(at(4.0, 12.0));
+            path.line_to(at(12.0, 20.0));
+            path.line_to(at(13.41, 18.59));
+            path.line_to(at(7.83, 13.0));
+            path.line_to(at(20.0, 13.0));
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(ICON_SIZE))
+    .h(px(ICON_SIZE))
+    .into_any_element()
+}
+
+/// Trim timecode anchored to its handle, with no "START"/"END" label.
+fn stamp(fraction: f32, value: String, align_end: bool) -> AnyElement {
+    div()
+        .absolute()
+        .top_0()
+        .left(relative(fraction))
+        .when(align_end, |el| el.ml(px(-56.0)))
+        .w(px(56.0))
+        .flex()
+        .when(align_end, |el| el.justify_end())
+        .text_size(px(FS_CAP))
+        .text_color(rgb(MUTED))
+        .font(tabular_font())
+        .child(value)
+        .into_any_element()
+}
+
+fn film_cell(image: Arc<RenderImage>) -> AnyElement {
+    div()
+        .relative()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    window
+                        .paint_image(bounds, NO_CORNERS, image.clone(), 0, false)
+                        .ok();
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .into_any_element()
+}
+
+fn handle(id: &'static str, can_drag: bool, fraction: f32) -> AnyElement {
+    div()
+        .id(id)
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(relative(fraction))
+        .ml(px(-HANDLE_WIDTH / 2.0))
+        .w(px(HANDLE_WIDTH))
+        .flex()
+        .flex_col()
+        .items_center()
+        .when(can_drag, |el| el.cursor_pointer())
+        .child(div().w(px(2.0)).flex_1().bg(rgb(ACCENT)))
+        .child(div().w(px(HANDLE_WIDTH)).h(px(8.0)).rounded(px(2.0)).bg(rgb(ACCENT)))
+        .into_any_element()
+}
+
+fn playhead(can_drag: bool, fraction: f32) -> AnyElement {
+    div()
+        .id("trimmer-playhead")
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(relative(fraction))
+        .ml(px(-3.0))
+        .w(px(6.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .when(can_drag, |el| el.cursor_pointer())
+        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(DANGER)))
+        .child(div().w(px(1.0)).flex_1().bg(rgb(DANGER)))
+        .into_any_element()
+}
