@@ -366,7 +366,7 @@ impl ClipsView {
             .bounds
             .borrow()
             .map(|b| f32::from(b.size.height))
-            .unwrap_or(f32::from(THUMB_HEIGHT) * MAX_ROWS as f32);
+            .unwrap_or(THUMB_HEIGHT * MAX_ROWS as f32);
         let first = (offset / pitch) as usize;
         let span = (viewport / pitch).ceil() as usize + 1;
         let start = first.saturating_sub(1) * COLUMNS;
