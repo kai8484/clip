@@ -12,7 +12,7 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use clip::app::state::{tray_tooltip, RecorderState};
-use clip::config::Config;
+use clip::config::{AudioChannel, Config};
 
 /// What a tray menu item or tray icon click asks the app to do.
 #[derive(Clone, Copy, Debug)]
@@ -23,6 +23,12 @@ pub enum TrayAction {
     ToggleMic,
     OpenWindow,
     Quit,
+}
+
+/// Initial recorder/setup state the tray is built with, before the first sync.
+pub struct TrayInit {
+    pub running: bool,
+    pub setup_pending: bool,
 }
 
 /// The tray icon plus the handles [`TrayUi::sync`] keeps current.
@@ -37,16 +43,16 @@ impl TrayUi {
     /// Builds the tray icon and menu and installs the global menu/tray event handlers.
     pub fn new(
         cfg: &Config,
-        running: bool,
-        setup_pending: bool,
+        init: TrayInit,
         notify: impl Fn(TrayAction) + Send + Sync + 'static,
     ) -> Result<Self, Box<dyn Error>> {
+        let TrayInit { running, setup_pending } = init;
         let notify: Arc<dyn Fn(TrayAction) + Send + Sync> = Arc::new(notify);
 
         let save = MenuItem::new("Save clip now", cfg.enabled && !setup_pending, None);
         let open_folder = MenuItem::new("Open clips folder", true, None);
         let toggle = CheckMenuItem::new("Recording", !setup_pending, cfg.enabled, None);
-        let mic = CheckMenuItem::new("Microphone", !setup_pending, cfg.mic_audio, None);
+        let mic = CheckMenuItem::new("Microphone", !setup_pending, cfg.audio_enabled(AudioChannel::Mic), None);
         let open_window = MenuItem::new("Open clip", true, None);
         let quit = MenuItem::new("Exit", true, None);
         let sep_a = PredefinedMenuItem::separator();
@@ -114,16 +120,16 @@ impl TrayUi {
 
     /// Mirrors the runtime's state into the tooltip and the check/enabled flags.
     pub fn sync(&self, state: &RecorderState, cfg: &Config) {
-        let active = state.running && cfg.enabled;
+        let active = state.status.is_running() && cfg.enabled;
         let tip = tray_tooltip(
             cfg,
-            state.running,
+            state.status.is_running(),
             state.error.as_deref(),
             state.game.as_deref(),
         );
         let _ = self.icon.set_tooltip(Some(tip));
         self.toggle.set_checked(active);
-        self.mic.set_checked(cfg.mic_audio);
+        self.mic.set_checked(cfg.audio_enabled(AudioChannel::Mic));
         self.save.set_enabled(active);
     }
 }

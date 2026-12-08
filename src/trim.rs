@@ -6,19 +6,31 @@
 //! encodes through `IMFSinkWriter`, reusing the D3D11 device manager the clip library already
 //! keeps: hardware H.264 encoders only take part when Media Foundation is allowed to use them.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
+use windows::Win32::Media::MediaFoundation::{
+    eAVEncH264VProfile_High, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFSinkWriter,
+    IMFSourceReader, MFCreateAttributes, MFCreateMediaType, MFCreateSinkWriterFromURL,
+    MFMediaType_Video, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MFVideoFormat_RGB32, MFVideoInterlace_Progressive, MF_E_TOPO_CODEC_NOT_FOUND,
+    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER,
+    MF_SINK_WRITER_DISABLE_THROTTLING, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_TRANSCODE_CONTAINERTYPE,
+};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
-use crate::library::{self, pack, unpack};
-use crate::library::Probe;
+use crate::library::{self, pack, unpack, Probe};
 use crate::log::log;
 use crate::mf::{self, Mf, RATE};
 use crate::record::mux;
@@ -26,24 +38,28 @@ use crate::record::mux;
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 const EOS: u32 = MF_SOURCE_READERF_ENDOFSTREAM.0 as u32;
+const ANY: u32 = MF_SOURCE_READER_ANY_STREAM.0 as u32;
 
 /// Media Foundation time units (100 ns) per millisecond.
 const TICKS: i64 = 10_000;
 /// Frames past this dimension are rejected before allocating buffers.
 const MAX_DIM: u32 = 16_384;
 /// Shortest range a trim may produce.
-const MIN_TRIM_MS: u64 = 200;
+pub const MIN_TRIM_MS: u64 = 200;
 /// Playback is decoded at most this wide: the player window never needs more.
-const PLAYER_MAX_WIDTH: u32 = 1280;
+pub const PLAYER_MAX_WIDTH: u32 = 1280;
+/// A decode of the whole waveform is bounded to this much of the clip.
+const WAVEFORM_MAX_MS: u64 = 30 * 60 * 1000;
 
 fn ms_of(ticks: i64) -> u64 {
     (ticks.max(0) / TICKS) as u64
 }
 
 fn ticks_of(ms: u64) -> i64 {
-    ms.min(i64::MAX as u64 / TICKS as u64) as i64 * TICKS
+    ms.min(i64::MAX as u64 / TICKS as u64).cast_signed() * TICKS
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "every call site hands an owned error to `map_err`")]
 fn err(e: windows::core::Error) -> String {
     // The most common failure on a fresh Windows install: no decoder for the clip's codec.
     if e.code() == MF_E_TOPO_CODEC_NOT_FOUND {
@@ -70,36 +86,34 @@ pub struct TimelineMeta {
 }
 
 /// Duration, dimensions, frame rate, audio presence and a normalized waveform.
+///
+/// # Errors
+/// Fails when the file cannot be opened or no decoder understands it.
 pub fn probe_timeline(path: &Path, waveform_buckets: usize) -> Result<TimelineMeta, String> {
     let _mf = Mf::init();
     let (pr, r) = library::probe(path).map_err(|e| e.to_string())?;
     let duration_ms = ms_of(pr.duration);
-    let fps = unsafe { video_fps(&r) };
-    let has_audio = unsafe { r.GetNativeMediaType(AUDIO, 0).is_ok() };
-    let waveform = if has_audio {
-        unsafe { decode_waveform(&r, duration_ms, waveform_buckets) }.unwrap_or_else(|e| {
-            log(&format!("waveform decode failed for {}: {e}", path.display()));
-            vec![0.0; waveform_buckets]
-        })
-    } else {
-        Vec::new()
-    };
+    let has_audio = unsafe { r.GetNativeMediaType(AUDIO, 0) }.is_ok();
     Ok(TimelineMeta {
         duration_ms,
         width: pr.width,
         height: pr.height,
-        fps,
+        fps: video_fps(&r),
         has_audio,
-        waveform,
+        waveform: waveform(&r, path, duration_ms, has_audio, waveform_buckets),
     })
 }
 
 /// `MF_MT_FRAME_RATE` of the native video type, falling back to 30 fps.
-unsafe fn video_fps(r: &IMFSourceReader) -> f32 {
-    let rate = r
-        .GetNativeMediaType(VIDEO, 0)
-        .and_then(|t| t.GetUINT64(&MF_MT_FRAME_RATE))
+fn video_fps(r: &IMFSourceReader) -> f32 {
+    let rate = unsafe { r.GetNativeMediaType(VIDEO, 0) }
+        .and_then(|t| unsafe { t.GetUINT64(&MF_MT_FRAME_RATE) })
         .unwrap_or(pack(30, 1));
+    fps_of(rate)
+}
+
+/// Frames per second of a packed `MF_MT_FRAME_RATE`, 30 when the value is unusable.
+fn fps_of(rate: u64) -> f32 {
     let (num, den) = unpack(rate);
     let fps = if den == 0 { 0.0 } else { num as f32 / den as f32 };
     if fps.is_finite() && (1.0..=1000.0).contains(&fps) {
@@ -109,8 +123,27 @@ unsafe fn video_fps(r: &IMFSourceReader) -> f32 {
     }
 }
 
-/// Normalized peak magnitude (`0.0..=1.0`) per waveform bucket directly from the decoded PCM
-/// stream, avoiding an intermediate per-millisecond allocation and per-sample float division.
+/// Peak magnitude per bucket; silence buckets when a clip has no audio or its decode fails.
+fn waveform(
+    r: &IMFSourceReader,
+    path: &Path,
+    duration_ms: u64,
+    has_audio: bool,
+    buckets: usize,
+) -> Vec<f32> {
+    if !has_audio {
+        return Vec::new();
+    }
+    unsafe { decode_waveform(r, duration_ms, buckets) }.unwrap_or_else(|e| {
+        log(&format!("waveform decode failed for {}: {e}", path.display()));
+        vec![0.0; buckets]
+    })
+}
+
+/// Normalized peak magnitude (`0.0..=1.0`) per waveform bucket straight from the decoded PCM.
+///
+/// # Errors
+/// Fails when the audio decoder cannot be switched to 48 kHz stereo PCM or stops with an error.
 unsafe fn decode_waveform(
     r: &IMFSourceReader,
     duration_ms: u64,
@@ -119,57 +152,148 @@ unsafe fn decode_waveform(
     if duration_ms == 0 || buckets == 0 {
         return Ok(vec![0.0; buckets]);
     }
-    r.SetStreamSelection(MF_SOURCE_READER_ANY_STREAM.0 as u32, false).map_err(err)?;
-    r.SetStreamSelection(AUDIO, true).map_err(err)?;
-    r.SetCurrentMediaType(AUDIO, None, &mf::pcm_type().map_err(|e| e.to_string())?)
-        .map_err(err)?;
-    let total_ms = duration_ms.min(30 * 60 * 1000) + 1;
-    let mut raw_peaks = vec![0u16; buckets];
-    let last_bucket = buckets - 1;
-    while let Some((pts, _, pcm)) = read_pcm(r)? {
-        let start_ms = (pts / TICKS).max(0) as u64;
-        for (i, pair) in pcm.as_chunks::<2>().0.iter().enumerate() {
+    let pcm_type = unsafe { mf::pcm_type() }.map_err(|e| e.to_string())?;
+    unsafe { r.SetStreamSelection(ANY, false) }.map_err(err)?;
+    unsafe { r.SetStreamSelection(AUDIO, true) }.map_err(err)?;
+    unsafe { r.SetCurrentMediaType(AUDIO, None, &pcm_type) }.map_err(err)?;
+    let span = duration_ms.min(WAVEFORM_MAX_MS) + 1;
+    let last = buckets - 1;
+    let mut peaks = vec![0u16; buckets];
+    while let Some(chunk) = read_pcm(r)? {
+        let start_ms = (chunk.pts / TICKS).max(0) as u64;
+        for (i, frame) in chunk.samples.as_chunks::<2>().0.iter().enumerate() {
             let ms = start_ms + (i as u64 * 1000) / RATE as u64;
-            let slot = ((ms * buckets as u64) / total_ms) as usize;
-            let amp = pair[0].unsigned_abs().max(pair[1].unsigned_abs());
-            let cell = &mut raw_peaks[slot.min(last_bucket)];
-            if amp > *cell {
-                *cell = amp;
-            }
+            let slot = ((ms * buckets as u64) / span) as usize;
+            let amp = frame[0].unsigned_abs().max(frame[1].unsigned_abs());
+            let cell = &mut peaks[slot.min(last)];
+            *cell = (*cell).max(amp);
         }
     }
-    let loudest = raw_peaks.iter().copied().max().unwrap_or(0);
+    let loudest = peaks.iter().copied().max().unwrap_or(0);
     if loudest == 0 {
         return Ok(vec![0.0; buckets]);
     }
     let inv = 1.0 / loudest as f32;
-    Ok(raw_peaks.into_iter().map(|v| (v as f32 * inv).clamp(0.0, 1.0)).collect())
+    Ok(peaks.into_iter().map(|v| (v as f32 * inv).clamp(0.0, 1.0)).collect())
 }
 
-/// Max-reduces `peaks` into `buckets` and normalizes the result to `0.0..=1.0`.
-#[cfg(test)]
-fn downsample_waveform_peaks(peaks: &[f32], buckets: usize) -> Vec<f32> {
-    let mut out = vec![0f32; buckets];
-    if buckets == 0 || peaks.is_empty() {
-        return out;
-    }
-    for (i, &p) in peaks.iter().enumerate() {
-        let slot = (i * buckets / peaks.len()).min(buckets - 1);
-        let p = p.max(0.0);
-        if p > out[slot] {
-            out[slot] = p;
-        }
-    }
-    let loudest = out.iter().copied().fold(0f32, f32::max);
-    if loudest > 0.0 {
-        for v in &mut out {
-            *v = (*v / loudest).clamp(0.0, 1.0);
-        }
-    }
-    out
+// --- Time index --------------------------------------------------------------------------
+
+/// Media items keyed by presentation time (scrub frames, preview images).
+///
+/// The nearest item is found in O(1) for evenly spaced entries: a proportional guess lands within
+/// a slot or two, and a bounded walk corrects it, so no lookup ever scans the whole list.
+pub struct Timeline<T> {
+    duration_ms: u64,
+    times_ms: Vec<u64>,
+    items: Vec<T>,
 }
 
-// --- RMS32 readers -----------------------------------------------------------------------
+impl<T> Timeline<T> {
+    #[must_use]
+    pub fn new(duration_ms: u64) -> Self {
+        Self { duration_ms, times_ms: Vec::new(), items: Vec::new() }
+    }
+
+    #[must_use]
+    pub fn duration_ms(&self) -> u64 {
+        self.duration_ms
+    }
+
+    pub fn set_duration(&mut self, duration_ms: u64) {
+        self.duration_ms = duration_ms;
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[must_use]
+    pub fn time(&self, index: usize) -> Option<u64> {
+        self.times_ms.get(index).copied()
+    }
+
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&T> {
+        self.items.get(index)
+    }
+
+    /// Appends `item` unless its time does not advance: batches arrive in presentation order.
+    pub fn push(&mut self, time_ms: u64, item: T) {
+        if self.times_ms.last().is_some_and(|&last| time_ms <= last) {
+            return;
+        }
+        self.times_ms.push(time_ms);
+        self.items.push(item);
+    }
+
+    /// Index of the entry nearest `ms`.
+    #[must_use]
+    pub fn nearest_index(&self, ms: u64) -> Option<usize> {
+        let last = self.times_ms.len().checked_sub(1)?;
+        let span = self.duration_ms.max(*self.times_ms.last()?).max(1) as u128;
+        let mut i = (((ms as u128) * last as u128) / span) as usize;
+        i = i.min(last);
+        while self.times_ms.get(i + 1).is_some_and(|&t| t <= ms) {
+            i += 1;
+        }
+        while i > 0 && self.times_ms.get(i).is_some_and(|&t| t > ms) {
+            i -= 1;
+        }
+        let here = self.time(i)?;
+        if self.time(i + 1).is_some_and(|next| ms.saturating_sub(here) > next.saturating_sub(ms)) {
+            i += 1;
+        }
+        Some(i)
+    }
+
+    /// Nearest entry to `ms`; `None` when there is nothing cached yet.
+    #[must_use]
+    pub fn lookup(&self, ms: u64) -> Option<T>
+    where
+        T: Clone,
+    {
+        self.nearest_index(ms).and_then(|i| self.get(i)).cloned()
+    }
+
+    #[must_use]
+    pub fn into_items(self) -> Vec<T> {
+        self.items
+    }
+}
+
+/// The scrub cache a decoded preview pass fills: frames indexed by presentation time.
+pub type ScrubFrameCache = Timeline<Arc<DecodedFrame>>;
+
+impl Timeline<Arc<DecodedFrame>> {
+    /// Indexes already-decoded frames by their presentation time.
+    #[must_use]
+    pub fn from_frames(duration_ms: u64, mut frames: Vec<DecodedFrame>) -> Self {
+        frames.sort_by_key(|f| f.pts_ms);
+        frames.dedup_by_key(|f| f.pts_ms);
+        let mut timeline = Self::new(duration_ms);
+        for frame in frames {
+            timeline.push(frame.pts_ms, Arc::new(frame));
+        }
+        timeline
+    }
+
+    /// Decodes a bounded set of evenly spaced preview frames in one background pass.
+    ///
+    /// # Errors
+    /// Fails when the clip cannot be decoded.
+    pub fn build(path: &Path, max_frames: usize, max_width: u32) -> Result<Self, String> {
+        Ok(collect_previews(path, PreviewSpec::scrub(max_frames, max_width))?.scrub)
+    }
+}
+
+// --- Decoding ----------------------------------------------------------------------------
 
 /// Scales `w`x`h` down to `max_w` keeping the aspect ratio (even dimensions, never upscaled).
 fn fit(w: u32, h: u32, max_w: u32) -> (u32, u32) {
@@ -181,36 +305,37 @@ fn fit(w: u32, h: u32, max_w: u32) -> (u32, u32) {
     (tw.max(2), th)
 }
 
-/// The bytes of one decoded `MFVideoFormat_RGB32` sample as top-down BGRA, alpha set to opaque.
-fn sample_bgra(s: &IMFSample, w: u32, h: u32, stride: i32) -> Option<Vec<u8>> {
-    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
-        return None;
-    }
-    let (wu, hu) = (w as usize, h as usize);
-    let row = wu.checked_mul(4)?;
-    let len = row.checked_mul(hu)?;
-    unsafe {
-        let b = s.ConvertToContiguousBuffer().ok()?;
-        let mut p = std::ptr::null_mut();
-        let mut cap = 0u32;
-        b.Lock(&mut p, None, Some(&mut cap)).ok()?;
-        let out = (|| {
-            let base = library::check_contiguous(p, stride, cap as usize, row, hu).ok()?;
-            let pitch = stride.unsigned_abs() as usize;
-            let mut bgra = vec![0u8; len];
-            for y in 0..hu {
-                let src = std::slice::from_raw_parts(base.add(y * pitch), row);
-                let dst = &mut bgra[y * row..(y + 1) * row];
-                dst.copy_from_slice(src);
-                for px in dst.as_chunks_mut::<4>().0 {
-                    px[3] = 0xFF;
-                }
-            }
-            Some(bgra)
-        })();
-        let _ = b.Unlock();
-        out
-    }
+/// Calls `f` with a sample's contiguous bytes while its buffer is locked.
+///
+/// `None` when the decoder handed back an empty buffer. The lock is always released.
+fn with_sample_bytes<T>(sample: &IMFSample, f: impl FnOnce(&[u8]) -> T) -> Result<Option<T>, String> {
+    let buffer = unsafe { sample.ConvertToContiguousBuffer() }.map_err(err)?;
+    let (mut data, mut len) = (std::ptr::null_mut(), 0u32);
+    unsafe { buffer.Lock(&raw mut data, None, Some(&raw mut len)) }.map_err(err)?;
+    let bytes = (!data.is_null() && len > 0).then(|| unsafe { std::slice::from_raw_parts(data, len as usize) });
+    let out = bytes.map(f);
+    unsafe { buffer.Unlock() }.map_err(err)?;
+    Ok(out)
+}
+
+/// The bytes of a locked PCM buffer as 48 kHz stereo `i16` frames, without copying them.
+#[expect(clippy::cast_ptr_alignment, reason = "Media Foundation buffers are 8-byte aligned")]
+fn pcm_frames(bytes: &[u8]) -> &[i16] {
+    let samples = bytes.len() / mf::FRAME_BYTES * 2;
+    // SAFETY: every bit pattern is a valid `i16`, and the length stops at a whole frame.
+    unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<i16>(), samples) }
+}
+
+/// The bytes of interleaved `i16` PCM, for handing it to a Media Foundation sample.
+fn pcm_bytes(pcm: &[i16]) -> &[u8] {
+    // SAFETY: `i16` slices have no padding, so the byte view covers exactly the same memory.
+    unsafe { std::slice::from_raw_parts(pcm.as_ptr().cast::<u8>(), pcm.len() * 2) }
+}
+
+/// One decoded video frame: presentation time and top-down BGRA pixels.
+struct Frame {
+    pts: i64,
+    bgra: Vec<u8>,
 }
 
 /// One video stream decoded to scaled, top-down BGRA frames.
@@ -223,72 +348,63 @@ struct BgraReader {
 
 impl BgraReader {
     /// Switches an open reader to RGB32 output at `w`x`h`.
-    fn from_reader(r: IMFSourceReader, w: u32, h: u32) -> Result<Self, String> {
+    fn new(r: IMFSourceReader, w: u32, h: u32) -> Result<Self, String> {
         if w == 0 || h == 0 {
             return Err("The file has no decodable video.".into());
         }
         unsafe {
-            r.SetStreamSelection(MF_SOURCE_READER_ANY_STREAM.0 as u32, false).map_err(err)?;
+            r.SetStreamSelection(ANY, false).map_err(err)?;
             r.SetStreamSelection(VIDEO, true).map_err(err)?;
             let t = MFCreateMediaType().map_err(err)?;
             t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(err)?;
             t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).map_err(err)?;
             t.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h)).map_err(err)?;
             r.SetCurrentMediaType(VIDEO, None, &t).map_err(err)?;
-            let cur = r.GetCurrentMediaType(VIDEO).map_err(err)?;
-            let stride = cur
-                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                .map(|s| s as i32)
-                .unwrap_or((w * 4) as i32);
-            Ok(Self { r, w, h, stride })
         }
+        let mut reader = Self { r, w, h, stride: w.saturating_mul(4).cast_signed() };
+        reader.refresh()?;
+        Ok(reader)
     }
 
-    /// Re-reads frame size and stride after a mid-stream format change.
+    /// Re-reads frame size and stride from the current media type.
     fn refresh(&mut self) -> Result<(), String> {
-        unsafe {
-            let cur = self.r.GetCurrentMediaType(VIDEO).map_err(err)?;
-            let size = cur.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(pack(self.w, self.h));
-            let (w, h) = unpack(size);
-            if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
-                return Err(format!("invalid video frame size {w}x{h}"));
-            }
-            if let Ok(sub) = cur.GetGUID(&MF_MT_SUBTYPE) {
-                if sub != MFVideoFormat_RGB32 {
-                    return Err("decoder switched to an unexpected video subtype".into());
-                }
-            }
-            self.w = w;
-            self.h = h;
-            self.stride = cur
-                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                .map(|s| s as i32)
-                .unwrap_or((w * 4) as i32);
+        let cur = unsafe { self.r.GetCurrentMediaType(VIDEO) }.map_err(err)?;
+        let size = unsafe { cur.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(pack(self.w, self.h));
+        let (w, h) = unpack(size);
+        if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+            return Err(format!("invalid video frame size {w}x{h}"));
         }
+        if let Ok(sub) = unsafe { cur.GetGUID(&MF_MT_SUBTYPE) } {
+            if sub != MFVideoFormat_RGB32 {
+                return Err("decoder switched to an unexpected video subtype".into());
+            }
+        }
+        self.w = w;
+        self.h = h;
+        self.stride = unsafe { cur.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.map_or(w.saturating_mul(4).cast_signed(), u32::cast_signed);
         Ok(())
     }
 
-    /// Next decoded frame as `(pts, duration, BGRA)`, or `None` at end of stream.
-    fn next(&mut self) -> Result<Option<(i64, i64, Vec<u8>)>, String> {
-        unsafe {
-            loop {
-                let (mut flags, mut ts, mut s) = (0u32, 0i64, None);
-                self.r
-                    .ReadSample(VIDEO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s))
-                    .map_err(err)?;
-                if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
-                    self.refresh()?;
-                }
-                if let Some(s) = s {
-                    let d = s.GetSampleDuration().unwrap_or(166_666);
-                    let bgra = sample_bgra(&s, self.w, self.h, self.stride)
-                        .ok_or_else(|| "decoded frame is shorter than its dimensions".to_string())?;
-                    return Ok(Some((ts, d, bgra)));
-                }
+    /// Next decoded frame, or `None` at end of stream.
+    fn next(&mut self) -> Result<Option<Frame>, String> {
+        loop {
+            let (mut flags, mut pts, mut sample) = (0u32, 0i64, None);
+            unsafe {
+                self.r.ReadSample(VIDEO, 0, None, Some(&raw mut flags), Some(&raw mut pts), Some(&raw mut sample))
+            }
+            .map_err(err)?;
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                self.refresh()?;
+            }
+            let Some(sample) = sample else {
                 if flags & EOS != 0 {
                     return Ok(None);
                 }
-            }
+                continue;
+            };
+            let bgra = sample_bgra(&sample, self.w, self.h, self.stride)
+                .ok_or_else(|| "decoded frame is shorter than its dimensions".to_string())?;
+            return Ok(Some(Frame { pts, bgra }));
         }
     }
 
@@ -296,15 +412,37 @@ impl BgraReader {
         unsafe { library::seek(&self.r, ticks) }.map_err(|e| e.to_string())
     }
 
-    /// Frame at (or before) `ticks`, decoded in a single read.
-    fn frame_at(&mut self, ticks: i64) -> Result<Option<(i64, i64, Vec<u8>)>, String> {
-        self.seek(ticks)?;
-        self.next()
+    #[must_use]
+    fn size(&self) -> (u32, u32) {
+        (self.w, self.h)
     }
-
 }
 
-/// Opens a decoder producing BGRA frames at most `max_w` wide, plus what the probe learned.
+/// One decoded `MFVideoFormat_RGB32` sample as top-down BGRA, alpha set to opaque.
+fn sample_bgra(s: &IMFSample, w: u32, h: u32, stride: i32) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+        return None;
+    }
+    let row = w as usize * 4;
+    with_sample_bytes(s, |bytes| {
+        let base = library::check_contiguous(bytes.as_ptr(), stride, bytes.len(), row, h as usize).ok()?;
+        let pitch = stride.unsigned_abs() as usize;
+        let mut bgra = vec![0u8; row * h as usize];
+        for (y, dst) in bgra.chunks_exact_mut(row).enumerate() {
+            // SAFETY: `check_contiguous` verified every row fits in the locked buffer.
+            let src = unsafe { std::slice::from_raw_parts(base.add(y * pitch), row) };
+            dst.copy_from_slice(src);
+            for px in dst.as_chunks_mut::<4>().0 {
+                px[3] = 0xFF;
+            }
+        }
+        Some(bgra)
+    })
+    .ok()?
+    .flatten()
+}
+
+/// Opens a decoder producing BGRA frames at most `max_w` wide.
 ///
 /// The CPU video processor rejects some codecs and drivers, so the GPU decoder on the shared
 /// device manager gets a turn before the decode is reported as failed (the clip library's covers
@@ -312,22 +450,20 @@ impl BgraReader {
 fn open_bgra(path: &Path, max_w: u32) -> Result<(BgraReader, Probe), String> {
     let (pr, r) = library::probe(path).map_err(|e| e.to_string())?;
     let (w, h) = fit(pr.width, pr.height, max_w.max(2));
-    match BgraReader::from_reader(r, w, h) {
+    match BgraReader::new(r, w, h) {
         Ok(v) => Ok((v, pr)),
-        Err(cpu) => {
-            let gpu = library::d3d_manager().ok().and_then(|mgr| {
-                let r = unsafe { library::reader(path, true, Some(&mgr), true) }.ok()?;
-                BgraReader::from_reader(r, w, h).ok()
-            });
-            match gpu {
-                Some(v) => Ok((v, pr)),
-                None => Err(cpu),
-            }
-        }
+        Err(cpu) => gpu_bgra(path, w, h).map(|v| (v, pr)).ok_or(cpu),
     }
 }
 
-// --- Filmstrip ---------------------------------------------------------------------------
+/// The same decode through the shared D3D11 device manager, `None` when the driver refuses.
+fn gpu_bgra(path: &Path, w: u32, h: u32) -> Option<BgraReader> {
+    let mgr = library::d3d_manager().ok()?;
+    let r = unsafe { library::reader(path, library::Decode::Still, Some(&mgr)) }.ok()?;
+    BgraReader::new(r, w, h).ok()
+}
+
+// --- Filmstrip & scrub previews ----------------------------------------------------------
 
 pub struct FilmstripFrame {
     pub time_ms: u64,
@@ -336,151 +472,210 @@ pub struct FilmstripFrame {
     pub bgra: Vec<u8>,
 }
 
-/// Index of the entry nearest `ms` in an ascending `times` list, in O(1) for evenly spaced
-/// entries: the proportional guess lands within a slot or two, and a bounded walk corrects it.
-pub fn nearest_index(times: &[u64], duration_ms: u64, ms: u64) -> Option<usize> {
-    let last = times.len().checked_sub(1)?;
-    let span = duration_ms.max(times[last]).max(1) as u128;
-    let mut i = (((ms as u128) * last as u128) / span) as usize;
-    i = i.min(last);
-    while i < last && times[i + 1] <= ms {
-        i += 1;
-    }
-    while i > 0 && times[i] > ms {
-        i -= 1;
-    }
-    if i < last && ms.saturating_sub(times[i]) > times[i + 1].saturating_sub(ms) {
-        i += 1;
-    }
-    Some(i)
+/// Which frames one preview pass decodes, and how wide they are.
+#[derive(Clone, Copy)]
+pub struct PreviewSpec {
+    pub filmstrip_count: usize,
+    pub filmstrip_width: u32,
+    pub scrub_count: usize,
+    pub scrub_width: u32,
 }
 
-/// Pre-decoded preview frames indexed by presentation time.
-///
-/// The trimmer fills this once in the background when it opens, then every handle drag is a
-/// nearest-frame lookup (a proportional index plus a one-slot correction), never a decode.
-pub struct ScrubFrameCache {
-    times_ms: Vec<u64>,
-    frames: Vec<Arc<DecodedFrame>>,
-    duration_ms: u64,
-}
-
-impl ScrubFrameCache {
-    pub fn empty() -> Self {
-        Self { times_ms: Vec::new(), frames: Vec::new(), duration_ms: 0 }
+impl PreviewSpec {
+    /// Evenly spaced scrub frames only (what the player's seek previews need).
+    #[must_use]
+    pub fn scrub(count: usize, width: u32) -> Self {
+        Self { filmstrip_count: 0, filmstrip_width: width, scrub_count: count, scrub_width: width }
     }
 
-    /// Indexes already-decoded frames by their presentation time.
-    pub fn from_frames(duration_ms: u64, mut frames: Vec<DecodedFrame>) -> Self {
-        frames.sort_by_key(|f| f.pts_ms);
-        frames.dedup_by_key(|f| f.pts_ms);
-        let times_ms = frames.iter().map(|f| f.pts_ms).collect();
-        Self { times_ms, frames: frames.into_iter().map(Arc::new).collect(), duration_ms }
-    }
-
-    /// Decodes a bounded set of evenly spaced preview frames in one background pass.
-    pub fn build(path: &Path, max_frames: usize, max_width: u32) -> Result<Self, String> {
-        Ok(extract_previews(path, 0, 0, max_frames, max_width)?.scrub)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.frames.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.frames.len()
-    }
-
-    pub fn time_ms(&self, index: usize) -> Option<u64> {
-        self.times_ms.get(index).copied()
-    }
-
-    pub fn frame(&self, index: usize) -> Option<Arc<DecodedFrame>> {
-        self.frames.get(index).cloned()
-    }
-
-    /// Index of the frame nearest `ms` in O(1): the proportional guess is at most a few slots
-    /// off because frames are evenly spaced, so a bounded walk corrects it.
-    pub fn lookup_index(&self, ms: u64) -> Option<usize> {
-        nearest_index(&self.times_ms, self.duration_ms, ms)
-    }
-
-    pub fn duration_ms(&self) -> u64 {
-        self.duration_ms
-    }
-
-    /// Nearest pre-decoded frame for `ms`; a shared handle, so serving it copies nothing.
-    pub fn lookup(&self, ms: u64) -> Option<Arc<DecodedFrame>> {
-        self.lookup_index(ms).and_then(|i| self.frame(i))
+    /// Adds `count` filmstrip cells at most `width` pixels wide to the pass.
+    #[must_use]
+    pub fn with_filmstrip(self, count: usize, width: u32) -> Self {
+        Self { filmstrip_count: count, filmstrip_width: width, ..self }
     }
 }
 
-/// Filmstrip cells plus the scrub cache decoded in the same pass.
-pub struct TrimPreviews {
+/// What a streaming preview pass produced besides the batches handed to its callback.
+pub struct StreamedPreviews {
+    pub filmstrip: Vec<FilmstripFrame>,
+    pub duration_ms: u64,
+}
+
+/// Filmstrip cells plus the scrub frames decoded in the same pass.
+pub struct Previews {
     pub filmstrip: Vec<FilmstripFrame>,
     pub scrub: ScrubFrameCache,
 }
 
+/// Scrub frames are queued in batches of this many so the UI can start scrubbing before the
+/// whole pass finishes without paying a channel round-trip per frame.
+const SCRUB_BATCH: usize = 12;
+
+/// How many scrub frames a clip gets: about 16.7 fps (one every 60 ms), at least 24 and never
+/// more than `max_frames`, so a 7 s clip samples ~116, a 15 s clip hits the cap, and a 30 s clip
+/// still gets ~7 fps.
+fn scrub_frame_count(duration_ms: u64, max_frames: usize) -> usize {
+    if max_frames == 0 {
+        return 0;
+    }
+    ((duration_ms / 60) as usize).clamp(24.min(max_frames), max_frames)
+}
+
+/// `count` evenly spaced sample times across the clip.
+fn sample_times(count: usize, duration_ms: u64) -> Vec<u64> {
+    (0..count).map(|i| duration_ms * (2 * i as u64 + 1) / (2 * count.max(1) as u64)).collect()
+}
+
+/// Nearest-neighbor downscale of top-down BGRA, used to shrink full-size scrub frames into
+/// filmstrip cells without a second decode.
+fn downscale_bgra(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut out = vec![0u8; dw as usize * dh as usize * 4];
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return out;
+    }
+    for y in 0..dh {
+        let sy = (y as u64 * sh as u64 / dh as u64) as u32;
+        for x in 0..dw {
+            let sx = (x as u64 * sw as u64 / dw as u64) as u32;
+            let si = ((sy * sw + sx) * 4) as usize;
+            let di = ((y * dw + x) * 4) as usize;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    out
+}
+
 /// `count` evenly spaced frames across the clip, each at most `max_width` pixels wide.
+///
+/// # Errors
+/// Fails when the clip cannot be decoded.
 pub fn extract_filmstrip(path: &Path, count: usize, max_width: u32) -> Result<Vec<FilmstripFrame>, String> {
-    Ok(extract_previews(path, count, max_width, 0, max_width)?.filmstrip)
+    Ok(collect_previews(path, PreviewSpec { filmstrip_count: count, filmstrip_width: max_width, scrub_count: 0, scrub_width: max_width })?.filmstrip)
 }
 
 /// One decode pass feeding both the filmstrip and the scrub cache.
 ///
-/// Up to `max_scrub_frames` preview frames are sampled (about one every 50 ms, at least 24), at
-/// `scrub_width`; the filmstrip reuses that same pass instead of decoding the clip twice.
-pub fn extract_previews(
+/// # Errors
+/// Fails when the clip cannot be decoded.
+pub fn collect_previews(path: &Path, spec: PreviewSpec) -> Result<Previews, String> {
+    let mut frames = Vec::new();
+    let streamed = stream_previews(path, spec, |batch| {
+        frames.extend(batch);
+        true
+    })?;
+    Ok(Previews {
+        filmstrip: streamed.filmstrip,
+        scrub: Timeline::from_frames(streamed.duration_ms, frames),
+    })
+}
+
+/// One sequential decode pass over the clip, feeding the filmstrip and streaming dense scrub
+/// frames to `on_scrub` as they decode.
+///
+/// Frames are decoded front to back once (no per-frame seeking), capped at the spec's evenly
+/// spaced samples. The callback gets each batch in presentation order and returns whether to keep
+/// going, so a closed trimmer stops the pass promptly. Filmstrip cells are downscaled from the
+/// same decoded frames, so a preview costs one decode, not two.
+///
+/// # Errors
+/// Fails when the clip cannot be decoded.
+pub fn stream_previews(
     path: &Path,
-    filmstrip_count: usize,
-    filmstrip_width: u32,
-    max_scrub_frames: usize,
-    scrub_width: u32,
-) -> Result<TrimPreviews, String> {
+    spec: PreviewSpec,
+    mut on_scrub: impl FnMut(Vec<DecodedFrame>) -> bool,
+) -> Result<StreamedPreviews, String> {
     let _mf = Mf::init();
-    let (mut v, pr) = open_bgra(path, scrub_width.max(filmstrip_width))?;
-    let (w, h) = (v.w, v.h);
-    let duration = pr.duration.max(0);
-    let duration_ms = ms_of(duration);
-    let wanted = (duration_ms / 50).max(24) as usize;
-    let count = wanted.min(max_scrub_frames.max(filmstrip_count)).max(filmstrip_count);
-    if count == 0 {
-        return Ok(TrimPreviews { filmstrip: Vec::new(), scrub: ScrubFrameCache::empty() });
-    }
-    let mut frames = Vec::with_capacity(count.min(wanted));
-    for i in 0..count {
-        // Sample the middle of each slice so the strip never opens on a black first frame.
-        let t = duration * (2 * i as i64 + 1) / (2 * count as i64);
-        let mut frame = v.frame_at(t)?;
-        if frame.is_none() && t > 0 {
-            frame = v.frame_at(0)?;
-        }
-        let Some((pts, _, bgra)) = frame else { continue };
-        if frames.len() < wanted {
-            frames.push(DecodedFrame {
-                pts_ms: ms_of(if pts > 0 { pts } else { t }),
-                width: w,
-                height: h,
-                bgra,
-            });
+    let (mut video, probe) = open_bgra(path, spec.scrub_width.max(spec.filmstrip_width).max(2))?;
+    let duration_ms = ms_of(probe.duration.max(0));
+    let mut pass = Pass::new(video.size(), spec, duration_ms);
+    while !pass.done() {
+        let Some(frame) = video.next()? else { break };
+        let Some(batch) = pass.push(ms_of(frame.pts), frame.bgra) else { continue };
+        if !on_scrub(batch) {
+            return Ok(StreamedPreviews { filmstrip: pass.finish(), duration_ms });
         }
     }
-    let filmstrip = if filmstrip_count == 0 || frames.is_empty() {
-        Vec::new()
-    } else {
-        (0..filmstrip_count)
-            .map(|j| {
-                let f = &frames[(j * frames.len() / filmstrip_count).min(frames.len() - 1)];
-                FilmstripFrame {
-                    time_ms: f.pts_ms,
-                    width: f.width,
-                    height: f.height,
-                    bgra: f.bgra.clone(),
-                }
-            })
-            .collect()
-    };
-    Ok(TrimPreviews { filmstrip, scrub: ScrubFrameCache::from_frames(duration_ms, frames) })
+    if let Some(batch) = pass.take_batch() {
+        if !on_scrub(batch) {
+            return Ok(StreamedPreviews { filmstrip: pass.finish(), duration_ms });
+        }
+    }
+    Ok(StreamedPreviews { filmstrip: pass.finish(), duration_ms })
+}
+
+/// One preview decode pass: filmstrip targets, scrub sampling and scrub batch hand-off.
+struct Pass {
+    width: u32,
+    height: u32,
+    cell_size: (u32, u32),
+    /// Evenly spaced filmstrip cell times, consumed from the front.
+    cells: Vec<u64>,
+    cell_i: usize,
+    filmstrip: Vec<FilmstripFrame>,
+    /// Evenly spaced scrub sample times, consumed from the front.
+    scrub: Vec<u64>,
+    scrub_i: usize,
+    batch: Vec<DecodedFrame>,
+}
+
+impl Pass {
+    fn new((width, height): (u32, u32), spec: PreviewSpec, duration_ms: u64) -> Self {
+        Self {
+            width,
+            height,
+            cell_size: fit(width, height, spec.filmstrip_width.max(2)),
+            cells: sample_times(spec.filmstrip_count, duration_ms),
+            cell_i: 0,
+            filmstrip: Vec::with_capacity(spec.filmstrip_count),
+            scrub: sample_times(scrub_frame_count(duration_ms, spec.scrub_count), duration_ms),
+            scrub_i: 0,
+            batch: Vec::with_capacity(SCRUB_BATCH),
+        }
+    }
+
+    /// Whether the pass already collected everything it was asked for.
+    fn done(&self) -> bool {
+        self.cell_i >= self.cells.len() && self.scrub_i >= self.scrub.len()
+    }
+
+    /// Adds one decoded frame, returning a scrub batch when one is full.
+    fn push(&mut self, pts_ms: u64, bgra: Vec<u8>) -> Option<Vec<DecodedFrame>> {
+        while self.cells.get(self.cell_i).is_some_and(|&t| pts_ms >= t) {
+            self.filmstrip.push(self.cell(pts_ms, &bgra));
+            self.cell_i += 1;
+        }
+        if self.scrub.get(self.scrub_i).is_none_or(|&t| pts_ms < t) {
+            return None;
+        }
+        self.scrub_i += 1;
+        self.batch.push(DecodedFrame { pts_ms, width: self.width, height: self.height, bgra });
+        (self.batch.len() >= SCRUB_BATCH).then(|| self.take_batch()).flatten()
+    }
+
+    /// Filmstrip cell downscaled from a full-size decoded frame.
+    fn cell(&self, pts_ms: u64, bgra: &[u8]) -> FilmstripFrame {
+        let (w, h) = self.cell_size;
+        FilmstripFrame { time_ms: pts_ms, width: w, height: h, bgra: downscale_bgra(bgra, self.width, self.height, w, h) }
+    }
+
+    fn take_batch(&mut self) -> Option<Vec<DecodedFrame>> {
+        (!self.batch.is_empty()).then(|| std::mem::take(&mut self.batch))
+    }
+
+    /// The filmstrip, padded with its last cell so the strip always renders its full width.
+    fn finish(mut self) -> Vec<FilmstripFrame> {
+        while self.filmstrip.len() < self.cells.len() {
+            let Some(last) = self.filmstrip.last() else { break };
+            let cell = FilmstripFrame {
+                time_ms: last.time_ms,
+                width: last.width,
+                height: last.height,
+                bgra: last.bgra.clone(),
+            };
+            self.filmstrip.push(cell);
+        }
+        self.filmstrip
+    }
 }
 
 // --- Playback readers --------------------------------------------------------------------
@@ -502,23 +697,28 @@ pub struct ClipPlayerReader {
 }
 
 impl ClipPlayerReader {
+    /// # Errors
+    /// Fails when the clip has no decodable video.
     pub fn open(path: &Path) -> Result<Self, String> {
         let mf = Mf::init();
-        let (video, pr) = open_bgra(path, PLAYER_MAX_WIDTH)?;
-        let duration_ms = ms_of(pr.duration);
-        let audio = unsafe { audio_reader(path) }.ok();
-        Ok(Self { video, audio, duration_ms, _mf: mf })
+        let (video, probe) = open_bgra(path, PLAYER_MAX_WIDTH)?;
+        Ok(Self { video, audio: audio_reader(path), duration_ms: ms_of(probe.duration), _mf: mf })
     }
 
+    #[must_use]
     pub fn duration_ms(&self) -> u64 {
         self.duration_ms
     }
 
+    #[must_use]
     pub fn has_audio(&self) -> bool {
         self.audio.is_some()
     }
 
     /// Jumps both streams to `ms`: the next video frame starts at the following keyframe.
+    ///
+    /// # Errors
+    /// Fails when the decoder rejects the position.
     pub fn seek(&mut self, ms: u64) -> Result<(), String> {
         let t = ticks_of(ms);
         self.video.seek(t)?;
@@ -530,34 +730,65 @@ impl ClipPlayerReader {
 
     /// Jumps only the video stream. Scrubbing shows a still frame, so the audio decoder need not
     /// be flushed and re-primed on every drag tick; playback resyncs it with `seek`.
+    ///
+    /// # Errors
+    /// Fails when the decoder rejects the position.
     pub fn seek_video(&mut self, ms: u64) -> Result<(), String> {
         self.video.seek(ticks_of(ms))
     }
 
     /// Fast scrub seek: jump the video stream and decode just the first frame the decoder hands
     /// back (the keyframe at or before `ms`) instead of walking every frame up to `ms`.
+    ///
+    /// # Errors
+    /// Fails when the decoder rejects the position or the frame.
     pub fn seek_preview(&mut self, ms: u64) -> Result<Option<DecodedFrame>, String> {
         self.video.seek(ticks_of(ms))?;
         self.read_video_frame()
     }
 
+    /// # Errors
+    /// Fails when the video decoder stops with an error.
     pub fn read_video_frame(&mut self) -> Result<Option<DecodedFrame>, String> {
-        Ok(self.video.next()?.map(|(pts, _, bgra)| DecodedFrame {
-            pts_ms: ms_of(pts),
-            width: self.video.w,
-            height: self.video.h,
-            bgra,
+        let (w, h) = self.video.size();
+        Ok(self.video.next()?.map(|frame| DecodedFrame {
+            pts_ms: ms_of(frame.pts),
+            width: w,
+            height: h,
+            bgra: frame.bgra,
         }))
     }
 
     /// Next decoded PCM chunk (48 kHz stereo interleaved `i16`), or `None` at end of stream.
+    ///
+    /// # Errors
+    /// Fails when the audio decoder stops with an error.
     pub fn read_audio_chunk(&mut self) -> Result<Option<Vec<i16>>, String> {
-        let Some(a) = &self.audio else { return Ok(None) };
-        Ok(unsafe { read_pcm(a) }?.map(|(_, _, pcm)| pcm))
+        let Some(audio) = &self.audio else { return Ok(None) };
+        Ok(read_pcm(audio)?.map(|chunk| chunk.samples))
     }
 }
 
 // --- WASAPI output -----------------------------------------------------------------------
+
+/// 48 kHz stereo 16-bit PCM the preview feeds the audio engine.
+const PREVIEW_FORMAT: WAVEFORMATEX = WAVEFORMATEX {
+    wFormatTag: WAVE_FORMAT_PCM as u16,
+    nChannels: 2,
+    nSamplesPerSec: RATE as u32,
+    nAvgBytesPerSec: RATE as u32 * mf::FRAME_BYTES as u32,
+    nBlockAlign: mf::FRAME_BYTES as u16,
+    wBitsPerSample: 16,
+    cbSize: 0,
+};
+
+fn no_device(e: windows::core::Error) -> String {
+    format!("No audio output device: {}", err(e))
+}
+
+fn no_output(e: windows::core::Error) -> String {
+    format!("Audio output unavailable: {}", err(e))
+}
 
 /// Shared-mode WASAPI renderer for the trim preview: accepts 48 kHz stereo `i16` and lets the
 /// audio engine convert to the device format.
@@ -572,41 +803,33 @@ pub struct WasapiAudioOut {
 }
 
 impl WasapiAudioOut {
+    /// # Errors
+    /// Fails when the machine has no render endpoint or it refuses shared-mode PCM.
     pub fn new() -> Result<Self, String> {
         let mf = Mf::init();
+        let client = Self::client()?;
+        let buffer_frames = unsafe { client.GetBufferSize() }.map_err(no_output)?;
+        let render = unsafe { client.GetService() }.map_err(no_output)?;
+        Ok(Self { client, render, buffer_frames, muted: false, started: false, _mf: mf })
+    }
+
+    /// Shared-mode client for the default render endpoint, converted to the preview format.
+    fn client() -> Result<IAudioClient, String> {
         unsafe {
             let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                    .map_err(|e| format!("No audio output device: {}", err(e)))?;
-            let device = enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .map_err(|e| format!("No audio output device: {}", err(e)))?;
-            let client: IAudioClient = device
-                .Activate(CLSCTX_ALL, None)
-                .map_err(|e| format!("Audio output unavailable: {}", err(e)))?;
-            let fmt = WAVEFORMATEX {
-                wFormatTag: WAVE_FORMAT_PCM as u16,
-                nChannels: 2,
-                nSamplesPerSec: RATE as u32,
-                nAvgBytesPerSec: RATE as u32 * mf::FRAME_BYTES as u32,
-                nBlockAlign: mf::FRAME_BYTES as u16,
-                wBitsPerSample: 16,
-                cbSize: 0,
-            };
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(no_device)?;
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).map_err(no_device)?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(no_output)?;
             let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
             client
-                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt, None)
-                .map_err(|e| format!("Audio output unavailable: {}", err(e)))?;
-            let render: IAudioRenderClient = client
-                .GetService()
-                .map_err(|e| format!("Audio output unavailable: {}", err(e)))?;
-            let buffer_frames = client
-                .GetBufferSize()
-                .map_err(|e| format!("Audio output unavailable: {}", err(e)))?;
-            Ok(Self { client, render, buffer_frames, muted: false, started: false, _mf: mf })
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &PREVIEW_FORMAT, None)
+                .map_err(no_output)?;
+            Ok(client)
         }
     }
 
+    /// # Errors
+    /// Fails when the endpoint refuses to start.
     pub fn start(&mut self) -> Result<(), String> {
         if self.started {
             return Ok(());
@@ -616,6 +839,8 @@ impl WasapiAudioOut {
         Ok(())
     }
 
+    /// # Errors
+    /// Fails when the endpoint refuses to stop.
     pub fn stop(&mut self) -> Result<(), String> {
         if !self.started {
             return Ok(());
@@ -626,13 +851,16 @@ impl WasapiAudioOut {
 
     /// Drops everything already queued: the next `write_pcm` starts immediately. A running stream
     /// must be stopped first (WASAPI rejects `Reset` while it is running).
+    ///
+    /// # Errors
+    /// Fails when the endpoint refuses to stop, reset or restart.
     pub fn flush(&mut self) -> Result<(), String> {
-        let was_running = self.started;
-        if was_running {
+        let running = self.started;
+        if running {
             self.stop()?;
         }
         unsafe { self.client.Reset() }.map_err(err)?;
-        if was_running {
+        if running {
             self.start()?;
         }
         Ok(())
@@ -640,40 +868,51 @@ impl WasapiAudioOut {
 
     /// Queues as much of `pcm` as the device buffer takes and returns the frames written, which
     /// may be fewer than requested (or 0) when the endpoint is behind.
+    ///
+    /// # Errors
+    /// Fails when the endpoint stops accepting buffers.
     pub fn write_pcm(&mut self, pcm: &[i16]) -> Result<usize, String> {
         let total = pcm.len() / 2;
         let mut done = 0usize;
-        let mut waits = 0u32;
-        while done < total {
-            let padding = unsafe { self.client.GetCurrentPadding() }.map_err(err)?;
-            let free = self.buffer_frames.saturating_sub(padding) as usize;
+        // 100 ms of waiting is plenty: a stalled endpoint must not block the UI thread.
+        for _ in 0..50 {
+            if done == total {
+                break;
+            }
+            let free = self.free_frames()?;
             if free == 0 {
-                // 100 ms of spinning is plenty: a stalled endpoint must not block the UI thread.
-                if waits >= 50 {
-                    break;
-                }
-                waits += 1;
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
             let n = free.min(total - done);
-            let n = u32::try_from(n).map_err(|_| "audio buffer overflow".to_string())?;
-            unsafe {
-                let p = self.render.GetBuffer(n).map_err(err)?;
-                if p.is_null() {
-                    return Err("Audio output returned no buffer.".into());
-                }
-                let src = &pcm[done * 2..(done + n as usize) * 2];
-                if self.muted || src.is_empty() {
-                    std::ptr::write_bytes(p, 0, n as usize * mf::FRAME_BYTES);
-                } else {
-                    std::ptr::copy_nonoverlapping(src.as_ptr().cast(), p, n as usize * mf::FRAME_BYTES);
-                }
-                self.render.ReleaseBuffer(n, 0).map_err(err)?;
-            }
-            done += n as usize;
+            self.queue(&pcm[done * 2..(done + n) * 2], n)?;
+            done += n;
         }
         Ok(done)
+    }
+
+    /// Frames the endpoint can take right now.
+    fn free_frames(&self) -> Result<usize, String> {
+        let padding = unsafe { self.client.GetCurrentPadding() }.map_err(err)?;
+        Ok(self.buffer_frames.saturating_sub(padding) as usize)
+    }
+
+    /// Copies `frames` stereo frames of `src` into the endpoint buffer, or silence when muted.
+    fn queue(&mut self, src: &[i16], frames: usize) -> Result<(), String> {
+        let n = u32::try_from(frames).map_err(|_| "audio buffer overflow".to_string())?;
+        let bytes = n as usize * mf::FRAME_BYTES;
+        unsafe {
+            let p = self.render.GetBuffer(n).map_err(err)?;
+            if p.is_null() {
+                return Err("Audio output returned no buffer.".into());
+            }
+            if self.muted || src.is_empty() {
+                std::ptr::write_bytes(p, 0, bytes);
+            } else {
+                std::ptr::copy_nonoverlapping(src.as_ptr().cast(), p, bytes);
+            }
+            self.render.ReleaseBuffer(n, 0).map_err(err)
+        }
     }
 
     /// Silences the preview without touching the system volume.
@@ -696,6 +935,9 @@ impl Drop for WasapiAudioOut {
 ///
 /// `replace` rewrites `src` in place through a temporary sibling; otherwise a new clip is written
 /// next to `dst` under a non-colliding name.
+///
+/// # Errors
+/// Fails when the range is too short, the clip cannot be decoded, or the file cannot be written.
 pub fn trim_clip(
     src: &Path,
     dst: &Path,
@@ -708,27 +950,14 @@ pub fn trim_clip(
     if !src.is_file() {
         return Err("Clip file not found.".into());
     }
-    let target = if replace {
-        src.to_path_buf()
-    } else {
-        if dst.file_name().is_none() {
-            return Err("Invalid destination path.".into());
-        }
-        non_colliding(dst)
-    };
+    let target = output_path(src, dst, replace)?;
     let tmp = temp_sibling(&target)?;
     on_progress(0.0);
     if let Err(e) = export(src, &tmp, start_ms, end_ms, &mut on_progress) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    // Best effort, exactly like the recorder: the muxed file is already valid, so a failure only
-    // costs an initial seek in players that cannot read a trailing `moov`.
-    match mux::faststart(&tmp) {
-        Ok(true) => log("trim: moved moov before mdat (faststart)"),
-        Ok(false) => {}
-        Err(e) => log(&format!("trim: clip left non-faststart: {e:?}")),
-    }
+    faststart(&tmp);
     if let Err(e) = replace_file(&tmp, &target) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -747,71 +976,69 @@ fn validate_trim_range(start_ms: u64, end_ms: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Where the export lands: `src` itself for a replace, otherwise a free `dst` variant.
+fn output_path(src: &Path, dst: &Path, replace: bool) -> Result<PathBuf, String> {
+    if replace {
+        return Ok(src.to_path_buf());
+    }
+    if dst.file_name().is_none() {
+        return Err("Invalid destination path.".into());
+    }
+    Ok(non_colliding(dst))
+}
+
 /// Non-colliding `<stem>_trim.mp4`, `<stem>_trim_2.mp4`, … next to `src`.
+#[must_use]
 pub fn trimmed_copy_path(src: &Path) -> PathBuf {
-    let dir = src.parent().unwrap_or(Path::new("."));
-    let stem = src
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "clip".into());
-    let first = dir.join(format!("{stem}_trim.mp4"));
-    if !first.exists() {
-        return first;
-    }
-    for i in 2..1000 {
-        let next = dir.join(format!("{stem}_trim_{i}.mp4"));
-        if !next.exists() {
-            return next;
-        }
-    }
-    first
+    let (dir, stem) = split(src);
+    free_name(&dir, &format!("{stem}_trim"), "mp4")
 }
 
 /// `path`, or the first free `_2`, `_3`, … variant of it.
 fn non_colliding(path: &Path) -> PathBuf {
-    if !path.exists() {
-        return path.to_path_buf();
+    let (dir, stem) = split(path);
+    let ext = path.extension().map_or_else(|| "mp4".to_string(), |s| s.to_string_lossy().into_owned());
+    free_name(&dir, &stem, &ext)
+}
+
+/// Directory and file stem of `path`, defaulting to the current folder and `clip`.
+fn split(path: &Path) -> (PathBuf, String) {
+    let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+    let stem = path.file_stem().map_or_else(|| "clip".to_string(), |s| s.to_string_lossy().into_owned());
+    (dir, stem)
+}
+
+/// `<stem>.<ext>` in `dir`, or the first free `<stem>_N.<ext>` beside it.
+fn free_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let candidate = |suffix: String| dir.join(format!("{stem}{suffix}.{ext}"));
+    let first = candidate(String::new());
+    if !first.exists() {
+        return first;
     }
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "clip".into());
-    let ext = path
-        .extension()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "mp4".into());
-    for i in 2..1000 {
-        let next = dir.join(format!("{stem}_{i}.{ext}"));
-        if !next.exists() {
-            return next;
-        }
+    (2..1000).map(|i| candidate(format!("_{i}"))).find(|p| !p.exists()).unwrap_or(first)
+}
+
+/// Best effort, exactly like the recorder: the muxed file is already valid, so a failure only
+/// costs an initial seek in players that cannot read a trailing `moov`.
+fn faststart(path: &Path) {
+    match mux::faststart(path) {
+        Ok(true) => log("trim: moved moov before mdat (faststart)"),
+        Ok(false) => {}
+        Err(e) => log(&format!("trim: clip left non-faststart: {e:?}")),
     }
-    path.to_path_buf()
 }
 
 /// Reserves a fresh `.tmp` sibling in the destination folder, so the gallery never sees a
 /// half-written clip (the extension is not a video one, so scans skip it).
 fn temp_sibling(path: &Path) -> Result<PathBuf, String> {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "clip.mp4".into());
+    let name = path.file_name().map_or_else(|| "clip.mp4".to_string(), |n| n.to_string_lossy().into_owned());
     let pid = std::process::id();
     for i in 0..32 {
         let candidate = path.with_file_name(format!(".{name}.trim{pid}-{i}.tmp"));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
-            Ok(f) => {
-                drop(f);
-                return Ok(candidate);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(format!(
-                    "Couldn't create a temporary file next to {}: {e}",
-                    path.display()
-                ))
-            }
+            Ok(_) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("Couldn't create a temporary file next to {}: {e}", path.display())),
         }
     }
     Err(format!("Couldn't create a temporary file next to {}", path.display()))
@@ -820,23 +1047,19 @@ fn temp_sibling(path: &Path) -> Result<PathBuf, String> {
 /// Renames over `target`, retrying briefly: a lingering thumbnail or player handle can hold the
 /// destination open for a few dozen milliseconds.
 fn replace_file(tmp: &Path, target: &Path) -> Result<(), String> {
-    let mut last = None;
     for attempt in 0..5 {
         match std::fs::rename(tmp, target) {
             Ok(()) => return Ok(()),
-            Err(e) => {
-                last = Some(e);
-                if attempt < 4 {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
+            Err(e) if attempt == 4 => {
+                return Err(format!(
+                    "Couldn't replace {} (it may be open in another program): {e}",
+                    target.display()
+                ))
             }
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
     }
-    Err(format!(
-        "Couldn't replace {} (it may be open in another program): {}",
-        target.display(),
-        last.map(|e| e.to_string()).unwrap_or_default()
-    ))
+    Err(format!("Couldn't replace {}", target.display()))
 }
 
 /// Decodes, re-stamps and re-encodes `[start, end)` into `out`.
@@ -847,339 +1070,368 @@ fn export(
     end_ms: u64,
     on_progress: &mut impl FnMut(f32),
 ) -> Result<(), String> {
-    let start = ticks_of(start_ms);
-    let end = ticks_of(end_ms);
-    let gpu = library::d3d_manager().ok();
-    if gpu.is_some() {
-        match unsafe { export_with(src, out, start, end, gpu.as_ref(), on_progress) } {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                // Hardware decode hands out DXGI surfaces the sink writer may refuse on this
-                // driver; the CPU NV12 path always works, so retry once without the manager.
-                log(&format!("trim: GPU transcode failed ({e}), retrying on the CPU"));
-                let _ = std::fs::remove_file(out);
-                on_progress(0.0);
-            }
+    let range = ticks_of(start_ms)..ticks_of(end_ms);
+    let Some(gpu) = library::d3d_manager().ok() else {
+        return export_with(src, out, range, None, on_progress);
+    };
+    match export_with(src, out, range.clone(), Some(&gpu), on_progress) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // Hardware decode hands out DXGI surfaces the sink writer may refuse on this driver;
+            // the CPU NV12 path always works, so retry once without the manager.
+            log(&format!("trim: GPU transcode failed ({e}), retrying on the CPU"));
+            let _ = std::fs::remove_file(out);
+            on_progress(0.0);
+            export_with(src, out, range, None, on_progress)
         }
     }
-    unsafe { export_with(src, out, start, end, None, on_progress) }
 }
 
-unsafe fn export_with(
+fn export_with(
     src: &Path,
     out: &Path,
-    start: i64,
-    end: i64,
+    range: Range<i64>,
     gpu: Option<&IMFDXGIDeviceManager>,
     on_progress: &mut impl FnMut(f32),
 ) -> Result<(), String> {
     let _mf = Mf::init();
+    let mut transcode = Transcode::open(src, out, range, gpu)?;
+    while transcode.pump(on_progress)? {}
+    transcode.finish()
+}
 
-    // --- source: NV12 video (native size) + PCM audio when the clip has any ------------------
-    let vreader = library::reader(src, true, gpu, false).map_err(|e| e.to_string())?;
-    let native = vreader.GetNativeMediaType(VIDEO, 0).map_err(err)?;
-    let (w, h) = unpack(native.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0));
-    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
-        return Err(format!("invalid video frame size {w}x{h}"));
-    }
-    let (num, den) = unpack(native.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(pack(30, 1)));
-    let (num, den) = if den == 0 { unpack(pack(30, 1)) } else { (num, den) };
-    let rate = pack(num, den);
-    let fps = (num as f32 / den.max(1) as f32).clamp(1.0, 1000.0);
-    let frame_dur = (10_000_000.0 / fps) as i64;
+/// One video sample on its way to the H.264 stream: absolute time, duration and the sample.
+struct VideoPacket {
+    pts: i64,
+    duration: i64,
+    sample: IMFSample,
+}
 
-    let vtype = nv12_type(w, h, rate).map_err(err)?;
-    vreader.SetStreamSelection(MF_SOURCE_READER_ANY_STREAM.0 as u32, false).map_err(err)?;
-    vreader.SetStreamSelection(VIDEO, true).map_err(err)?;
-    vreader.SetCurrentMediaType(VIDEO, None, &vtype).map_err(err)?;
+/// One audio sample plus the frame window of it that belongs to the trim.
+struct AudioPacket {
+    /// Sample time in the source clip.
+    pts: i64,
+    /// Sample time in the export, from the frames already written.
+    rel: i64,
+    sample: IMFSample,
+    frames: Range<usize>,
+}
 
-    // A silent clip needs no second reader at all: skip opening one when the source has no
-    // audio stream (the video reader already knows).
-    let has_audio = vreader.GetNativeMediaType(AUDIO, 0).is_ok();
-    let areader = if has_audio { audio_reader(src).ok() } else { None };
-    if let Some(a) = &areader {
-        library::seek(a, start).map_err(|e| e.to_string())?;
-    }
+/// The interleaved video stream: its reader plus the sample decoded ahead of time.
+struct VideoFeed {
+    reader: IMFSourceReader,
+    frame_dur: i64,
+    next: Option<VideoPacket>,
+}
 
-    // --- sink: H.264 (+ AAC) into an MP4 ----------------------------------------------------
-    let mut attrs = None;
-    MFCreateAttributes(&mut attrs, 4).map_err(err)?;
-    let attrs = attrs.unwrap();
-    attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4).map_err(err)?;
-    attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1).map_err(err)?;
-    attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1).map_err(err)?;
-    if let Some(m) = gpu {
-        attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, m).map_err(err)?;
-    }
-    let url = windows::core::HSTRING::from(out.as_os_str());
-    let writer = MFCreateSinkWriterFromURL(&url, None, &attrs).map_err(err)?;
-    let vs = writer.AddStream(&h264_type(w, h, rate).map_err(err)?).map_err(err)?;
-    writer.SetInputMediaType(vs, &vtype, None).map_err(err)?;
-    let as_ = match &areader {
-        Some(_) => {
-            let s = writer.AddStream(&mf::aac_type().map_err(|e| e.to_string())?).map_err(err)?;
-            writer
-                .SetInputMediaType(s, &mf::pcm_type().map_err(|e| e.to_string())?, None)
-                .map_err(err)?;
-            Some(s)
+/// The interleaved audio stream: its reader, the AAC stream it writes to, and the sample ahead.
+struct AudioFeed {
+    reader: IMFSourceReader,
+    sink: u32,
+    emitted: i64,
+    next: Option<AudioPacket>,
+}
+
+/// Which stream supplies the next sample.
+#[derive(Clone, Copy)]
+enum Stream {
+    Video,
+    Audio,
+}
+
+/// A running H.264 + AAC transcode: source readers, sink writer and the packets in flight.
+struct Transcode {
+    writer: IMFSinkWriter,
+    video_sink: u32,
+    video: VideoFeed,
+    audio: Option<AudioFeed>,
+    range: Range<i64>,
+    progress: f32,
+    frames: u64,
+}
+
+impl Transcode {
+    fn open(src: &Path, out: &Path, range: Range<i64>, gpu: Option<&IMFDXGIDeviceManager>) -> Result<Self, String> {
+        let reader = unsafe { library::reader(src, library::Decode::Scaled, gpu) }.map_err(|e| e.to_string())?;
+        let native = unsafe { reader.GetNativeMediaType(VIDEO, 0) }.map_err(err)?;
+        let (w, h) = unpack(unsafe { native.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(0));
+        if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+            return Err(format!("invalid video frame size {w}x{h}"));
         }
-        None => None,
-    };
-    writer.BeginWriting().map_err(err)?;
+        let rate = unsafe { native.GetUINT64(&MF_MT_FRAME_RATE) }.unwrap_or(pack(30, 1));
+        let fps = fps_of(rate);
+        let nv12 = nv12_type(w, h, rate).map_err(err)?;
+        unsafe { reader.SetStreamSelection(ANY, false) }.map_err(err)?;
+        unsafe { reader.SetStreamSelection(VIDEO, true) }.map_err(err)?;
+        unsafe { reader.SetCurrentMediaType(VIDEO, None, &nv12) }.map_err(err)?;
 
-    // --- transcode loop: interleave video and audio by presentation time ---------------------
-    library::seek(&vreader, start).map_err(|e| e.to_string())?;
-    let mut video = next_video(&vreader, start, end, frame_dur)?;
-    let mut audio = match &areader {
-        Some(a) => next_audio(a, start, end, 0)?,
-        None => None,
-    };
-    let mut audio_frames = 0i64;
-    let mut frames = 0u64;
-    let span = (end - start).max(1) as f32;
-    let mut last_progress = -1.0f32;
-    loop {
-        let take_video = match (&video, &audio) {
-            (None, None) => break,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (Some((vp, _, _)), Some((ap, ..))) => vp - start <= *ap,
-        };
-        if take_video {
-            let (pts, dur, sample) = video.take().unwrap();
-            sample.SetSampleTime(pts - start).map_err(err)?;
-            sample.SetSampleDuration(dur).map_err(err)?;
-            writer.WriteSample(vs, &sample).map_err(err)?;
-            frames += 1;
-            let progress = (((pts - start) as f32) / span).clamp(0.0, 1.0);
-            if progress - last_progress >= 0.005 {
-                last_progress = progress;
-                on_progress(progress);
-            }
-            video = next_video(&vreader, start, end, frame_dur)?;
-        } else {
-            let (rel, sample, first, last) = audio.take().unwrap();
-            let Some(sink) = as_ else {
-                audio = None;
-                continue;
-            };
-            write_audio(&writer, sink, rel, &sample, first, last)?;
-            audio_frames += (last - first) as i64;
-            audio = match &areader {
-                Some(a) => next_audio(a, start, end, audio_frames)?,
-                None => None,
-            };
+        // A silent clip needs no second reader at all: skip opening one when the source has no
+        // audio stream (the video reader already knows).
+        let has_audio = unsafe { reader.GetNativeMediaType(AUDIO, 0) }.is_ok();
+        let mut audio = has_audio.then(|| audio_reader(src)).flatten();
+
+        let mut attrs = None;
+        unsafe { MFCreateAttributes(&raw mut attrs, 4) }.map_err(err)?;
+        let Some(attrs) = attrs else { return Err("Media Foundation returned no sink attributes.".into()) };
+        unsafe { attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4) }.map_err(err)?;
+        unsafe { attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1) }.map_err(err)?;
+        unsafe { attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1) }.map_err(err)?;
+        if let Some(m) = gpu {
+            unsafe { attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, m) }.map_err(err)?;
+        }
+        let url = windows::core::HSTRING::from(out.as_os_str());
+        let writer = unsafe { MFCreateSinkWriterFromURL(&url, None, &attrs) }.map_err(err)?;
+        let video_type = h264_type(w, h, rate).map_err(err)?;
+        let video_sink = unsafe { writer.AddStream(&video_type) }.map_err(err)?;
+        unsafe { writer.SetInputMediaType(video_sink, &nv12, None) }.map_err(err)?;
+        let mut audio = audio.take().map(|reader| Self::audio_feed(&writer, reader)).transpose()?;
+        unsafe { writer.BeginWriting() }.map_err(err)?;
+
+        if let Some(feed) = audio.as_mut() {
+            unsafe { library::seek(&feed.reader, range.start) }.map_err(|e| e.to_string())?;
+            feed.next = next_audio(&feed.reader, &range, 0)?;
+        }
+        unsafe { library::seek(&reader, range.start) }.map_err(|e| e.to_string())?;
+        let frame_dur = (10_000_000.0 / fps) as i64;
+        let next = next_video(&reader, &range, frame_dur)?;
+        Ok(Self {
+            writer,
+            video_sink,
+            video: VideoFeed { reader, frame_dur, next },
+            audio,
+            progress: -1.0,
+            frames: 0,
+            range,
+        })
+    }
+
+    /// Adds the AAC stream and its PCM input type, keeping the reader that feeds it.
+    fn audio_feed(writer: &IMFSinkWriter, reader: IMFSourceReader) -> Result<AudioFeed, String> {
+        let aac = unsafe { mf::aac_type() }.map_err(|e| e.to_string())?;
+        let pcm = unsafe { mf::pcm_type() }.map_err(|e| e.to_string())?;
+        let sink = unsafe { writer.AddStream(&aac) }.map_err(err)?;
+        unsafe { writer.SetInputMediaType(sink, &pcm, None) }.map_err(err)?;
+        Ok(AudioFeed { reader, sink, emitted: 0, next: None })
+    }
+
+    /// Writes the next sample; `false` once both streams have ended.
+    fn pump(&mut self, on_progress: &mut impl FnMut(f32)) -> Result<bool, String> {
+        match self.due() {
+            None => Ok(false),
+            Some(Stream::Video) => self.video_out(on_progress).map(|()| true),
+            Some(Stream::Audio) => self.audio_out().map(|()| true),
         }
     }
-    if frames == 0 {
-        return Err("That range contains no video frames.".into());
+
+    /// Which stream supplies the next sample: the one that starts first, video on a tie.
+    fn due(&self) -> Option<Stream> {
+        let audio = self.audio.as_ref().and_then(|a| a.next.as_ref());
+        match (self.video.next.as_ref(), audio) {
+            (None, None) => None,
+            (Some(v), Some(a)) => Some(if v.pts - self.range.start <= a.pts { Stream::Video } else { Stream::Audio }),
+            (Some(_), None) => Some(Stream::Video),
+            (None, Some(_)) => Some(Stream::Audio),
+        }
     }
-    writer.Finalize().map_err(err)?;
-    Ok(())
+
+    fn video_out(&mut self, on_progress: &mut impl FnMut(f32)) -> Result<(), String> {
+        let Some(packet) = self.video.next.take() else { return Ok(()) };
+        let pts = packet.pts - self.range.start;
+        unsafe { packet.sample.SetSampleTime(pts) }.map_err(err)?;
+        unsafe { packet.sample.SetSampleDuration(packet.duration) }.map_err(err)?;
+        unsafe { self.writer.WriteSample(self.video_sink, &packet.sample) }.map_err(err)?;
+        self.frames += 1;
+        let span = (self.range.end - self.range.start).max(1) as f32;
+        let progress = (pts as f32 / span).clamp(0.0, 1.0);
+        if progress - self.progress >= 0.005 {
+            self.progress = progress;
+            on_progress(progress);
+        }
+        self.video.next = next_video(&self.video.reader, &self.range, self.video.frame_dur)?;
+        Ok(())
+    }
+
+    #[expect(clippy::cast_possible_wrap, reason = "a chunk holds far fewer frames than i64::MAX")]
+    fn audio_out(&mut self) -> Result<(), String> {
+        let Some(feed) = self.audio.as_mut() else { return Ok(()) };
+        let Some(packet) = feed.next.take() else { return Ok(()) };
+        write_audio(&self.writer, feed.sink, packet.rel, &packet.sample, packet.frames.clone())?;
+        feed.emitted += packet.frames.len() as i64;
+        feed.next = next_audio(&feed.reader, &self.range, feed.emitted)?;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), String> {
+        if self.frames == 0 {
+            return Err("That range contains no video frames.".into());
+        }
+        unsafe { self.writer.Finalize() }.map_err(err)
+    }
 }
 
 /// Queues PCM as AAC-sized chunks so the encoder never sees one enormous sample.
-fn write_pcm(writer: &IMFSinkWriter, stream: u32, rel: i64, pcm: &[i16]) -> Result<(), String> {
+#[expect(clippy::cast_possible_wrap, reason = "a sample holds far fewer frames than i64::MAX")]
+fn queue_pcm(writer: &IMFSinkWriter, stream: u32, rel: i64, pcm: &[i16]) -> Result<(), String> {
     const CHUNK: usize = 1024;
-    let total = pcm.len() / 2;
-    let mut done = 0usize;
-    while done < total {
-        let frames = CHUNK.min(total - done);
-        let slice = &pcm[done * 2..(done + frames) * 2];
-        let bytes =
-            unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), frames * mf::FRAME_BYTES) };
-        let t = rel + mf::time_of(done as i64);
-        let d = mf::time_of((done + frames) as i64) - mf::time_of(done as i64);
-        let sample = unsafe { mf::sample(bytes, t, d.max(1)) }.map_err(|e| e.to_string())?;
+    for (chunk, window) in pcm.chunks(CHUNK * 2).enumerate() {
+        let done = chunk * CHUNK;
+        let frames = window.len() / 2;
+        let time = rel + mf::time_of(done as i64);
+        let duration = (mf::time_of((done + frames) as i64) - mf::time_of(done as i64)).max(1);
+        let sample = unsafe { mf::sample(pcm_bytes(window), time, duration) }.map_err(|e| e.to_string())?;
         unsafe { writer.WriteSample(stream, &sample) }.map_err(err)?;
-        done += frames;
     }
     Ok(())
 }
 
 /// NV12 input type for both the decoder output and the encoder input.
-unsafe fn nv12_type(w: u32, h: u32, rate: u64) -> windows::core::Result<IMFMediaType> {
-    let t = MFCreateMediaType()?;
-    t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-    t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-    t.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h))?;
-    t.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
-    t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
-    t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+fn nv12_type(w: u32, h: u32, rate: u64) -> windows::core::Result<IMFMediaType> {
+    let t = unsafe { MFCreateMediaType() }?;
+    unsafe { t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video) }?;
+    unsafe { t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12) }?;
+    unsafe { t.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h)) }?;
+    unsafe { t.SetUINT64(&MF_MT_FRAME_RATE, rate) }?;
+    unsafe { t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1)) }?;
+    unsafe { t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32) }?;
     Ok(t)
 }
 
 /// H.264 output type matching the source geometry.
-unsafe fn h264_type(w: u32, h: u32, rate: u64) -> windows::core::Result<IMFMediaType> {
-    let t = MFCreateMediaType()?;
-    t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-    t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-    t.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h))?;
-    t.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
-    t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
-    t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-    t.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
-    t.SetUINT32(&MF_MT_AVG_BITRATE, h264_bitrate(w, h, rate))?;
+fn h264_type(w: u32, h: u32, rate: u64) -> windows::core::Result<IMFMediaType> {
+    let t = nv12_type(w, h, rate)?;
+    unsafe { t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264) }?;
+    unsafe { t.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32) }?;
+    unsafe { t.SetUINT32(&MF_MT_AVG_BITRATE, h264_bitrate(w, h, rate)) }?;
     Ok(t)
 }
 
 /// ~0.1 bit per pixel per frame: transparent for screen recordings, small for play footage.
 fn h264_bitrate(w: u32, h: u32, rate: u64) -> u32 {
-    let (num, den) = unpack(rate);
-    let fps = (num as f64 / den.max(1) as f64).clamp(1.0, 240.0);
-    (w as f64 * h as f64 * fps * 0.1).clamp(2_000_000.0, 24_000_000.0) as u32
+    let fps = f64::from(fps_of(rate)).clamp(1.0, 240.0);
+    (f64::from(w) * f64::from(h) * fps * 0.1).clamp(2_000_000.0, 24_000_000.0) as u32
 }
 
-/// Next video frame at or after `start` and before `end`, clamped to the trimmed duration.
-unsafe fn next_video(
-    r: &IMFSourceReader,
-    start: i64,
-    end: i64,
-    frame_dur: i64,
-) -> Result<Option<(i64, i64, IMFSample)>, String> {
+/// Next video frame inside `range`, clamped to the trimmed duration.
+fn next_video(r: &IMFSourceReader, range: &Range<i64>, frame_dur: i64) -> Result<Option<VideoPacket>, String> {
     loop {
-        let (mut flags, mut ts, mut s) = (0u32, 0i64, None);
-        r.ReadSample(VIDEO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s))
+        let (mut flags, mut pts, mut sample) = (0u32, 0i64, None);
+        unsafe { r.ReadSample(VIDEO, 0, None, Some(&raw mut flags), Some(&raw mut pts), Some(&raw mut sample)) }
             .map_err(err)?;
-        if let Some(s) = s {
-            // Frames that start before the in-point are dropped: the clip starts exactly there.
-            if ts < start {
-                continue;
-            }
-            if ts >= end {
-                return Ok(None);
-            }
-            let dur = s.GetSampleDuration().unwrap_or(frame_dur).max(1);
-            return Ok(Some((ts, dur.min(end - ts).max(1), s)));
-        }
-        if flags & EOS != 0 {
-            return Ok(None);
-        }
-    }
-}
-
-/// Next audio chunk overlapping `[start, end)`, trimmed to the in/out points and re-based on the
-/// frames already emitted.
-///
-/// The chunk is returned as the source reader's own sample plus the sample-index window to write,
-/// so the export loop never copies PCM into an intermediate `Vec` (the decoder's buffer is only
-/// copied once, by the encoder, in `write_audio`).
-unsafe fn next_audio(
-    r: &IMFSourceReader,
-    start: i64,
-    end: i64,
-    emitted: i64,
-) -> Result<Option<(i64, IMFSample, usize, usize)>, String> {
-    loop {
-        let (mut flags, mut ts, mut s) = (0u32, 0i64, None);
-        r.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s))
-            .map_err(err)?;
-        let Some(s) = s else {
+        let Some(sample) = sample else {
             if flags & EOS != 0 {
                 return Ok(None);
             }
             continue;
         };
-        let total = (s.GetTotalLength().map_err(err)? as usize / mf::FRAME_BYTES) as i64;
+        // Frames that start before the in-point are dropped: the clip starts exactly there.
+        if pts < range.start {
+            continue;
+        }
+        if pts >= range.end {
+            return Ok(None);
+        }
+        let duration = unsafe { sample.GetSampleDuration() }.unwrap_or(frame_dur).max(1);
+        let duration = duration.min(range.end - pts).max(1);
+        return Ok(Some(VideoPacket { pts, duration, sample }));
+    }
+}
+
+/// Next audio chunk overlapping `range`, trimmed to the in/out points and re-based on the frames
+/// already emitted.
+///
+/// The chunk is returned as the source reader's own sample plus the frame window to write, so the
+/// export loop never copies PCM into an intermediate `Vec`.
+fn next_audio(r: &IMFSourceReader, range: &Range<i64>, emitted: i64) -> Result<Option<AudioPacket>, String> {
+    loop {
+        let (mut flags, mut pts, mut sample) = (0u32, 0i64, None);
+        unsafe { r.ReadSample(AUDIO, 0, None, Some(&raw mut flags), Some(&raw mut pts), Some(&raw mut sample)) }
+            .map_err(err)?;
+        let Some(sample) = sample else {
+            if flags & EOS != 0 {
+                return Ok(None);
+            }
+            continue;
+        };
+        let total = (unsafe { sample.GetTotalLength() }.map_err(err)? / mf::FRAME_BYTES as u32) as i64;
         if total == 0 {
             continue;
         }
-        if ts >= end {
+        if pts >= range.end {
             return Ok(None);
         }
-        let dur = s.GetSampleDuration().unwrap_or_else(|_| mf::time_of(total));
-        if ts + dur <= start {
+        let duration = unsafe { sample.GetSampleDuration() }.unwrap_or_else(|_| mf::time_of(total));
+        if pts + duration <= range.start {
             continue;
         }
-        let mut first = 0i64;
-        if ts < start {
-            first = mf::frames_at(start - ts).clamp(0, total);
-        }
-        let mut last = total;
-        if ts + dur > end {
-            last = last.min(mf::frames_at(end - ts).max(1));
-        }
+        let first = if pts < range.start { mf::frames_at(range.start - pts).clamp(0, total) } else { 0 };
+        let last = if pts + duration > range.end {
+            total.min(mf::frames_at(range.end - pts).max(1))
+        } else {
+            total
+        };
         if last <= first {
             continue;
         }
         let rel = if emitted == 0 {
-            (ts + mf::time_of(first) - start).max(0)
+            (pts + mf::time_of(first) - range.start).max(0)
         } else {
             mf::time_of(emitted)
         };
-        return Ok(Some((rel, s, first as usize, last as usize)));
+        return Ok(Some(AudioPacket { pts, rel, sample, frames: first as usize..last as usize }));
     }
 }
 
-/// Writes the `[first, last)` sample window of a decoded PCM chunk to the AAC encoder, straight
-/// from the source sample's locked buffer: no intermediate allocation or copy of the PCM.
-unsafe fn write_audio(
+/// Writes the frame window of a decoded PCM chunk to the AAC encoder straight from the source
+/// sample's locked buffer: no intermediate allocation or copy of the PCM.
+fn write_audio(
     writer: &IMFSinkWriter,
     stream: u32,
     rel: i64,
     sample: &IMFSample,
-    first: usize,
-    last: usize,
+    frames: Range<usize>,
 ) -> Result<(), String> {
-    let b = sample.ConvertToContiguousBuffer().map_err(err)?;
-    let mut p = std::ptr::null_mut();
-    let mut len = 0u32;
-    b.Lock(&mut p, None, Some(&mut len)).map_err(err)?;
-    let result = (|| {
-        if p.is_null() {
-            return Ok(());
-        }
-        let total = (len as usize / mf::FRAME_BYTES).min(last);
-        let pcm = std::slice::from_raw_parts(p.cast::<i16>(), total * 2);
-        write_pcm(writer, stream, rel, &pcm[first * 2..])
-    })();
-    let unlock = b.Unlock().map_err(err);
-    result?;
-    unlock
+    let written = with_sample_bytes(sample, |bytes| match pcm_frames(bytes).get(frames) {
+        Some(window) => queue_pcm(writer, stream, rel, window),
+        None => Ok(()),
+    })?;
+    written.unwrap_or(Ok(()))
 }
 
-/// Opens an audio-only reader that outputs 48 kHz stereo PCM.
-unsafe fn audio_reader(path: &Path) -> Result<IMFSourceReader, String> {
-    let r = library::reader(path, false, None, false).map_err(|e| e.to_string())?;
-    r.SetStreamSelection(MF_SOURCE_READER_ANY_STREAM.0 as u32, false).map_err(err)?;
-    r.SetStreamSelection(AUDIO, true).map_err(err)?;
-    r.SetCurrentMediaType(AUDIO, None, &mf::pcm_type().map_err(|e| e.to_string())?)
-        .map_err(err)?;
-    Ok(r)
+/// Opens an audio-only reader that outputs 48 kHz stereo PCM, `None` when it has no audio.
+fn audio_reader(path: &Path) -> Option<IMFSourceReader> {
+    let reader = unsafe { library::reader(path, library::Decode::Native, None) }.ok()?;
+    let pcm = unsafe { mf::pcm_type() }.ok()?;
+    unsafe { reader.SetStreamSelection(ANY, false) }.ok()?;
+    unsafe { reader.SetStreamSelection(AUDIO, true) }.ok()?;
+    unsafe { reader.SetCurrentMediaType(AUDIO, None, &pcm) }.ok()?;
+    Some(reader)
 }
 
-/// One decoded PCM chunk: `(pts, duration, 48 kHz stereo interleaved i16)`.
-unsafe fn read_pcm(r: &IMFSourceReader) -> Result<Option<(i64, i64, Vec<i16>)>, String> {
+/// One decoded PCM chunk: its sample time and 48 kHz stereo interleaved `i16` samples.
+struct PcmChunk {
+    pts: i64,
+    samples: Vec<i16>,
+}
+
+fn read_pcm(r: &IMFSourceReader) -> Result<Option<PcmChunk>, String> {
     loop {
-        let (mut flags, mut ts, mut s) = (0u32, 0i64, None);
-        r.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s))
+        let (mut flags, mut pts, mut sample) = (0u32, 0i64, None);
+        unsafe { r.ReadSample(AUDIO, 0, None, Some(&raw mut flags), Some(&raw mut pts), Some(&raw mut sample)) }
             .map_err(err)?;
-        if let Some(s) = s {
-            let b = s.ConvertToContiguousBuffer().map_err(err)?;
-            let mut p = std::ptr::null_mut();
-            let mut len = 0u32;
-            b.Lock(&mut p, None, Some(&mut len)).map_err(err)?;
-            let out = if p.is_null() || len < 4 {
-                None
-            } else {
-                let samples = (len as usize / mf::FRAME_BYTES) * 2;
-                Some(std::slice::from_raw_parts(p.cast::<i16>(), samples).to_vec())
-            };
-            let unlock = b.Unlock().map_err(err);
-            unlock?;
-            if let Some(pcm) = out {
-                let dur = s.GetSampleDuration().unwrap_or_else(|_| mf::time_of((pcm.len() / 2) as i64));
-                return Ok(Some((ts, dur, pcm)));
+        let Some(sample) = sample else {
+            if flags & EOS != 0 {
+                return Ok(None);
             }
             continue;
-        }
-        if flags & EOS != 0 {
-            return Ok(None);
-        }
+        };
+        let samples = with_sample_bytes(&sample, |bytes| pcm_frames(bytes).to_vec())?;
+        let Some(samples) = samples.filter(|p| !p.is_empty()) else { continue };
+        return Ok(Some(PcmChunk { pts, samples }));
     }
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "tests assert on fallible filesystem setup")]
 mod tests {
     use super::*;
 
@@ -1215,302 +1467,4 @@ mod tests {
         assert!(validate_trim_range(1_000, 1_200).is_ok());
     }
 
-    #[test]
-    fn downsamples_waveform_peaks() {
-        // An empty series yields silence at the requested resolution.
-        assert_eq!(downsample_waveform_peaks(&[], 4), vec![0.0; 4]);
-        assert_eq!(downsample_waveform_peaks(&[0.5, 0.5], 0), Vec::<f32>::new());
-
-        // Max per bucket, then normalized so the loudest bucket is 1.0.
-        let peaks = [0.1, 0.2, 0.5, 0.25, 0.0, 0.0, 0.4, 0.1];
-        let bars = downsample_waveform_peaks(&peaks, 4);
-        assert_eq!(bars.len(), 4);
-        assert!((bars[0] - 0.4).abs() < 1e-6, "{bars:?}");
-        assert!((bars[1] - 1.0).abs() < 1e-6, "{bars:?}");
-        assert!((bars[2] - 0.0).abs() < 1e-6, "{bars:?}");
-        assert!((bars[3] - 0.8).abs() < 1e-6, "{bars:?}");
-        assert!(bars.iter().all(|v| (0.0..=1.0).contains(v)));
-
-        // Silence stays flat instead of dividing by zero, and output never exceeds the buckets.
-        assert_eq!(downsample_waveform_peaks(&[0.0; 8], 3), vec![0.0; 3]);
-        assert_eq!(downsample_waveform_peaks(&[0.3; 2], 64).len(), 64);
-        // More buckets than samples still covers every slot.
-        assert_eq!(downsample_waveform_peaks(&[0.0, 0.0, 1.0], 5).iter().filter(|v| **v > 0.0).count(), 1);
-    }
-
-    // Benchmarks ---------------------------------------------------------------------------
-
-    const BENCH_CLIP: &str =
-        r"Z:\other shit\Downloads\clip\clips\clip_2026-12-06_21-41-03.mp4";
-    const BENCH_SCRUBS: usize = 60;
-
-    fn bench_positions(duration_ms: u64) -> Vec<u64> {
-        (0..BENCH_SCRUBS)
-            .map(|i| duration_ms * i as u64 / BENCH_SCRUBS as u64)
-            .collect()
-    }
-
-    fn bench_ms(d: std::time::Duration) -> f64 {
-        d.as_secs_f64() * 1000.0
-    }
-
-    /// Reports total, average and p95 for one benchmark stage.
-    fn bench_report(stage: &str, samples: &mut [std::time::Duration]) -> f64 {
-        samples.sort_unstable();
-        let total: std::time::Duration = samples.iter().sum();
-        let avg_us = total.as_secs_f64() * 1e6 / samples.len() as f64;
-        let p95 = samples[(samples.len() * 95 / 100).min(samples.len() - 1)];
-        println!(
-            "BENCH scrub {stage}: total={:.3}ms avg={:.1}us p95={:.1}us",
-            bench_ms(total),
-            avg_us,
-            p95.as_secs_f64() * 1e6
-        );
-        avg_us
-    }
-
-    /// The scrub delivery the trimmer used before the cache: seek, then decode forward until the
-    /// frame at (or just past) the target arrives, exactly like `Player::seek`.
-    fn scrub_decode(reader: &mut ClipPlayerReader, target: u64) -> Option<DecodedFrame> {
-        reader.seek(target).ok()?;
-        let mut before: Option<DecodedFrame> = None;
-        while let Some(frame) = reader.read_video_frame().ok()? {
-            if frame.pts_ms < target {
-                before = Some(frame);
-            } else {
-                return Some(before.unwrap_or(frame));
-            }
-        }
-        before
-    }
-
-    /// Step 1: same decode, but the audio stream is left alone while scrubbing.
-    fn scrub_decode_video_only(reader: &mut ClipPlayerReader, target: u64) -> Option<DecodedFrame> {
-        reader.seek_video(target).ok()?;
-        let mut before: Option<DecodedFrame> = None;
-        while let Some(frame) = reader.read_video_frame().ok()? {
-            if frame.pts_ms < target {
-                before = Some(frame);
-            } else {
-                return Some(before.unwrap_or(frame));
-            }
-        }
-        before
-    }
-
-    /// Step 1 (final): the preview seek decodes only the keyframe at or before the target.
-    fn scrub_preview(reader: &mut ClipPlayerReader, target: u64) -> Option<DecodedFrame> {
-        reader.seek_preview(target).ok().flatten()
-    }
-
-    #[test]
-    #[ignore = "needs a real clip in the clips folder"]
-    fn bench_trimmer_scrub() {
-        let src = Path::new(BENCH_CLIP);
-        if !src.is_file() {
-            println!("BENCH scrub: skipped (sample clip missing)");
-            return;
-        }
-        let mut reader = ClipPlayerReader::open(src).unwrap();
-        let duration = reader.duration_ms();
-        let positions = bench_positions(duration);
-
-        let mut baseline = Vec::with_capacity(positions.len());
-        for &ms in &positions {
-            let t = std::time::Instant::now();
-            let frame = scrub_decode(&mut reader, ms);
-            baseline.push(t.elapsed());
-            assert!(frame.is_some(), "no frame at {ms}ms");
-        }
-        let base_avg = bench_report("baseline", &mut baseline);
-
-        let mut step1 = Vec::with_capacity(positions.len());
-        for &ms in &positions {
-            let t = std::time::Instant::now();
-            let frame = scrub_decode_video_only(&mut reader, ms);
-            step1.push(t.elapsed());
-            assert!(frame.is_some(), "no frame at {ms}ms");
-        }
-        let step1_avg = bench_report("step1-video-only-seek", &mut step1);
-        println!(
-            "BENCH scrub step1 speedup: {:.2}x (baseline {base_avg:.1}us -> {step1_avg:.1}us)",
-            base_avg / step1_avg
-        );
-
-        let mut preview = Vec::with_capacity(positions.len());
-        for &ms in &positions {
-            let t = std::time::Instant::now();
-            let frame = scrub_preview(&mut reader, ms);
-            preview.push(t.elapsed());
-            assert!(frame.is_some(), "no preview frame at {ms}ms");
-        }
-        let preview_avg = bench_report("step1-preview-seek", &mut preview);
-        println!(
-            "BENCH scrub step1b speedup: {:.2}x (baseline {base_avg:.1}us -> {preview_avg:.1}us)",
-            base_avg / preview_avg
-        );
-
-        let build = std::time::Instant::now();
-        let cache = ScrubFrameCache::build(src, 120, 320).unwrap();
-        let build_ms = bench_ms(build.elapsed());
-        assert!(!cache.is_empty());
-        let mut cached = Vec::with_capacity(positions.len());
-        for &ms in &positions {
-            let t = std::time::Instant::now();
-            let frame = cache.lookup(ms);
-            cached.push(t.elapsed());
-            assert!(frame.is_some(), "no cached frame at {ms}ms");
-            std::hint::black_box(frame);
-        }
-        let cached_avg = bench_report("step2-scrub-cache", &mut cached);
-        println!(
-            "BENCH scrub step2 speedup: {:.1}x (baseline {base_avg:.1}us -> {cached_avg:.2}us), \
-             build={build_ms:.1}ms frames={}",
-            base_avg / cached_avg,
-            cache.len()
-        );
-    }
-
-    #[test]
-    #[ignore = "needs a real clip in the clips folder"]
-    fn bench_trim_export() {
-        // An H.264 clip: HEVC needs the store codec extension, which CI machines rarely have.
-        let src = Path::new(r"Z:\other shit\Downloads\clip\clips\clip_2026-12-04_13-46-40.mp4");
-        if !src.is_file() {
-            println!("BENCH trim_export: skipped (sample clip missing)");
-            return;
-        }
-        let meta = probe_timeline(src, 8).unwrap();
-        if meta.duration_ms < 1_000 {
-            println!("BENCH trim_export: skipped (sample clip too short)");
-            return;
-        }
-        let span = 2_000u64.min(meta.duration_ms - 500).max(MIN_TRIM_MS);
-        let dir = temp_dir("bench-export");
-        let dst = dir.join("bench_trim.mp4");
-        let runs = 3;
-        let mut times = Vec::with_capacity(runs);
-        for i in 0..runs {
-            let t = std::time::Instant::now();
-            let out = trim_clip(src, &dst, 500, 500 + span, false, |_| {}).unwrap();
-            let ms = bench_ms(t.elapsed());
-            times.push(ms);
-            println!("BENCH trim_export run {i}: {ms:.1}ms ({span}ms span)");
-            let _ = std::fs::remove_file(out);
-        }
-        times.sort_by(f64::total_cmp);
-        let avg = times.iter().sum::<f64>() / runs as f64;
-        println!("BENCH trim_export: best={:.1}ms avg={avg:.1}ms", times[0]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    #[ignore = "needs a real clip in the clips folder"]
-    fn exports_and_reports_a_real_trim() {
-        // An H.264 clip: HEVC needs the store codec extension, which CI machines rarely have.
-        let src = Path::new(r"Z:\other shit\Downloads\clip\clips\clip_2026-12-04_13-46-40.mp4");
-        if !src.is_file() {
-            println!("BENCH trim: skipped (sample clip missing)");
-            return;
-        }
-        let meta = probe_timeline(src, 64).unwrap();
-        println!(
-            "BENCH trim: {}x{} {:.3}fps {}ms audio={} bars={} peak={:.3}",
-            meta.width,
-            meta.height,
-            meta.fps,
-            meta.duration_ms,
-            meta.has_audio,
-            meta.waveform.len(),
-            meta.waveform.iter().copied().fold(0f32, f32::max)
-        );
-        assert!(meta.duration_ms > 1_000);
-        assert_eq!(meta.waveform.len(), 64);
-        assert!(meta.waveform.iter().all(|v| (0.0..=1.0).contains(v)));
-        let strip = extract_filmstrip(src, 6, 240).unwrap();
-        assert_eq!(strip.len(), 6);
-        assert!(strip
-            .iter()
-            .all(|f| f.width <= 240 && f.bgra.len() == (f.width * f.height * 4) as usize));
-        assert!(strip.windows(2).all(|w| w[0].time_ms <= w[1].time_ms));
-
-        let mut player = ClipPlayerReader::open(src).unwrap();
-        assert!(player.duration_ms() > 1_000);
-        player.seek(500).unwrap();
-        let frame = player.read_video_frame().unwrap().unwrap();
-        assert!(frame.width <= PLAYER_MAX_WIDTH);
-        assert_eq!(frame.bgra.len(), (frame.width * frame.height * 4) as usize);
-        assert!(frame.bgra.chunks(4).all(|px| px[3] == 0xFF));
-        if player.has_audio() {
-            let pcm = player.read_audio_chunk().unwrap().unwrap();
-            assert!(!pcm.is_empty() && pcm.len().is_multiple_of(2));
-        }
-
-        let end = meta.duration_ms.min(3_000);
-        let dst = trimmed_copy_path(src);
-        let mut last = 0f32;
-        let out = trim_clip(src, &dst, 500, end.max(700), false, |p| last = p).unwrap();
-        let trimmed = probe_timeline(&out, 16).unwrap();
-        println!(
-            "BENCH trim: out={} {}ms {}x{} audio={} progress={last:.2}",
-            out.display(),
-            trimmed.duration_ms,
-            trimmed.width,
-            trimmed.height,
-            trimmed.has_audio
-        );
-        // Frame-accurate: the output spans the requested range to within one frame.
-        let want = end.max(700) - 500;
-        assert!(trimmed.duration_ms + 60 >= want, "{} < {want}", trimmed.duration_ms);
-        assert!(trimmed.duration_ms <= want + 200, "{} > {want}", trimmed.duration_ms);
-        assert_eq!((trimmed.width, trimmed.height), (meta.width, meta.height));
-        assert!(out.exists());
-        let _ = std::fs::remove_file(&out);
-    }
-
-    #[test]
-    #[ignore = "needs a real clip in the clips folder"]
-    fn replaces_a_real_clip_and_writes_audio() {
-        let src = Path::new(r"Z:\other shit\Downloads\clip\clips\clip_2026-12-04_13-46-40.mp4");
-        if !src.is_file() {
-            println!("BENCH trim: skipped (sample clip missing)");
-            return;
-        }
-        let dir = temp_dir("replace");
-        let copy = dir.join("clip_2026-12-04_13-46-40.mp4");
-        std::fs::copy(src, &copy).unwrap();
-        let before = std::fs::metadata(&copy).unwrap().len();
-
-        // replace = true overwrites the clip itself, leaving no temporary file behind.
-        let out = trim_clip(&copy, &copy, 1_000, 2_000, true, |_| {}).unwrap();
-        assert_eq!(out, copy);
-        let after = std::fs::metadata(&copy).unwrap().len();
-        let meta = probe_timeline(&copy, 8).unwrap();
-        println!("BENCH trim: replaced {}ms ({before} -> {after} bytes)", meta.duration_ms);
-        assert!((800..=1_200).contains(&meta.duration_ms), "{}", meta.duration_ms);
-        assert!(meta.has_audio);
-        let leftovers: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.ends_with(".tmp"))
-            .collect();
-        assert!(leftovers.is_empty(), "{leftovers:?}");
-        let _ = std::fs::remove_dir_all(&dir);
-
-        // WASAPI output: silently absent on a machine without a render endpoint.
-        match WasapiAudioOut::new() {
-            Ok(mut audio) => {
-                audio.set_muted(true);
-                audio.start().unwrap();
-                let pcm = vec![0i16; 480 * 2];
-                let written = audio.write_pcm(&pcm).unwrap();
-                audio.flush().unwrap();
-                audio.stop().unwrap();
-                println!("BENCH trim: wasapi wrote {written} of 480 frames");
-                assert!(written <= 480);
-            }
-            Err(e) => println!("BENCH trim: wasapi skipped ({e})"),
-        }
-    }
 }

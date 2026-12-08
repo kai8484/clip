@@ -158,6 +158,28 @@ enum ShareAction {
     ShareLink,
 }
 
+/// Snapshot pushed into the gallery by the shell whenever the clip list changes.
+pub struct ClipsSync<'a> {
+    pub clips: &'a [ClipEntry],
+    pub selected: &'a [String],
+    pub select_mode: bool,
+    pub share_configured: bool,
+    pub hotkey_label: &'a str,
+}
+
+/// Whether the gallery window is showing: a hidden gallery fetches and keeps no previews.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GalleryVisibility {
+    Visible,
+    Hidden,
+}
+
+impl GalleryVisibility {
+    fn is_visible(self) -> bool {
+        self == Self::Visible
+    }
+}
+
 pub struct ClipsView {
     core: SharedApp,
     focus: FocusHandle,
@@ -182,8 +204,8 @@ pub struct ClipsView {
     content_height: Rc<Cell<f32>>,
     /// Scroll position of the gallery, used to bound which previews are decoded eagerly.
     scroll: ScrollHandle,
-    /// `false` while the window sits hidden in the tray: previews are not fetched or kept.
-    active: bool,
+    /// Hidden while the window sits in the tray: previews are not fetched or kept.
+    visibility: GalleryVisibility,
     /// Live hotkey label for the empty state, pushed by the shell instead of locking the runtime.
     hotkey_label: SharedString,
 }
@@ -212,7 +234,7 @@ impl ClipsView {
             bounds: Rc::new(RefCell::new(None)),
             content_height: Rc::new(Cell::new(0.0)),
             scroll: ScrollHandle::new(),
-            active: true,
+            visibility: GalleryVisibility::Visible,
             hotkey_label: SharedString::default(),
         }
     }
@@ -231,14 +253,8 @@ impl ClipsView {
         row * MAX_ROWS as f32 + (MAX_ROWS - 1) as f32 * GRID_GAP + 2.0 * PAGE_PADDING
     }
 
-    pub fn sync(
-        &mut self,
-        clips: &[ClipEntry],
-        selected: &[String],
-        select_mode: bool,
-        share_configured: bool,
-        hotkey_label: &str,
-    ) {
+    pub fn sync(&mut self, sync: ClipsSync<'_>) {
+        let ClipsSync { clips, selected, select_mode, share_configured, hotkey_label } = sync;
         if self.hotkey_label.as_ref() != hotkey_label {
             self.hotkey_label = SharedString::from(hotkey_label.to_owned());
         }
@@ -317,7 +333,7 @@ impl ClipsView {
     /// Keeps [`PREVIEW_WORKERS`] background fetches in flight for the clips around the viewport.
     /// Decoding every clip in the folder would burn GPU and RAM for thumbnails nobody can see.
     fn pump_previews(&mut self, cx: &mut Context<Self>) {
-        if !self.active {
+        if !self.visibility.is_visible() {
             return;
         }
         while self.inflight < PREVIEW_WORKERS {
@@ -381,7 +397,7 @@ impl ClipsView {
             },
             Fetched::Failed => ThumbState::Failed,
         };
-        if !self.active {
+        if !self.visibility.is_visible() {
             // The window went to the tray while this fetch was in flight: free the decoded
             // image instead of caching it for a gallery nobody is looking at.
             if let ThumbState::Ready {
@@ -399,10 +415,11 @@ impl ClipsView {
 
     /// Tray hide/show: a hidden gallery keeps no decoded covers and fetches no new ones.
     pub fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active == active {
+        let visibility = if active { GalleryVisibility::Visible } else { GalleryVisibility::Hidden };
+        if self.visibility == visibility {
             return;
         }
-        self.active = active;
+        self.visibility = visibility;
         if !active {
             for image in std::mem::take(&mut self.stale_images) {
                 let _ = window.drop_image(image);
@@ -488,7 +505,7 @@ impl ClipsView {
 
     fn copy_file(&mut self, path: String, cx: &mut Context<Self>) {
         let core = self.core.clone();
-        spawn_bg(cx, move || core.copy_clip_file(path), |_, result, _| {
+        spawn_bg(cx, move || core.copy_clip_file(&path), |_, result, _| {
             if let Err(e) = result {
                 log(&format!("Couldn't copy the clip file: {e}"));
             }
@@ -505,7 +522,7 @@ impl ClipsView {
         let req_path = path.clone();
         spawn_bg(
             cx,
-            move || core.share_clip(req_path),
+            move || core.share_clip(&req_path),
             move |this, result, cx| {
                 this.busy.retain(|busy| *busy != path);
                 match result {
@@ -521,7 +538,7 @@ impl ClipsView {
     }
 
     fn reveal(&self, path: String) {
-        if let Err(e) = self.core.reveal_clip(path) {
+        if let Err(e) = self.core.reveal_clip(&path) {
             log(&format!("Couldn't reveal the clip: {e}"));
         }
     }
@@ -1000,7 +1017,7 @@ impl ClipsView {
 // ---- helpers ------------------------------------------------------------------------------
 
 fn fetch_preview(core: &SharedApp, path: &str) -> Fetched {
-    let Ok((png, preview)) = core.get_clip_preview(path.to_string()) else {
+    let Ok((png, preview)) = core.get_clip_preview(path) else {
         return Fetched::Failed;
     };
     let render_image = png.as_deref().and_then(decode_cover);

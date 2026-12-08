@@ -5,7 +5,7 @@ use std::mem::ManuallyDrop;
 
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, RECT, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -167,10 +167,15 @@ impl Converter {
                     td.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
                     device.CreateTexture2D(&td, None, Some(&mut t))?;
                 }
-                let t = t.unwrap();
+                let Some(t) = t else {
+                    bail!("video processor pool texture was not created");
+                };
                 let mut ov = None;
                 vdev.CreateVideoProcessorOutputView(&t, &en, &ovd, Some(&mut ov))?;
-                pool.push((t, ov.unwrap()));
+                let Some(ov) = ov else {
+                    bail!("video processor output view was not created");
+                };
+                pool.push((t, ov));
             }
 
             // Accurate colors: full-range RGB -> studio-range YUV BT.709.
@@ -201,14 +206,20 @@ impl Converter {
             device.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut done))?;
 
             let fence = Fence::new(device, context);
+            let Some(done) = done else {
+                bail!("completion query was not created");
+            };
+            let Some(input) = input else {
+                bail!("video processor input view was not created");
+            };
             Ok(Self {
                 src: src.clone(),
                 device: device.clone(),
                 context: context.clone(),
-                done: done.unwrap(),
+                done,
                 fence,
                 vctx,
-                vp, input: input.unwrap(), pool, next: 0, last: None, w, h, black: None })
+                vp, input, pool, next: 0, last: None, w, h, black: None })
         }
     }
 
@@ -242,7 +253,10 @@ impl Converter {
             };
             let mut tex = None;
             self.device.CreateTexture2D(&bd, Some(&init), Some(&mut tex))?;
-            tex.unwrap()
+            let Some(tex) = tex else {
+                bail!("black frame texture was not created");
+            };
+            tex
         };
         self.black = Some(tex.clone());
         Ok(tex)
@@ -327,7 +341,9 @@ impl Converter {
             if let Err(e) = self.device.CreateTexture2D(&sd, None, Some(&mut staging)) {
                 return format!("unreadable ({e})");
             }
-            let staging = staging.unwrap();
+            let Some(staging) = staging else {
+                return "unreadable (no staging texture created)".into();
+            };
             self.context.CopyResource(&staging, tex);
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             if let Err(e) = self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m)) {

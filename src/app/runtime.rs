@@ -7,7 +7,7 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -17,10 +17,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::app::clips::{
     canonicalize_plain, count_clips, is_share_configured, migrate_thumb_cache,
-    normalized_share_base, read_clip_thumb, remove_thumb_cache, resolve_clip_in_dir,
-    thumb_cache_paths, ClipEntry, ClipPreview, ClipUploadStateEvent,
-    DeleteClipFailure, DeleteClipsResult, ShareClipResult, ShareSnapshot, ThumbMeta, ThumbStore,
-    UploadTracker,
+    normalized_share_base, read_clip_thumb, resolve_clip_in_dir, thumb_cache_paths, ClipEntry,
+    ClipPreview, ClipUploadStateEvent, DeleteClipFailure, DeleteClipsResult, ShareClipResult,
+    ShareSnapshot, ThumbStore, UploadTracker,
 };
 use crate::app::hotkeys::{
     register_hotkeys, unregister_all_hotkeys, WM_HOTKEY_RELOAD, WM_HOTKEY_SUSPEND,
@@ -28,7 +27,7 @@ use crate::app::hotkeys::{
 use crate::app::instance::{self, close_instance_mutex};
 use crate::app::keys::hotkey_name;
 use crate::app::state::{
-    make_notify, wait_for_update_shutdown, FrontendConfig, MicDevice, RecorderState,
+    make_notify, wait_for_update_shutdown, FrontendConfig, MicDevice, RecorderState, RecorderStatus,
     UpdateManagerState, WindowGeometry,
 };
 use crate::app::{autostart, install, update};
@@ -38,7 +37,7 @@ use crate::log::{app_dir, log};
 use crate::record::audio;
 use crate::record::recorder::{Event, Recorder};
 use crate::share::{
-    self, PurgeR2Result, R2Friend, R2Stats, RevokeInviteResult, ShareResult, ShareStore,
+    self, DeletedClips, PurgeScope, R2Friend, R2Stats, RevokeClips, ShareResult, ShareStore,
 };
 use crate::ui_kit::sound;
 use crate::ui_kit::window::open_folder as open_explorer;
@@ -55,6 +54,51 @@ pub trait AppSink: Send + Sync + 'static {
     fn request_exit(&self);
 }
 
+/// The global-hotkey message thread and whether its registrations are live. A thread id and its
+/// registrations always travel together, so "suspended with no thread" cannot be represented.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Hotkeys {
+    /// No thread yet: setup pending, or a tray-only run.
+    #[default]
+    Off,
+    /// Thread owns the live registrations.
+    Live(u32),
+    /// Thread is up but every hotkey is unregistered, for a hotkey capture in Settings.
+    Suspended(u32),
+}
+
+impl Hotkeys {
+    /// Runtime id of the message thread, `0` while there is none.
+    #[must_use]
+    pub fn tid(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Live(tid) | Self::Suspended(tid) => tid,
+        }
+    }
+
+    fn is_suspended(self) -> bool {
+        matches!(self, Self::Suspended(_))
+    }
+
+    /// This thread `tid`, flagged suspended or live. A thread id of `0` is `Off`.
+    fn retag(tid: u32, suspended: bool) -> Self {
+        match (tid, suspended) {
+            (0, _) => Self::Off,
+            (tid, false) => Self::Live(tid),
+            (tid, true) => Self::Suspended(tid),
+        }
+    }
+}
+
+/// Values state snapshots need that must never be read from the disk or the registry while the
+/// state lock is held.
+#[derive(Default)]
+pub struct Cached {
+    pub clips_count: usize,
+    pub autostart: bool,
+}
+
 pub struct AppCore {
     pub cfg: Config,
     pub running: bool,
@@ -62,17 +106,13 @@ pub struct AppCore {
     pub error: Option<String>,
     pub game: Option<String>,
     pub encoder: Option<String>,
-    /// Cached clip count so state snapshots never touch the disk under the mutex.
-    pub clips_count: usize,
-    /// Cached autostart flag so snapshots never read the registry under the mutex.
-    pub autostart: bool,
+    pub cached: Cached,
     pub thumbs: ThumbStore,
     /// Uploads remembered across restarts so an unchanged clip is never shared twice.
     pub shares: ShareStore,
     /// In-flight uploads: one leader per clip path, everyone else waits for its result.
     pub uploads: UploadTracker,
-    pub hotkey_tid: u32,
-    pub hotkeys_suspended: bool,
+    pub hotkeys: Hotkeys,
     pub capture_cancel: Option<Arc<AtomicBool>>,
     pub ev_tx: mpsc::Sender<Event>,
     /// First run: no `data\config.json` yet, so nothing may be written before the user installs.
@@ -86,203 +126,272 @@ pub struct AppCore {
     pub sink: Arc<dyn AppSink>,
 }
 
+impl AppCore {
+    /// The snapshot every view renders from. Computed from cached values only, so it is safe to
+    /// build while the state lock is held.
+    #[must_use]
+    pub fn state_snapshot(&self) -> RecorderState {
+        let idle_waiting = self.running
+            && self.cfg.enabled
+            && self.cfg.capture_mode == CaptureMode::GamesOnly
+            && self.game.is_none();
+        let status = if !self.running {
+            RecorderStatus::Closed
+        } else if idle_waiting {
+            RecorderStatus::WaitingForGame
+        } else if self.cfg.enabled {
+            RecorderStatus::Recording
+        } else {
+            RecorderStatus::Paused
+        };
+        RecorderState {
+            status,
+            seconds: self.cfg.seconds,
+            clips_count: self.cached.clips_count,
+            hotkey_label: hotkey_name(self.cfg.hotkey_vk, self.cfg.hotkey_mods),
+            game: self.game.clone(),
+            error: self.error.clone(),
+            encoder: self.encoder.clone(),
+            autostart: self.cached.autostart,
+            app_dir: app_dir().display().to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
+
+    /// Upload store view of the current config, for the gallery and the share operations.
+    #[must_use]
+    pub fn share_snapshot(&self) -> ShareSnapshot {
+        ShareSnapshot {
+            configured: is_share_configured(&self.cfg),
+            base_url: normalized_share_base(&self.cfg.share_url),
+            share_url: self.cfg.share_url.clone(),
+            share_key: self.cfg.share_key.clone(),
+            thumbs: self.thumbs.clone(),
+            shares: self.shares.clone(),
+            uploads: self.uploads.clone(),
+        }
+    }
+
+    /// Forgets what the previous recorder reported: call it whenever the recorder stops.
+    fn clear_recorder(&mut self) {
+        self.error = None;
+        self.game = None;
+        self.encoder = None;
+    }
+
+    /// Pushes the current state to the shell's tray. Called with the state mutex held, so the sink
+    /// must never touch [`AppCore`].
+    fn sync_tray(&self) {
+        let sink = self.sink.clone();
+        sink.sync_tray(&self.state_snapshot(), &self.cfg);
+    }
+}
+
 #[derive(Clone)]
 pub struct SharedApp(pub Arc<Mutex<AppCore>>);
 
 impl SharedApp {
+    #[must_use]
     pub fn new(core: AppCore) -> Self {
         Self(Arc::new(Mutex::new(core)))
     }
 
+    /// The app state. A poisoned lock is recovered instead of panicking: a writer that panicked in
+    /// one command must not wedge the recorder, the hotkeys and the shell for good.
+    pub fn lock(&self) -> MutexGuard<'_, AppCore> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[must_use]
     pub fn sink(&self) -> Arc<dyn AppSink> {
-        self.0.lock().unwrap().sink.clone()
+        self.lock().sink.clone()
     }
 
+    #[must_use]
     pub fn setup_pending(&self) -> bool {
-        self.0.lock().unwrap().setup_pending
+        self.lock().setup_pending
     }
 
+    #[must_use]
     pub fn exiting(&self) -> Arc<AtomicBool> {
-        self.0.lock().unwrap().exiting.clone()
+        self.lock().exiting.clone()
     }
 
+    #[must_use]
     pub fn output_dir(&self) -> PathBuf {
-        self.0.lock().unwrap().cfg.output_dir.clone()
+        self.lock().cfg.output_dir.clone()
     }
 
-    /// Upload store view of the current config, for the gallery and the share operations.
+    /// Clips folder plus the upload stores: every clip operation needs both, and neither may be
+    /// read again while disk or network work runs.
+    fn share_ctx(&self) -> (PathBuf, ShareSnapshot) {
+        let st = self.lock();
+        (st.cfg.output_dir.clone(), st.share_snapshot())
+    }
+
+    #[must_use]
     pub fn share_snapshot(&self) -> ShareSnapshot {
-        share_snapshot_of(&self.0.lock().unwrap())
+        self.lock().share_snapshot()
     }
 
     /// Live hotkey label (`"Ctrl+Shift+F10"`), for shells that render the hint without taking a
     /// whole recorder state snapshot.
+    #[must_use]
     pub fn hotkey_label(&self) -> String {
-        let st = self.0.lock().unwrap();
+        let st = self.lock();
         hotkey_name(st.cfg.hotkey_vk, st.cfg.hotkey_mods)
     }
 
+    #[must_use]
     pub fn state_snapshot(&self) -> RecorderState {
-        build_state_snapshot(&self.0.lock().unwrap())
+        self.lock().state_snapshot()
     }
 
     pub fn emit_state(&self) {
         let (sink, snapshot) = {
-            let st = self.0.lock().unwrap();
-            (st.sink.clone(), build_state_snapshot(&st))
+            let st = self.lock();
+            (st.sink.clone(), st.state_snapshot())
         };
         sink.emit_state(snapshot);
     }
 
     pub fn emit_config_and_state(&self) {
         let (sink, cfg, snapshot) = {
-            let st = self.0.lock().unwrap();
+            let st = self.lock();
             (
                 st.sink.clone(),
                 FrontendConfig::from_config(&st.cfg),
-                build_state_snapshot(&st),
+                st.state_snapshot(),
             )
         };
         sink.emit_config_and_state(cfg, snapshot);
     }
 
+    pub fn emit_clips_changed(&self) {
+        self.sink().emit_clips_changed();
+    }
+
     /// Rescans the clips folder outside the state lock and refreshes the cached count used by
-    /// [`build_state_snapshot`] (which must never touch the disk while holding the mutex).
+    /// [`AppCore::state_snapshot`] (which must never touch the disk while holding the mutex).
     pub fn refresh_clips_count(&self) {
         let dir = self.output_dir();
         let count = count_clips(&dir);
-        let mut st = self.0.lock().unwrap();
+        let mut st = self.lock();
         if st.cfg.output_dir == dir {
-            st.clips_count = count;
+            st.cached.clips_count = count;
         }
     }
 
     pub fn apply_config(&self, mut new_cfg: Config, new_running: Option<bool>) {
         new_cfg.sanitize();
-
-        let (old_rec, need_start, notify_tx, reload_tid, dir_changed) = {
-            let mut st = self.0.lock().unwrap();
-            let prev_running = st.running;
-            if let Some(r) = new_running {
-                st.running = r;
-            }
-            let now_running = st.running;
-
-            let video_changed =
-                new_cfg.video_params() != st.cfg.video_params() || now_running != prev_running;
-            let keys_of =
-                |c: &Config, run: bool| (GlobalAction::ALL.map(|a| c.hotkey(a)), c.enabled, run);
-            let hotkey_changed = keys_of(&new_cfg, now_running) != keys_of(&st.cfg, prev_running);
-
-            let dir_changed = new_cfg.output_dir != st.cfg.output_dir;
-            st.cfg = new_cfg.clone();
-            let should_record = st.running && st.cfg.enabled;
-
-            let mut old_rec = None;
-            let mut need_start = false;
-            if !should_record {
-                old_rec = st.rec.take();
-                st.error = None;
-                st.game = None;
-                st.encoder = None;
-            } else if video_changed || st.rec.is_none() {
-                old_rec = st.rec.take();
-                st.error = None;
-                st.game = None;
-                st.encoder = None;
-                need_start = true;
-            } else if let Some(r) = &st.rec {
-                r.update(st.cfg.clone());
-            }
-
-            sync_tray_locked(&st);
-            let reload_tid = if hotkey_changed && !st.hotkeys_suspended && st.hotkey_tid != 0 {
-                Some(st.hotkey_tid)
-            } else {
-                None
-            };
-            (
-                old_rec,
-                need_start,
-                st.ev_tx.clone(),
-                reload_tid,
-                dir_changed,
-            )
-        };
-
-        // Drop previous recorder outside the mutex so Recorder::drop never deadlocks with notify.
-        drop(old_rec);
-
-        if need_start {
-            let rec = Recorder::start(new_cfg.clone(), make_notify(notify_tx));
-            let mut extra_rec = None;
-            {
-                let mut st = self.0.lock().unwrap();
-                if st.running && st.cfg.enabled && st.rec.is_none() {
-                    st.rec = Some(rec);
-                } else {
-                    extra_rec = Some(rec);
-                }
-            }
-            drop(extra_rec);
+        let plan = self.plan_config(new_cfg, new_running);
+        // Drop the previous recorder outside the mutex so Recorder::drop never deadlocks with
+        // notify.
+        drop(plan.old_rec);
+        if plan.start {
+            self.spawn_recorder_for(plan.cfg);
         }
-
-        if let Some(tid) = reload_tid {
+        if let Some(tid) = plan.reload_tid {
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_HOTKEY_RELOAD, WPARAM(0), LPARAM(0));
             }
         }
-
-        if dir_changed {
+        if plan.dir_changed {
             self.refresh_clips_count();
         }
         self.emit_config_and_state();
     }
 
+    /// Applies a config change to the state and reports what has to happen outside the lock.
+    fn plan_config(&self, cfg: Config, running: Option<bool>) -> ConfigPlan {
+        let mut st = self.lock();
+        let was_running = st.running;
+        if let Some(running) = running {
+            st.running = running;
+        }
+        let is_running = st.running;
+
+        let video_changed = cfg.video_params() != st.cfg.video_params() || is_running != was_running;
+        let keys_of =
+            |c: &Config, run: bool| (GlobalAction::ALL.map(|a| c.hotkey(a)), c.enabled, run);
+        let hotkey_changed = keys_of(&cfg, is_running) != keys_of(&st.cfg, was_running);
+        let dir_changed = cfg.output_dir != st.cfg.output_dir;
+
+        st.cfg.clone_from(&cfg);
+        let should_record = st.running && st.cfg.enabled;
+        let restart = should_record && (video_changed || st.rec.is_none());
+        let old_rec = if should_record && !restart {
+            // Same format: the running recorder just takes the new settings.
+            if let Some(r) = &st.rec {
+                r.update(st.cfg.clone());
+            }
+            None
+        } else {
+            st.clear_recorder();
+            st.rec.take()
+        };
+        st.sync_tray();
+        let reload_tid = if hotkey_changed && !st.hotkeys.is_suspended() {
+            Some(st.hotkeys.tid()).filter(|&tid| tid != 0)
+        } else {
+            None
+        };
+        ConfigPlan { cfg, old_rec, start: restart, reload_tid, dir_changed }
+    }
+
+    /// Builds a recorder for `cfg` and keeps it only if the app still wants to record: the config
+    /// may have changed again while the recorder was being created.
+    fn spawn_recorder_for(&self, cfg: Config) {
+        let notify_tx = self.lock().ev_tx.clone();
+        let rec = Recorder::start(cfg, make_notify(notify_tx));
+        let mut st = self.lock();
+        if st.running && st.cfg.enabled && st.rec.is_none() {
+            st.rec = Some(rec);
+        } else {
+            // Never drop a recorder under the state lock.
+            drop(st);
+            drop(rec);
+        }
+    }
+
     pub fn trigger_save(&self) {
-        let st = self.0.lock().unwrap();
-        if let Some(r) = &st.rec {
+        if let Some(r) = &self.lock().rec {
             r.save();
         }
     }
 
-    pub fn perform_toggle_recording(&self, play_sound: bool) -> RecorderState {
-        let (mut cfg, next_running) = {
-            let st = self.0.lock().unwrap();
-            let mut c = st.cfg.clone();
-            if !st.running {
-                c.enabled = true;
-                (c, true)
-            } else {
-                c.enabled = !c.enabled;
-                (c, true)
-            }
+    pub fn perform_toggle_recording(&self, play_sound: bool) {
+        let mut cfg = {
+            let st = self.lock();
+            let mut cfg = st.cfg.clone();
+            // A closed recorder has to start recording; a running one just flips.
+            cfg.enabled = !st.running || !cfg.enabled;
+            cfg
         };
         cfg.sanitize();
         let _ = config::save(&cfg);
-        self.apply_config(cfg.clone(), Some(next_running));
+        let enabled = cfg.enabled;
+        self.apply_config(cfg, Some(true));
         if play_sound {
-            if cfg.enabled {
+            if enabled {
                 sound::play_resumed();
             } else {
                 sound::play_paused();
             }
         }
-        self.state_snapshot()
     }
 
-    /// Frees the shared thumbnail-decoding GPU device while the gallery is hidden; the next
-    /// cover decode recreates it.
+    /// Frees the shared thumbnail-decoding GPU device while the gallery is hidden; the next cover
+    /// decode recreates it.
     pub fn release_idle_gpu(&self) {
         library::release_d3d_manager();
     }
 
-    /// Marks the process as exiting and wakes the shell's show thread. `ExitRequested` prevents
-    /// the default exit while this flag is clear (tray mode), so every exit path goes through here
+    /// Marks the process as exiting and wakes the shell's show thread. `ExitRequested` prevents the
+    /// default exit while this flag is clear (tray mode), so every exit path goes through here
     /// first.
     pub fn begin_exit(&self) {
-        let exiting = self.exiting();
-        exiting.store(true, Ordering::Relaxed);
+        self.exiting().store(true, Ordering::Relaxed);
         instance::signal_show_event();
     }
 
@@ -291,9 +400,9 @@ impl SharedApp {
     pub fn shutdown_core(&self) {
         self.begin_exit();
         let (old_rec, hotkey_tid, cancel_flag) = {
-            let mut st = self.0.lock().unwrap();
+            let mut st = self.lock();
             st.running = false;
-            (st.rec.take(), st.hotkey_tid, st.capture_cancel.take())
+            (st.rec.take(), st.hotkeys.tid(), st.capture_cancel.take())
         };
         // Wakes the background update checker immediately instead of letting it sleep out the
         // six-hour interval.
@@ -313,119 +422,98 @@ impl SharedApp {
 
     /// Closes the single-instance mutex so the installed copy can acquire it during handoff.
     pub fn release_instance_mutex(&self) {
-        if let Some(raw) = self.0.lock().unwrap().instance_mutex.take() {
+        if let Some(raw) = self.lock().instance_mutex.take() {
             // Safe: the handle was stored by `instance::acquire_instance_mutex` and is taken once.
             unsafe { close_instance_mutex(raw) };
         }
     }
 
-    pub fn spawn_hotkey_thread(&self) -> u32 {
-        let shared = self.clone();
+    /// Registers the global hotkeys from the live config, unless a hotkey capture has them
+    /// suspended.
+    fn reload_hotkeys(&self) {
+        let (cfg, running, suspended) = {
+            let st = self.lock();
+            (st.cfg.clone(), st.running, st.hotkeys.is_suspended())
+        };
+        if !suspended {
+            let _ = register_hotkeys(&cfg, running);
+        }
+    }
+
+    /// Starts a hotkey capture: unregisters the global hotkeys and hands back the flag the capture
+    /// thread polls plus the message thread to post the suspend to (`0` when there is none).
+    #[must_use]
+    pub fn begin_hotkey_capture(&self) -> (Arc<AtomicBool>, u32) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut st = self.lock();
+        if let Some(prev) = st.capture_cancel.replace(cancel.clone()) {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let hotkeys = st.hotkeys;
+        st.hotkeys = Hotkeys::retag(hotkeys.tid(), true);
+        let tid = st.hotkeys.tid();
+        (cancel, tid)
+    }
+
+    /// Ends a hotkey capture, waking any thread still polling for a key, and puts the global
+    /// hotkeys back on the keyboard.
+    #[must_use]
+    pub fn end_hotkey_capture(&self) -> (Option<Arc<AtomicBool>>, u32) {
+        let mut st = self.lock();
+        let cancel = st.capture_cancel.take();
+        st.hotkeys = Hotkeys::retag(st.hotkeys.tid(), false);
+        (cancel, st.hotkeys.tid())
+    }
+
+    /// Starts the hotkey message thread and remembers where to post to it.
+    pub fn spawn_hotkey_thread(&self) {
         let (tid_tx, tid_rx) = mpsc::sync_channel(1);
-        let _ = std::thread::Builder::new()
-            .name("clip-hotkeys".into())
-            .spawn(move || unsafe {
-                let mut msg = MSG::default();
-                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-                let tid = GetCurrentThreadId();
-                let _ = tid_tx.send(tid);
-
-                let (cfg, running, suspended) = {
-                    let st = shared.0.lock().unwrap();
-                    (st.cfg.clone(), st.running, st.hotkeys_suspended)
-                };
-                if !suspended {
-                    let _ = register_hotkeys(&cfg, running);
-                }
-
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                    match msg.message {
-                        WM_HOTKEY => match GlobalAction::from_id(msg.wParam.0 as i32) {
-                            Some(GlobalAction::SaveClip) => shared.trigger_save(),
-                            Some(GlobalAction::ToggleRecording) => {
-                                shared.perform_toggle_recording(true);
-                            }
-                            Some(GlobalAction::OpenFolder) => {
-                                let dir = shared.output_dir();
-                                open_explorer(&dir);
-                            }
-                            None => {}
-                        },
-                        WM_HOTKEY_RELOAD => {
-                            let (cfg, running, suspended) = {
-                                let st = shared.0.lock().unwrap();
-                                (st.cfg.clone(), st.running, st.hotkeys_suspended)
-                            };
-                            if !suspended {
-                                let _ = register_hotkeys(&cfg, running);
-                            }
-                        }
-                        WM_HOTKEY_SUSPEND => {
-                            if msg.wParam.0 == 1 {
-                                unregister_all_hotkeys();
-                            } else {
-                                let (cfg, running) = {
-                                    let st = shared.0.lock().unwrap();
-                                    (st.cfg.clone(), st.running)
-                                };
-                                let _ = register_hotkeys(&cfg, running);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                unregister_all_hotkeys();
-            });
-        tid_rx.recv().unwrap_or(0)
+        spawn_thread("clip-hotkeys", self.clone(), move |shared| hotkey_thread(&shared, &tid_tx));
+        let tid = tid_rx.recv().unwrap_or(0);
+        self.lock().hotkeys = Hotkeys::retag(tid, false);
     }
 
     pub fn spawn_event_thread(&self, ev_rx: mpsc::Receiver<Event>) {
-        let shared = self.clone();
-        let _ = std::thread::Builder::new()
-            .name("clip-events".into())
-            .spawn(move || {
-                for ev in ev_rx {
-                    match ev {
-                        Event::Started(enc) => {
-                            {
-                                let mut st = shared.0.lock().unwrap();
-                                st.error = None;
-                                st.encoder = Some(enc);
-                                sync_tray_locked(&st);
-                            }
-                            shared.emit_state();
-                        }
-                        Event::Game(g) => {
-                            {
-                                let mut st = shared.0.lock().unwrap();
-                                st.game = g;
-                                sync_tray_locked(&st);
-                            }
-                            shared.emit_state();
-                        }
-                        Event::Saved(_) => {
-                            shared.refresh_clips_count();
-                            shared.emit_state();
-                            let sink = shared.sink();
-                            sink.emit_clips_changed();
-                        }
-                        Event::SaveFailed(e) => {
-                            log(&format!("save failed: {e}"));
-                        }
-                        Event::Error(e) => {
-                            {
-                                let mut st = shared.0.lock().unwrap();
-                                st.error = Some(e);
-                                sync_tray_locked(&st);
-                            }
-                            shared.emit_state();
-                        }
-                    }
-                }
-            });
+        spawn_thread("clip-events", self.clone(), move |shared| {
+            for ev in ev_rx {
+                shared.apply_event(ev);
+            }
+        });
+    }
+
+    /// Folds one recorder event into the state and forwards it to the shell.
+    fn apply_event(&self, ev: Event) {
+        match ev {
+            Event::Started(enc) => self.patch(|st| {
+                st.error = None;
+                st.encoder = Some(enc);
+            }),
+            Event::Game(game) => self.patch(|st| st.game = game),
+            Event::Error(e) => self.patch(|st| st.error = Some(e)),
+            Event::SaveFailed(e) => {
+                log(&format!("save failed: {e}"));
+                return;
+            }
+            Event::Saved(_) => {
+                self.refresh_clips_count();
+                self.emit_state();
+                self.emit_clips_changed();
+                return;
+            }
+        }
+        self.emit_state();
+    }
+
+    /// Mutates the state under one lock and pushes the result to the tray.
+    fn patch(&self, f: impl FnOnce(&mut AppCore)) {
+        let mut st = self.lock();
+        f(&mut st);
+        st.sync_tray();
     }
 
     /// Uploads (or reuses) the share for `clip_path`, reporting progress to the UI.
+    /// # Errors
+    /// Fails when the upload fails, or a concurrent upload of the same clip failed.
     pub fn upload_or_get_clip(&self, clip_path: &Path) -> Result<(ShareResult, bool), String> {
         let snapshot = self.share_snapshot();
         let sink = self.sink();
@@ -434,14 +522,16 @@ impl SharedApp {
 
     // ---- domain operations, shared by every shell's command layer ----
 
+    /// # Errors
+    /// Fails when the Share URL is not valid or the config cannot be saved.
     pub fn set_config(&self, mut cfg: Config) -> Result<FrontendConfig, String> {
-        // `enabled`, `output_dir`, and `share_key` have dedicated operations and must never be
-        // reverted by a settings save.
         {
-            let st = self.0.lock().unwrap();
+            let st = self.lock();
+            // `enabled`, `output_dir`, and `share_key` have dedicated operations and must never be
+            // reverted by a settings save.
             cfg.enabled = st.cfg.enabled;
-            cfg.output_dir = st.cfg.output_dir.clone();
-            cfg.share_key = st.cfg.share_key.clone();
+            cfg.output_dir.clone_from(&st.cfg.output_dir);
+            cfg.share_key.clone_from(&st.cfg.share_key);
         }
         cfg.sanitize();
         if cfg.share_url.trim().is_empty() {
@@ -449,59 +539,70 @@ impl SharedApp {
         } else {
             cfg.share_url = share::normalize_base_url(&cfg.share_url)?;
         }
-        config::save(&cfg).map_err(|e| format!("Failed to save config: {e}"))?;
-        self.apply_config(cfg.clone(), None);
-        Ok(FrontendConfig::from_config(&cfg))
+        self.save_and_apply(cfg, None)
     }
 
-    /// Clones the live config, runs `mutate`, sanitizes, persists and applies it.
+    /// Persists `cfg`, applies it and returns the redacted view the UI renders.
+    fn save_and_apply(&self, mut cfg: Config, new_running: Option<bool>) -> Result<FrontendConfig, String> {
+        cfg.sanitize();
+        config::save(&cfg).map_err(|e| format!("Failed to save config: {e}"))?;
+        let frontend = FrontendConfig::from_config(&cfg);
+        self.apply_config(cfg, new_running);
+        Ok(frontend)
+    }
+
+    /// Clones the live config, runs `mutate`, then persists and applies it.
     fn update_saved_config(
         &self,
         new_running: Option<bool>,
         mutate: impl FnOnce(&mut Config),
-    ) -> Result<Config, String> {
-        let mut cfg = { self.0.lock().unwrap().cfg.clone() };
+    ) -> Result<FrontendConfig, String> {
+        let mut cfg = self.lock().cfg.clone();
         mutate(&mut cfg);
-        cfg.sanitize();
-        config::save(&cfg).map_err(|e| format!("Failed to save config: {e}"))?;
-        self.apply_config(cfg.clone(), new_running);
-        Ok(cfg)
+        self.save_and_apply(cfg, new_running)
     }
 
     /// Write-only upload key: the value is never sent back to the UI, only `has_share_key`.
-    pub fn set_share_key(&self, share_key: String) -> Result<FrontendConfig, String> {
+    /// # Errors
+    /// Fails when the key spans several lines or the config cannot be saved.
+    pub fn set_share_key(&self, share_key: &str) -> Result<FrontendConfig, String> {
         let key = share_key.trim();
         if key.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
             return Err("Upload key must be a single line.".into());
         }
-        let cfg = self.update_saved_config(None, |cfg| cfg.share_key = key.to_string())?;
-        Ok(FrontendConfig::from_config(&cfg))
+        self.update_saved_config(None, |cfg| cfg.share_key = key.to_string())
     }
 
     /// Both halves of the share target, or the error every R2 admin call should surface.
+    /// # Errors
+    /// Fails while the Share URL or the Upload key is unset.
     pub fn require_share_target(&self) -> Result<(String, String), String> {
-        let st = self.0.lock().unwrap();
+        let st = self.lock();
         if !is_share_configured(&st.cfg) {
             return Err("Set Share URL and Upload key first.".into());
         }
         Ok((st.cfg.share_url.clone(), st.cfg.share_key.clone()))
     }
 
+    /// # Errors
+    /// Fails when the share target is unset or the Worker request fails.
     pub fn get_r2_stats(&self) -> Result<R2Stats, String> {
         let (share_url, share_key) = self.require_share_target()?;
         share::fetch_r2_stats(&share_url, &share_key)
     }
 
+    /// # Errors
+    /// Fails when the share target is unset or the Worker request fails.
     pub fn set_r2_ttl(&self, ttl_seconds: u64) -> Result<u64, String> {
         let (share_url, share_key) = self.require_share_target()?;
         share::set_r2_ttl(&share_url, &share_key, ttl_seconds)
     }
 
-    pub fn delete_all_r2_clips(&self, scope: Option<String>) -> Result<PurgeR2Result, String> {
-        // Default to the caller's own clips: "all" is an Owner-only extra.
-        let scope = scope.unwrap_or_else(|| "mine".to_string());
+    /// # Errors
+    /// Fails when the share target is unset or the Worker request fails.
+    pub fn delete_all_r2_clips(&self, scope: PurgeScope) -> Result<DeletedClips, String> {
         let (share_url, share_key, base_url, shares) = {
-            let st = self.0.lock().unwrap();
+            let st = self.lock();
             if !is_share_configured(&st.cfg) {
                 return Err("Set Share URL and Upload key first.".into());
             }
@@ -512,57 +613,76 @@ impl SharedApp {
                 st.shares.clone(),
             )
         };
-        let result = share::delete_all_r2_clips(&share_url, &share_key, &scope)?;
+        let result = share::delete_all_r2_clips(&share_url, &share_key, scope)?;
         // Every clip this PC uploaded belongs to the caller, so both scopes invalidate the cached
         // links here. Local .mp4 files stay either way.
         shares.remove_for_base(&base_url);
         // Card share state is cached, so the gallery has to re-list to fall back to "Share link".
-        self.sink().emit_clips_changed();
+        self.emit_clips_changed();
         Ok(result)
     }
 
     /// Imports a `clip-cf:` friend invite: saves its base URL and key, without echoing the key back.
-    pub fn import_cf_invite(&self, invite: String) -> Result<FrontendConfig, String> {
-        let (share_url, share_key) = share::decode_invite_code(&invite)?;
-        let cfg = self.update_saved_config(None, |cfg| {
+    /// # Errors
+    /// Fails when the invite code is malformed or the config cannot be saved.
+    pub fn import_cf_invite(&self, invite: &str) -> Result<FrontendConfig, String> {
+        let (share_url, share_key) = share::decode_invite_code(invite)?;
+        self.update_saved_config(None, move |cfg| {
             cfg.share_url = share_url;
             cfg.share_key = share_key;
-        })?;
-        Ok(FrontendConfig::from_config(&cfg))
+        })
     }
 
-    /// Mints a friend invite; the raw token stays here and only the invite code reaches the clipboard.
-    pub fn create_r2_invite(&self, label: String, quota_bytes: u64) -> Result<R2Friend, String> {
+    /// Mints a friend invite; the raw token stays here and only the invite code reaches the
+    /// clipboard.
+    /// # Errors
+    /// Fails when the share target is unset, the Worker refuses, or the clipboard write fails.
+    pub fn create_r2_invite(&self, label: &str, quota_bytes: u64) -> Result<R2Friend, String> {
         let (share_url, share_key) = self.require_share_target()?;
-        let created = share::create_r2_invite(&share_url, &share_key, &label, quota_bytes)?;
+        let created = share::create_r2_invite(&share_url, &share_key, label, quota_bytes)?;
         share::copy_to_clipboard(&created.invite_code)?;
         Ok(created.friend)
     }
 
     /// Revokes a friend invite, optionally deleting the clips that friend uploaded.
-    pub fn revoke_r2_invite(
-        &self,
-        id: String,
-        delete_clips: bool,
-    ) -> Result<RevokeInviteResult, String> {
+    /// # Errors
+    /// Fails when the share target is unset or the Worker request fails.
+    pub fn revoke_r2_invite(&self, id: &str, clips: RevokeClips) -> Result<DeletedClips, String> {
         let (share_url, share_key) = self.require_share_target()?;
-        share::revoke_r2_invite(&share_url, &share_key, &id, delete_clips)
+        share::revoke_r2_invite(&share_url, &share_key, id, clips)
+    }
+
+    /// Saves a normalized Share URL (an empty value disconnects), never echoing the upload key.
+    /// # Errors
+    /// Fails when the URL is not valid or the config cannot be saved.
+    pub fn set_share_url(&self, share_url: &str) -> Result<FrontendConfig, String> {
+        let url = if share_url.trim().is_empty() {
+            String::new()
+        } else {
+            share::normalize_base_url(share_url)?
+        };
+        self.update_saved_config(None, move |cfg| cfg.share_url = url)
     }
 
     /// Forgets the saved Worker credentials, leaving the bucket and cached links untouched.
+    /// # Errors
+    /// Fails when the config cannot be saved.
     pub fn disconnect_r2(&self) -> Result<FrontendConfig, String> {
-        let cfg = self.update_saved_config(None, |cfg| {
+        self.update_saved_config(None, |cfg| {
             cfg.share_url.clear();
             cfg.share_key.clear();
-        })?;
-        Ok(FrontendConfig::from_config(&cfg))
+        })
     }
 
+    /// # Errors
+    /// Fails when the config cannot be saved.
     pub fn start_recorder(&self) -> Result<RecorderState, String> {
         self.update_saved_config(Some(true), |cfg| cfg.enabled = true)?;
         Ok(self.state_snapshot())
     }
 
+    /// # Errors
+    /// Fails when the config cannot be saved.
     pub fn pause_resume(&self) -> Result<RecorderState, String> {
         self.update_saved_config(Some(true), |cfg| cfg.enabled = !cfg.enabled)?;
         Ok(self.state_snapshot())
@@ -576,6 +696,7 @@ impl SharedApp {
         open_explorer(&dir);
     }
 
+    #[must_use]
     pub fn list_mics() -> Vec<MicDevice> {
         // `capture_devices` initializes MTA COM on the calling thread itself.
         audio::capture_devices()
@@ -584,21 +705,21 @@ impl SharedApp {
             .collect()
     }
 
-    pub fn set_mic_device(&self, device_id: String) -> Result<FrontendConfig, String> {
-        let cfg = self.update_saved_config(None, |cfg| cfg.mic_device = device_id)?;
-        Ok(FrontendConfig::from_config(&cfg))
+    /// # Errors
+    /// Fails when the config cannot be saved.
+    pub fn set_mic_device(&self, device_id: &str) -> Result<FrontendConfig, String> {
+        let device = device_id.to_owned();
+        self.update_saved_config(None, |cfg| cfg.mic_device = device)
     }
 
     pub fn test_sound(&self, volume: Option<u32>) {
-        let vol = volume.unwrap_or_else(|| self.0.lock().unwrap().cfg.sound_volume);
+        let vol = volume.unwrap_or_else(|| self.lock().cfg.sound_volume);
         sound::play_saved(vol);
     }
 
+    #[must_use]
     pub fn list_clips(&self) -> Vec<ClipEntry> {
-        let (dir, share) = {
-            let st = self.0.lock().unwrap();
-            (st.cfg.output_dir.clone(), share_snapshot_of(&st))
-        };
+        let (dir, share) = self.share_ctx();
         // Canonicalize the folder once per scan: thumbnail keys and entry paths are then already
         // canonical, so no per-file `canonicalize`/`is_file` syscalls are needed.
         let Some(scan_dir) = canonicalize_plain(&dir) else {
@@ -607,47 +728,39 @@ impl SharedApp {
         let clips = share.scan_clips(&scan_dir);
         // This scan already enumerated the folder: refresh the cached count here instead of
         // making the UI trigger a second, separate folder scan.
-        let mut st = self.0.lock().unwrap();
+        let mut st = self.lock();
         if st.cfg.output_dir == dir {
-            st.clips_count = clips.len();
+            st.cached.clips_count = clips.len();
         }
         clips
     }
 
     /// Returns the cached (or freshly decoded) cover PNG bytes alongside clip metadata in a single
     /// disk read, avoiding a second read in the caller.
-    pub fn get_clip_preview(&self, path: String) -> Result<(Option<Vec<u8>>, ClipPreview), String> {
+    /// # Errors
+    /// Fails when the path is not a clip inside the clips folder.
+    pub fn get_clip_preview(&self, path: &str) -> Result<ClipPreviewPayload, String> {
         let (output_dir, thumbs) = {
-            let st = self.0.lock().unwrap();
+            let st = self.lock();
             (st.cfg.output_dir.clone(), st.thumbs.clone())
         };
-        let clip_path = resolve_clip_in_dir(&output_dir, &path)?;
-        match read_clip_thumb(&clip_path, &thumbs) {
-            Ok((png, meta)) => Ok((png, clip_preview(path, &meta))),
-            Err(e) => Ok((
-                None,
-                ClipPreview {
-                    path,
-                    duration_ms: None,
-                    width: None,
-                    height: None,
-                    error: Some(e),
-                },
-            )),
-        }
+        let clip_path = resolve_clip_in_dir(&output_dir, path)?;
+        Ok(match read_clip_thumb(&clip_path, &thumbs) {
+            Ok((png, meta)) => (png, ClipPreview::of(path.to_owned(), &meta)),
+            Err(e) => (None, ClipPreview::failed(path.to_owned(), e)),
+        })
     }
 
-    pub fn rename_clip(&self, path: String, new_name: String) -> Result<ClipEntry, String> {
-        let (output_dir, share) = {
-            let st = self.0.lock().unwrap();
-            (st.cfg.output_dir.clone(), share_snapshot_of(&st))
-        };
-        let old_path = resolve_clip_in_dir(&output_dir, &path)?;
+    /// # Errors
+    /// Fails when the clip cannot be resolved or the rename fails.
+    pub fn rename_clip(&self, path: &str, new_name: &str) -> Result<ClipEntry, String> {
+        let (output_dir, share) = self.share_ctx();
+        let old_path = resolve_clip_in_dir(&output_dir, path)?;
         let (old_meta, old_png) = thumb_cache_paths(&old_path);
-        let new_path = library::rename_clip(&old_path, &new_name)?;
+        let new_path = library::rename_clip(&old_path, new_name)?;
         let new_path = canonicalize_plain(&new_path).unwrap_or(new_path);
         migrate_thumb_cache(&old_meta, &old_png, &new_path);
-        share.shares.migrate(&old_path, &new_path);
+        share.rename_share(&old_path, &new_path);
         share.thumbs.forget(&old_path);
         let entry = share
             .build_clip_entry_at(&new_path)
@@ -657,105 +770,62 @@ impl SharedApp {
         Ok(entry)
     }
 
+    /// # Errors
+    /// Fails when the clip cannot be resolved, the range is invalid, or the export fails.
     pub fn trim_clip(
         &self,
-        path: String,
+        path: &str,
         start_ms: u64,
         end_ms: u64,
         replace: bool,
         on_progress: impl FnMut(f32),
     ) -> Result<ClipEntry, String> {
-        let (output_dir, share) = {
-            let st = self.0.lock().unwrap();
-            (st.cfg.output_dir.clone(), share_snapshot_of(&st))
-        };
-        let clip_path = resolve_clip_in_dir(&output_dir, &path)?;
+        let (output_dir, share) = self.share_ctx();
+        let clip_path = resolve_clip_in_dir(&output_dir, path)?;
         // `replace` rewrites the clip in place; otherwise the trimmed copy gets a free `_trim` name.
         let dst = crate::trim::trimmed_copy_path(&clip_path);
         let out = crate::trim::trim_clip(&clip_path, &dst, start_ms, end_ms, replace, on_progress)?;
         // The source bytes changed either way (in place, or the clip is the new file), so its
         // cached cover and metadata are stale.
-        remove_thumb_cache(&clip_path);
-        share.thumbs.forget(&clip_path);
-        share.thumbs.forget(&out);
+        share.forget_thumb(&clip_path);
+        share.forget_thumb(&out);
         if replace {
-            // The clip's bytes changed, so its old share link now serves the untrimmed video:
-            // forget it locally and delete the uploaded object. R2 cleanup is best effort and
-            // off-thread so a network failure never fails the local trim.
-            if let Some(record) = share.shares.remove(&clip_path) {
-                let base = normalized_share_base(&share.share_url);
-                if share.configured && base == record.base_url.trim_end_matches('/') {
-                    let (share_url, share_key, slug) =
-                        (share.share_url.clone(), share.share_key.clone(), record.slug);
-                    std::thread::spawn(move || {
-                        if let Err(e) = crate::share::delete_r2_clip(&share_url, &share_key, &slug) {
-                            log(&format!("Could not delete shared clip {slug} from R2: {e}"));
-                        }
-                    });
-                }
-            }
+            discard_share(&share, &clip_path);
         }
         let out = canonicalize_plain(&out).unwrap_or(out);
         let entry = share
             .build_clip_entry_at(&out)
             .ok_or_else(|| "Trimmed clip could not be read.".to_string())?;
         self.refresh_clips_count();
-        self.sink().emit_clips_changed();
+        self.emit_clips_changed();
         Ok(entry)
     }
 
+    #[must_use]
     pub fn delete_clips(&self, paths: Vec<String>) -> DeleteClipsResult {
-        let (output_dir, thumbs, shares) = {
-            let st = self.0.lock().unwrap();
-            (
-                st.cfg.output_dir.clone(),
-                st.thumbs.clone(),
-                st.shares.clone(),
-            )
-        };
-        let mut targets = Vec::with_capacity(paths.len());
-        let mut failed = Vec::new();
+        let (output_dir, share) = self.share_ctx();
+        let mut result = DeleteClipsResult { deleted: Vec::new(), failed: Vec::new() };
         for raw in paths {
-            match resolve_clip_in_dir(&output_dir, &raw) {
-                Ok(p) => targets.push((raw, p)),
-                Err(e) => {
-                    let name = library::pretty_name(Path::new(&raw));
-                    failed.push(DeleteClipFailure {
-                        path: raw,
-                        name,
-                        error: e,
-                    });
+            let recycled = resolve_clip_in_dir(&output_dir, &raw)
+                .and_then(|clip| library::recycle(&clip).map(|()| clip).map_err(|e| e.to_string()));
+            match recycled {
+                Ok(clip) => {
+                    share.forget_clip(&clip);
+                    result.deleted.push(raw);
                 }
+                Err(error) => result.failed.push(DeleteClipFailure::new(raw, error)),
             }
         }
-
-        let mut deleted = Vec::new();
-        for (raw, p) in targets {
-            match library::recycle(&p) {
-                Ok(()) => {
-                    remove_thumb_cache(&p);
-                    thumbs.forget(&p);
-                    shares.remove(&p);
-                    deleted.push(raw);
-                }
-                Err(e) => {
-                    failed.push(DeleteClipFailure {
-                        path: raw,
-                        name: library::pretty_name(&p),
-                        error: e.to_string(),
-                    });
-                }
-            }
-        }
-
         self.refresh_clips_count();
         self.emit_state();
-        DeleteClipsResult { deleted, failed }
+        result
     }
 
-    pub fn reveal_clip(&self, path: String) -> Result<(), String> {
+    /// # Errors
+    /// Fails when the clip cannot be resolved or File Explorer cannot start.
+    pub fn reveal_clip(&self, path: &str) -> Result<(), String> {
         let output_dir = self.output_dir();
-        let clip_path = resolve_clip_in_dir(&output_dir, &path)?;
+        let clip_path = resolve_clip_in_dir(&output_dir, path)?;
         std::process::Command::new("explorer")
             .raw_arg(format!("/select,\"{}\"", clip_path.display()))
             .spawn()
@@ -763,177 +833,130 @@ impl SharedApp {
             .map_err(|e| format!("Failed to open File Explorer: {e}"))
     }
 
-    pub fn copy_clip_file(&self, path: String) -> Result<(), String> {
+    /// # Errors
+    /// Fails when the clip cannot be resolved or reaches the clipboard.
+    pub fn copy_clip_file(&self, path: &str) -> Result<(), String> {
         let output_dir = self.output_dir();
-        let clip_path = resolve_clip_in_dir(&output_dir, &path)?;
+        let clip_path = resolve_clip_in_dir(&output_dir, path)?;
         share::copy_file_to_clipboard(&clip_path)
     }
 
-    pub fn share_clip(&self, path: String) -> Result<ShareClipResult, String> {
-        let (output_dir, share) = {
-            let st = self.0.lock().unwrap();
-            (st.cfg.output_dir.clone(), share_snapshot_of(&st))
-        };
+    /// # Errors
+    /// Fails when sharing is unset, the clip cannot be resolved, or the upload fails.
+    pub fn share_clip(&self, path: &str) -> Result<ShareClipResult, String> {
+        let (output_dir, share) = self.share_ctx();
         if !share.configured {
             return Err("Set Share URL and Upload key in the Cloudflare tab first.".into());
         }
-        let clip_path = resolve_clip_in_dir(&output_dir, &path)?;
+        let clip_path = resolve_clip_in_dir(&output_dir, path)?;
         let (res, _) = self.upload_or_get_clip(&clip_path)?;
         let copied = share::copy_to_clipboard(&res.url).is_ok();
-        Ok(ShareClipResult {
-            url: res.url,
-            slug: res.slug,
-            copied,
-        })
+        Ok(ShareClipResult { url: res.url, slug: res.slug, copied })
     }
 
+    #[must_use]
     pub fn set_autostart(&self, on: bool) -> bool {
         autostart::set(on);
         let enabled = autostart::enabled();
-        self.0.lock().unwrap().autostart = enabled;
+        self.lock().cached.autostart = enabled;
         self.emit_state();
         enabled
     }
 
     /// Everything the install wizard's command does, except launching the installed copy and
-    /// exiting this one: the shell owns both. `handoff` is set when the shell has to launch the
+    /// exiting this one: the shell owns both. `Some((exe, dir))` means the shell has to launch the
     /// installed executable and stop this process.
+    /// # Errors
+    /// Fails when the install folder is unusable or the executable cannot be copied.
     pub fn install_app_core(
         &self,
-        current_exe: PathBuf,
-        install_dir: String,
-        create_shortcut: bool,
-        start_with_windows: bool,
-    ) -> Result<InstallStep, String> {
-        let target = PathBuf::from(install_dir.trim());
-        let outcome =
-            install::install_into(&current_exe, &target, create_shortcut, start_with_windows)?;
+        current_exe: &Path,
+        req: &InstallRequest,
+    ) -> Result<Option<Handoff>, String> {
+        let target = PathBuf::from(req.dir.trim());
+        let outcome = install::install_into(
+            current_exe,
+            &target,
+            install::InstallOptions { create_shortcut: req.shortcut, start_with_windows: req.start_with_windows },
+        )?;
 
-        if !outcome.in_place {
-            return Ok(InstallStep {
-                handoff: Some((outcome.installed_exe, outcome.installed_dir)),
-            });
+        if outcome.mode == install::InstallMode::Copied {
+            return Ok(Some((outcome.installed_exe, outcome.installed_dir)));
         }
 
-        let cfg = outcome.config.clone();
-        {
-            let mut st = self.0.lock().unwrap();
+        let cfg = {
+            let mut st = self.lock();
             st.setup_pending = false;
-            st.cfg = cfg.clone();
-            st.running = cfg.enabled;
-            st.clips_count = count_clips(&outcome.clips_dir);
-            st.autostart = autostart::enabled();
-            sync_tray_locked(&st);
-        }
-        let tid = self.spawn_hotkey_thread();
-        self.0.lock().unwrap().hotkey_tid = tid;
+            st.cfg.clone_from(&outcome.config);
+            st.running = st.cfg.enabled;
+            st.cached.clips_count = count_clips(&outcome.clips_dir);
+            st.cached.autostart = autostart::enabled();
+            st.sync_tray();
+            st.cfg.clone()
+        };
+        self.spawn_hotkey_thread();
         if cfg.enabled {
-            let notify_tx = self.0.lock().unwrap().ev_tx.clone();
-            let rec = Recorder::start(cfg.clone(), make_notify(notify_tx));
-            self.0.lock().unwrap().rec = Some(rec);
+            self.spawn_recorder_for(cfg);
         }
         log("clip installed & started");
         self.emit_config_and_state();
         // The setup path skipped the updater (nothing was installed yet); start it now.
         self.spawn_update_checker();
-        Ok(InstallStep { handoff: None })
+        Ok(None)
     }
 
     // ---- in-app updates ----
 
+    #[must_use]
     pub fn perform_update_check(&self, manual: bool) -> update::UpdateStatus {
-        let (etag, current_version) = {
-            let mut st = self.0.lock().unwrap();
-            if st.setup_pending || st.updates.busy {
-                return st.updates.status.clone();
-            }
-            st.updates.busy = true;
-            if manual {
-                st.updates.status.phase = update::UpdatePhase::Checking;
-                st.updates.status.error = None;
-            }
-            (
-                st.updates.etag.clone(),
-                st.updates.status.current_version.clone(),
-            )
+        let Some((etag, current_version)) = self.begin_update_task(manual) else {
+            return self.get_update_status();
         };
         if manual {
             self.emit_update_status();
         }
-
         let result = update::check_for_update(
             update::RELEASES_LATEST_URL,
             &current_version,
             etag.as_deref(),
             false,
         );
-
         let status = {
-            let mut st = self.0.lock().unwrap();
+            let mut st = self.lock();
             let manager = &mut st.updates;
             manager.busy = false;
-            match result {
-                Ok(outcome) => {
-                    manager.etag = outcome.etag;
-                    match outcome.status {
-                        update::CheckStatus::NotModified => {
-                            if manager.info.is_some() {
-                                // A 304 means the release we already found is still current; keep
-                                // offering it instead of downgrading the status to UpToDate.
-                                manager.status.phase = update::UpdatePhase::Available;
-                                manager.status.error = None;
-                            } else if manual {
-                                manager.status.phase = update::UpdatePhase::UpToDate;
-                                manager.status.error = None;
-                            }
-                        }
-                        update::CheckStatus::UpToDate { latest } => {
-                            manager.info = None;
-                            manager.status.phase = update::UpdatePhase::UpToDate;
-                            manager.status.latest_version = Some(latest);
-                            manager.status.notes_url = None;
-                            manager.status.error = None;
-                        }
-                        update::CheckStatus::Available(info) => {
-                            manager.status.phase = update::UpdatePhase::Available;
-                            manager.status.latest_version = Some(info.version.clone());
-                            manager.status.notes_url = Some(info.notes_url.clone());
-                            manager.status.error = None;
-                            manager.info = Some(info);
-                        }
-                        update::CheckStatus::NotPublished => {
-                            if manual {
-                                manager.status.phase = update::UpdatePhase::Error;
-                                manager.status.error =
-                                    Some("No clip release is published yet.".into());
-                            }
-                        }
-                        update::CheckStatus::Restricted => {
-                            if manual {
-                                manager.status.phase = update::UpdatePhase::Error;
-                                manager.status.error = Some(
-                                    "GitHub did not allow the update check (the repository may be private)."
-                                        .into(),
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    if manual {
-                        manager.status.phase = update::UpdatePhase::Error;
-                        manager.status.error = Some(e);
-                    }
+            if let Ok(outcome) = &result {
+                manager.etag.clone_from(&outcome.etag);
+                match &outcome.status {
+                    update::CheckStatus::Available(info) => manager.info = Some(info.clone()),
+                    update::CheckStatus::UpToDate => manager.info = None,
+                    _ => {}
                 }
             }
+            manager.status = manager.status.after_check(&result, manual);
             manager.status.clone()
         };
-
         self.sink().emit_update_status(status.clone());
         status
     }
 
+    /// Claims the update manager for one check or download. `None` means it may not start: the
+    /// wizard is still pending, or another task is in flight.
+    fn begin_update_task(&self, manual: bool) -> Option<(Option<String>, String)> {
+        let mut st = self.lock();
+        if st.setup_pending || st.updates.busy {
+            return None;
+        }
+        st.updates.busy = true;
+        if manual {
+            st.updates.status.state = update::UpdateState::Checking;
+        }
+        Some((st.updates.etag.clone(), st.updates.status.current_version.clone()))
+    }
+
     /// Manual "Check for updates": reports a clear status (or error) instead of failing silently.
+    /// # Errors
+    /// Fails while setup is pending.
     pub fn check_for_updates(&self) -> Result<update::UpdateStatus, String> {
         if self.setup_pending() {
             return Err("Finish setting up clip first.".to_string());
@@ -941,50 +964,31 @@ impl SharedApp {
         Ok(self.perform_update_check(true))
     }
 
+    #[must_use]
     pub fn get_update_status(&self) -> update::UpdateStatus {
-        self.0.lock().unwrap().updates.status.clone()
+        self.lock().updates.status.clone()
     }
 
     /// Downloads, verifies and installs the pending update. Blocking: call it off the UI thread.
+    /// # Errors
+    /// Fails when no update is available, one is already in flight, or it cannot be installed.
     pub fn apply_update_blocking(
         &self,
         current_exe: &Path,
     ) -> Result<update::UpdateStatus, String> {
-        let info = {
-            let mut st = self.0.lock().unwrap();
-            if st.setup_pending {
-                return Err("Finish setting up clip first.".into());
-            }
-            if st.updates.busy {
-                return Err("An update is already in progress.".into());
-            }
-            let Some(info) = st.updates.info.clone() else {
-                return Err("No update is available yet.".into());
-            };
-            st.updates.busy = true;
-            st.updates.status.phase = update::UpdatePhase::Downloading;
-            st.updates.status.error = None;
-            info
-        };
+        let info = self.begin_update_download()?;
         self.emit_update_status();
 
         let outcome = update::download_and_apply_update(current_exe, &info, false);
 
         let status = {
-            let mut st = self.0.lock().unwrap();
+            let mut st = self.lock();
             let manager = &mut st.updates;
             manager.busy = false;
-            match &outcome {
-                Ok(version) => {
-                    manager.status.phase = update::UpdatePhase::Ready;
-                    manager.status.latest_version = Some(version.clone());
-                    manager.status.error = None;
-                }
-                Err(e) => {
-                    manager.status.phase = update::UpdatePhase::Error;
-                    manager.status.error = Some(e.clone());
-                }
-            }
+            manager.status.state = match &outcome {
+                Ok(version) => update::UpdateState::Ready { version: version.clone() },
+                Err(e) => update::UpdateState::Failed { message: e.clone() },
+            };
             manager.status.clone()
         };
         self.sink().emit_update_status(status.clone());
@@ -994,41 +998,57 @@ impl SharedApp {
         }
     }
 
+    /// Claims the update manager for the pending download.
+    fn begin_update_download(&self) -> Result<update::UpdateInfo, String> {
+        let mut st = self.lock();
+        if st.setup_pending {
+            return Err("Finish setting up clip first.".into());
+        }
+        if st.updates.busy {
+            return Err("An update is already in progress.".into());
+        }
+        let Some(info) = st.updates.info.clone() else {
+            return Err("No update is available yet.".into());
+        };
+        st.updates.busy = true;
+        st.updates.status.state = update::UpdateState::Downloading;
+        Ok(info)
+    }
+
     fn emit_update_status(&self) {
-        let status = self.0.lock().unwrap().updates.status.clone();
+        let status = self.lock().updates.status.clone();
         self.sink().emit_update_status(status);
     }
 
     /// Checks shortly after launch and then every [`update::CHECK_INTERVAL`], waking at once on
     /// shutdown.
     pub fn spawn_update_checker(&self) {
-        let shutdown = self.0.lock().unwrap().updates.shutdown_handle();
-        let shared = self.clone();
-        let _ = std::thread::Builder::new()
-            .name("clip-update-check".into())
-            .spawn(move || {
-                if wait_for_update_shutdown(&shutdown, update::STARTUP_CHECK_DELAY) {
+        let shutdown = self.lock().updates.shutdown_handle();
+        spawn_thread("clip-update-check", self.clone(), move |shared| {
+            if wait_for_update_shutdown(&shutdown, update::STARTUP_CHECK_DELAY) {
+                return;
+            }
+            loop {
+                let _ = shared.perform_update_check(false);
+                if wait_for_update_shutdown(&shutdown, update::CHECK_INTERVAL) {
                     return;
                 }
-                loop {
-                    shared.perform_update_check(false);
-                    if wait_for_update_shutdown(&shutdown, update::CHECK_INTERVAL) {
-                        return;
-                    }
-                }
-            });
+            }
+        });
     }
 
     pub fn signal_update_shutdown(&self) {
-        self.0.lock().unwrap().updates.signal_shutdown();
+        self.lock().updates.signal_shutdown();
     }
 
     // ---- window placement, persisted by the shells ----
 
+    #[must_use]
     pub fn window_state_path() -> PathBuf {
         app_dir().join("window.json")
     }
 
+    #[must_use]
     pub fn load_window_geo() -> WindowGeometry {
         std::fs::read_to_string(Self::window_state_path())
             .ok()
@@ -1054,60 +1074,95 @@ impl SharedApp {
     }
 }
 
-/// Result of [`SharedApp::install_app_core`]: the installed copy the shell has to launch when it
-/// cannot keep running in place.
-pub struct InstallStep {
-    /// `(executable, working directory)` of the installed copy.
-    pub handoff: Option<(PathBuf, PathBuf)>,
-}
+/// `(installed executable, working directory)` of a copy the shell has to launch.
+pub type Handoff = (PathBuf, PathBuf);
 
-fn share_snapshot_of(st: &AppCore) -> ShareSnapshot {
-    ShareSnapshot {
-        configured: is_share_configured(&st.cfg),
-        base_url: normalized_share_base(&st.cfg.share_url),
-        share_url: st.cfg.share_url.clone(),
-        share_key: st.cfg.share_key.clone(),
-        thumbs: st.thumbs.clone(),
-        shares: st.shares.clone(),
-        uploads: st.uploads.clone(),
+/// Everything the gallery needs for one card: its cover PNG bytes and its metadata.
+pub type ClipPreviewPayload = (Option<Vec<u8>>, ClipPreview);
+
+/// The clip's bytes changed, so its old share link now serves the untrimmed video: forget it
+/// locally and delete the uploaded object. R2 cleanup is best effort and off-thread so a network
+/// failure never fails the local trim.
+fn discard_share(share: &ShareSnapshot, path: &Path) {
+    let Some(record) = share.take_share(path) else {
+        return;
+    };
+    let base = normalized_share_base(&share.share_url);
+    if !share.configured || base != record.base_url.trim_end_matches('/') {
+        return;
     }
+    let (share_url, share_key, slug) =
+        (share.share_url.clone(), share.share_key.clone(), record.slug);
+    std::thread::spawn(move || {
+        if let Err(e) = share::delete_r2_clip(&share_url, &share_key, &slug) {
+            log(&format!("Could not delete shared clip {slug} from R2: {e}"));
+        }
+    });
 }
 
-pub fn build_state_snapshot(st: &AppCore) -> RecorderState {
-    let idle_waiting = st.running
-        && st.cfg.enabled
-        && st.cfg.capture_mode == CaptureMode::GamesOnly
-        && st.game.is_none();
-    RecorderState {
-        running: st.running,
-        enabled: st.cfg.enabled,
-        idle_waiting,
-        seconds: st.cfg.seconds,
-        clips_count: st.clips_count,
-        hotkey_label: hotkey_name(st.cfg.hotkey_vk, st.cfg.hotkey_mods),
-        game: st.game.clone(),
-        error: st.error.clone(),
-        encoder: st.encoder.clone(),
-        autostart: st.autostart,
-        app_dir: app_dir().display().to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+/// What one config change has to do outside the state lock.
+struct ConfigPlan {
+    cfg: Config,
+    /// The recorder that has to stop before the new one starts.
+    old_rec: Option<Recorder>,
+    /// A recorder has to be started with `cfg`.
+    start: bool,
+    /// Hotkey message thread to wake for a re-registration.
+    reload_tid: Option<u32>,
+    dir_changed: bool,
+}
+
+/// What the install wizard collected, handed to [`SharedApp::install_app_core`].
+pub struct InstallRequest {
+    pub dir: String,
+    pub shortcut: bool,
+    pub start_with_windows: bool,
+}
+
+/// Runs `body` on a named background thread that owns its own [`SharedApp`] handle.
+fn spawn_thread(name: &str, shared: SharedApp, body: impl FnOnce(SharedApp) + Send + 'static) {
+    let _ = std::thread::Builder::new().name(name.into()).spawn(move || body(shared));
+}
+
+/// Message loop of the global-hotkey thread: registers the bindings, then serves Win32 messages
+/// posted to this thread.
+fn hotkey_thread(shared: &SharedApp, tid_tx: &mpsc::SyncSender<u32>) {
+    let mut msg = MSG::default();
+    unsafe {
+        // A message queue has to exist before another thread can post to this one.
+        let _ = PeekMessageW(&raw mut msg, None, 0, 0, PM_NOREMOVE);
+        let _ = tid_tx.send(GetCurrentThreadId());
     }
+    shared.reload_hotkeys();
+    while unsafe { GetMessageW(&raw mut msg, None, 0, 0) }.as_bool() {
+        shared.on_hotkey_message(&msg);
+    }
+    unregister_all_hotkeys();
 }
 
-/// Pushes the current state to the shell's tray. Called with the state mutex held, so the sink
-/// must never touch [`AppCore`].
-fn sync_tray_locked(st: &AppCore) {
-    let sink = st.sink.clone();
-    sink.sync_tray(&build_state_snapshot(st), &st.cfg);
-}
+impl SharedApp {
+    /// Serves one message posted to the hotkey thread.
+    fn on_hotkey_message(&self, msg: &MSG) {
+        match msg.message {
+            WM_HOTKEY => {
+                let id = i32::try_from(msg.wParam.0).unwrap_or_default();
+                self.run_hotkey(GlobalAction::from_id(id));
+            }
+            WM_HOTKEY_SUSPEND if msg.wParam.0 == 1 => unregister_all_hotkeys(),
+            WM_HOTKEY_RELOAD | WM_HOTKEY_SUSPEND => self.reload_hotkeys(),
+            _ => {}
+        }
+    }
 
-/// Preview payload with the clip's cached metadata.
-fn clip_preview(path: String, meta: &ThumbMeta) -> ClipPreview {
-    ClipPreview {
-        path,
-        duration_ms: Some(meta.duration_ms),
-        width: Some(meta.width),
-        height: Some(meta.height),
-        error: None,
+    /// Runs one global hotkey.
+    fn run_hotkey(&self, action: Option<GlobalAction>) {
+        match action {
+            Some(GlobalAction::SaveClip) => self.trigger_save(),
+            Some(GlobalAction::ToggleRecording) => {
+                self.perform_toggle_recording(true);
+            }
+            Some(GlobalAction::OpenFolder) => self.open_folder(),
+            None => {}
+        }
     }
 }

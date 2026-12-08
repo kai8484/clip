@@ -187,9 +187,11 @@ fn test_mode(args: &[String]) -> i32 {
     // Headless test runs are not inside a game: record the screen unless "games" is asked for.
     cfg.capture_mode = crate::config::CaptureMode::Screen;
     match args.get(2).map(|s| s.as_str()) {
-        Some("game") => (cfg.game_audio, cfg.desktop_audio) = (true, false),
-        Some("desktop") => (cfg.game_audio, cfg.desktop_audio) = (false, true),
-        Some("mic") => (cfg.game_audio, cfg.desktop_audio, cfg.mic_audio) = (false, false, true),
+        Some("game") => cfg.audio_channels = crate::config::AudioChannels::only(crate::config::AudioChannel::Game),
+        Some("desktop") => {
+            cfg.audio_channels = crate::config::AudioChannels::only(crate::config::AudioChannel::Desktop);
+        }
+        Some("mic") => cfg.audio_channels = crate::config::AudioChannels::only(crate::config::AudioChannel::Mic),
         Some("games") | Some("juegos") => cfg.capture_mode = crate::config::CaptureMode::GamesOnly,
         Some("screen") => cfg.capture_mode = crate::config::CaptureMode::Screen,
         _ => {}

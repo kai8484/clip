@@ -161,7 +161,7 @@ impl Audio {
                 // Bounded wait: per-process loopback emits no events when the process is silent.
                 WaitForSingleObject(client.event, 100);
                 let r = client.read(&mut got);
-                let mut read = s.read.lock().unwrap();
+                let mut read = s.read.lock().unwrap_or_else(|poison| poison.into_inner());
                 read.0.append_from(&mut got);
                 if let Err(e) = r {
                     read.1 = Some(e);
@@ -179,7 +179,7 @@ impl Audio {
     /// Drains queued packets into `buf`, aligned on the timeline via their QPC timestamps.
     pub fn poll(&mut self, buf: &mut AudioBuf, t0: i64) -> Result<()> {
         let err = {
-            let mut read = self.shared.read.lock().unwrap();
+            let mut read = self.shared.read.lock().unwrap_or_else(|poison| poison.into_inner());
             // Swap instead of take: the reader thread gets its buffers back and keeps their capacity.
             std::mem::swap(&mut self.drain, &mut read.0);
             read.1.take()

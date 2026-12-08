@@ -27,13 +27,13 @@ use clip::app::clips::ClipEntry;
 use clip::app::runtime::SharedApp;
 use clip::mf::RATE;
 use clip::trim::{
-    extract_previews, nearest_index, probe_timeline, ClipPlayerReader, DecodedFrame,
-    ScrubFrameCache, TimelineMeta, WasapiAudioOut,
+    probe_timeline, stream_previews, ClipPlayerReader, DecodedFrame, PreviewSpec, Timeline,
+    TimelineMeta, WasapiAudioOut,
 };
 
 use crate::theme::{
     ACCENT, BG, BORDER, CONTROL, CONTROL_HOVER, DANGER, FS_CAP, FS_MD, FS_SM, MUTED, RADIUS,
-    SURFACE_DEEP, TEXT,
+    SURFACE_DEEP, TEXT, TRACK_DIM,
 };
 use crate::widgets::{
     bgra_to_render_image, button, fitted_image, meter, spawn_bg, tabular_font, ButtonSize,
@@ -45,9 +45,11 @@ use crate::widgets::{
 const MIN_GAP_MS: u64 = 200;
 const FILMSTRIP_FRAMES: usize = 12;
 const FILMSTRIP_WIDTH: u32 = 160;
-/// Scrub previews decoded in the background when the trimmer opens (at most).
-const SCRUB_FRAMES: usize = 120;
-const SCRUB_WIDTH: u32 = 320;
+/// Scrub previews decoded in the background when the trimmer opens (at most). The window is
+/// 880 px wide, so 960 px frames are 1:1 sharp with no upscaling; 200 frames keep a 7 s clip at
+/// ~16 fps and a 30 s clip at ~6.7 fps while bounding memory to a few hundred MB.
+const SCRUB_FRAMES: usize = 200;
+const SCRUB_WIDTH: u32 = 960;
 const HEADER_HEIGHT: f32 = 46.0;
 const FOOTER_HEIGHT: f32 = 58.0;
 const TRACK_HEIGHT: f32 = 46.0;
@@ -76,6 +78,7 @@ impl EventEmitter<TrimmerEvent> for TrimmerView {}
 
 // ---- playback worker ---------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 enum PlaybackCommand {
     Play,
     Pause,
@@ -90,6 +93,16 @@ enum PlaybackUpdate {
         image: Arc<RenderImage>,
         pts_ms: u64,
     },
+    Failed(SharedString),
+}
+
+/// Incremental results of the background preview pass: metadata first, then scrub batches as
+/// they decode, the filmstrip and a final marker.
+enum PreviewUpdate {
+    Meta(TimelineMeta),
+    ScrubBatch(Vec<(u64, Arc<RenderImage>)>),
+    Filmstrip(Vec<Arc<RenderImage>>),
+    Done,
     Failed(SharedString),
 }
 
@@ -129,7 +142,7 @@ impl Player {
         }
     }
 
-    fn send_frame(&self, tx: &UnboundedSender<PlaybackUpdate>, frame: DecodedFrame) {
+    fn send_frame(tx: &UnboundedSender<PlaybackUpdate>, frame: DecodedFrame) {
         let pts_ms = frame.pts_ms;
         if let Some(image) = bgra_to_render_image(frame.width, frame.height, frame.bgra) {
             let _ = tx.unbounded_send(PlaybackUpdate::Frame { image, pts_ms });
@@ -198,7 +211,7 @@ impl Player {
         }
         self.next = after;
         if let Some(frame) = before.or_else(|| self.next.take()) {
-            self.send_frame(tx, frame);
+            Self::send_frame(tx, frame);
         }
         Ok(())
     }
@@ -216,16 +229,6 @@ impl Player {
         self.audio_clock = Instant::now();
     }
 
-    fn end_or_loop(
-        &mut self,
-        reader: &mut ClipPlayerReader,
-        audio: &mut Option<WasapiAudioOut>,
-        tx: &UnboundedSender<PlaybackUpdate>,
-    ) -> Result<(), String> {
-        // Looping is always on in the trimmer: reaching the out point wraps back to the in point.
-        self.seek(reader, audio, self.in_ms, tx)
-    }
-
     fn advance(
         &mut self,
         reader: &mut ClipPlayerReader,
@@ -234,18 +237,18 @@ impl Player {
     ) -> Result<(), String> {
         let now_ms = self.anchor_ms + self.anchor.elapsed().as_millis() as u64;
         if now_ms >= self.out_ms {
-            return self.end_or_loop(reader, audio, tx);
+            return self.seek(reader, audio, self.in_ms, tx);
         }
         if self.next.is_none() {
             self.next = reader.read_video_frame()?;
             if self.next.is_none() {
-                return self.end_or_loop(reader, audio, tx);
+                return self.seek(reader, audio, self.in_ms, tx);
             }
         }
         if self.next.as_ref().is_some_and(|frame| frame.pts_ms <= now_ms) {
             if let Some(frame) = self.next.take() {
                 self.playhead_ms = frame.pts_ms;
-                self.send_frame(tx, frame);
+                Self::send_frame(tx, frame);
             }
             self.service_audio(reader, audio);
             return Ok(());
@@ -253,8 +256,7 @@ impl Player {
         let wait = self
             .next
             .as_ref()
-            .map(|frame| frame.pts_ms.saturating_sub(now_ms))
-            .unwrap_or(5)
+            .map_or(5, |frame| frame.pts_ms.saturating_sub(now_ms))
             .clamp(1, 12);
         self.service_audio(reader, audio);
         std::thread::sleep(Duration::from_millis(wait));
@@ -263,7 +265,7 @@ impl Player {
 
     /// Applies one command, deferring `Seek` into `pending_seek` so rapid scrub drags coalesce
     /// into a single decode at the latest playhead position.
-    fn apply_non_seek(
+    fn apply(
         &mut self,
         command: PlaybackCommand,
         reader: &mut ClipPlayerReader,
@@ -333,56 +335,56 @@ impl Player {
     }
 }
 
+/// Drains every queued command, deferring seeks so rapid scrub drags decode only the latest
+/// frame. Returns whether the channel closed (or `Stop` arrived) and the latest seek target.
+fn drain_commands(
+    player: &mut Player,
+    reader: &mut ClipPlayerReader,
+    audio: &mut Option<WasapiAudioOut>,
+    tx: &UnboundedSender<PlaybackUpdate>,
+    rx: &Receiver<PlaybackCommand>,
+) -> (bool, Option<u64>) {
+    let mut pending_seek = None;
+    loop {
+        match rx.try_recv() {
+            Ok(cmd) if !player.apply(cmd, reader, audio, tx, &mut pending_seek) => return (true, pending_seek),
+            Ok(_) => {}
+            Err(TryRecvError::Disconnected) => return (true, pending_seek),
+            Err(TryRecvError::Empty) => return (false, pending_seek),
+        }
+    }
+}
+
 fn run_player(
-    path: PathBuf,
-    rx: Receiver<PlaybackCommand>,
-    tx: UnboundedSender<PlaybackUpdate>,
-    stop: Arc<AtomicBool>,
+    path: &Path,
+    rx: &Receiver<PlaybackCommand>,
+    tx: &UnboundedSender<PlaybackUpdate>,
+    stop: &AtomicBool,
 ) {
-    let mut reader = match ClipPlayerReader::open(&path) {
+    let mut reader = match ClipPlayerReader::open(path) {
         Ok(reader) => reader,
         Err(e) => {
             let _ = tx.unbounded_send(PlaybackUpdate::Failed(e.into()));
             return;
         }
     };
-    let mut audio = reader
-        .has_audio()
-        .then(|| WasapiAudioOut::new().ok())
-        .flatten();
+    let mut audio = reader.has_audio().then(|| WasapiAudioOut::new().ok()).flatten();
     let mut player = Player::new(reader.duration_ms());
-    if let Err(e) = player.seek(&mut reader, &mut audio, 0, &tx) {
+    if let Err(e) = player.seek(&mut reader, &mut audio, 0, tx) {
         let _ = tx.unbounded_send(PlaybackUpdate::Failed(e.into()));
     }
 
     while !stop.load(Ordering::Relaxed) {
-        // Drain all queued commands before seeking so rapid scrub drags decode only the latest frame.
-        let mut pending_seek = None;
-        let mut exit = false;
-        loop {
-            match rx.try_recv() {
-                Ok(cmd) => {
-                    if !player.apply_non_seek(cmd, &mut reader, &mut audio, &tx, &mut pending_seek) {
-                        exit = true;
-                        break;
-                    }
-                }
-                Err(TryRecvError::Disconnected) => {
-                    exit = true;
-                    break;
-                }
-                Err(TryRecvError::Empty) => break,
-            }
-        }
+        let (exit, mut pending_seek) = drain_commands(&mut player, &mut reader, &mut audio, tx, rx);
         if exit {
             break;
         }
-        if let Some(target) = pending_seek {
-            player.flush_seek(target, &mut reader, &mut audio, &tx);
+        if let Some(target) = pending_seek.take() {
+            player.flush_seek(target, &mut reader, &mut audio, tx);
             continue;
         }
         if player.playing {
-            if let Err(e) = player.advance(&mut reader, &mut audio, &tx) {
+            if let Err(e) = player.advance(&mut reader, &mut audio, tx) {
                 let _ = tx.unbounded_send(PlaybackUpdate::Failed(e.into()));
                 player.pause(&mut audio);
             }
@@ -390,11 +392,11 @@ fn run_player(
         }
         match rx.recv_timeout(Duration::from_millis(30)) {
             Ok(cmd) => {
-                if !player.apply_non_seek(cmd, &mut reader, &mut audio, &tx, &mut pending_seek) {
+                if !player.apply(cmd, &mut reader, &mut audio, tx, &mut pending_seek) {
                     break;
                 }
                 if let Some(target) = pending_seek {
-                    player.flush_seek(target, &mut reader, &mut audio, &tx);
+                    player.flush_seek(target, &mut reader, &mut audio, tx);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -418,50 +420,23 @@ struct ExportState {
     progress: f32,
 }
 
-struct Loaded {
-    meta: TimelineMeta,
-    filmstrip: Vec<Arc<RenderImage>>,
-    scrub: ScrubPreview,
-}
-
 /// Pre-converted scrub frames: dragging a handle is an O(1) nearest-frame lookup and an `Arc`
-/// clone, with no decode, no BGRA→RGBA conversion and no allocation on the UI thread.
-struct ScrubPreview {
-    times_ms: Vec<u64>,
-    images: Vec<Arc<RenderImage>>,
-    duration_ms: u64,
-}
+/// clone, with no decode, no BGRA→RGBA conversion and no allocation on the UI thread. Frames are
+/// appended in presentation order while the background pass streams them in.
+type ScrubFrames = Timeline<Arc<RenderImage>>;
 
-impl ScrubPreview {
-    fn empty() -> Self {
-        Self { times_ms: Vec::new(), images: Vec::new(), duration_ms: 0 }
-    }
-
-    fn from_cache(cache: &ScrubFrameCache) -> Self {
-        let mut times_ms = Vec::with_capacity(cache.len());
-        let mut images = Vec::with_capacity(cache.len());
-        for i in 0..cache.len() {
-            let (Some(time), Some(frame)) = (cache.time_ms(i), cache.frame(i)) else {
-                continue;
-            };
-            let Some(image) = bgra_to_render_image(frame.width, frame.height, frame.bgra.clone())
-            else {
-                continue;
-            };
-            times_ms.push(time);
-            images.push(image);
-        }
-        Self { times_ms, images, duration_ms: cache.duration_ms() }
-    }
-
-    fn lookup(&self, ms: u64) -> Option<Arc<RenderImage>> {
-        let i = nearest_index(&self.times_ms, self.duration_ms, ms)?;
-        self.images.get(i).cloned()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.images.is_empty()
-    }
+/// Nearest cached frame for `ms`, or `None` when the nearest cached frame is still too far away
+/// (the pass has not reached that part of the clip yet), so the caller can fall back to an exact
+/// decoder seek instead of showing a stale frame.
+fn scrub_lookup(scrub: &ScrubFrames, ms: u64) -> Option<Arc<RenderImage>> {
+    let i = scrub.nearest_index(ms)?;
+    let time = scrub.time(i)?;
+    let step = if scrub.len() >= 2 {
+        scrub.duration_ms() / scrub.len() as u64
+    } else {
+        scrub.duration_ms()
+    };
+    (time.abs_diff(ms) <= step.max(120)).then(|| scrub.get(i).cloned()).flatten()
 }
 
 pub struct TrimmerView {
@@ -471,13 +446,10 @@ pub struct TrimmerView {
     path: PathBuf,
     meta: Option<TimelineMeta>,
     filmstrip: Vec<Arc<RenderImage>>,
-    scrub: Option<ScrubPreview>,
+    scrub: ScrubFrames,
     error: Option<SharedString>,
     preview: Option<Arc<RenderImage>>,
     pending_frame: Option<(Arc<RenderImage>, u64)>,
-    duration_ms: u64,
-    fps: f32,
-    has_audio: bool,
     in_ms: u64,
     out_ms: u64,
     playhead_ms: u64,
@@ -485,6 +457,7 @@ pub struct TrimmerView {
     muted: bool,
     commands: Option<Sender<PlaybackCommand>>,
     stop: Arc<AtomicBool>,
+    preview_stop: Arc<AtomicBool>,
     player_thread: Option<std::thread::JoinHandle<()>>,
     export: Option<ExportState>,
     drag: Option<DragTarget>,
@@ -501,13 +474,10 @@ impl TrimmerView {
             path,
             meta: None,
             filmstrip: Vec::new(),
-            scrub: None,
+            scrub: ScrubFrames::new(0),
             error: None,
             preview: None,
             pending_frame: None,
-            duration_ms: 0,
-            fps: 30.0,
-            has_audio: false,
             in_ms: 0,
             out_ms: 0,
             playhead_ms: 0,
@@ -515,10 +485,11 @@ impl TrimmerView {
             muted: false,
             commands: None,
             stop: Arc::new(AtomicBool::new(true)),
+            preview_stop: Arc::new(AtomicBool::new(false)),
             player_thread: None,
             export: None,
             drag: None,
-            track_bounds: Default::default(),
+            track_bounds: Rc::default(),
         };
         this.start_loading(cx);
         this.start_player(cx);
@@ -534,7 +505,7 @@ impl TrimmerView {
             let stop = stop.clone();
             std::thread::Builder::new()
                 .name("clip-trim-player".into())
-                .spawn(move || run_player(path, command_rx, update_tx, stop))
+                .spawn(move || run_player(&path, &command_rx, &update_tx, &stop))
                 .ok()
         };
         self.stop = stop;
@@ -560,31 +531,98 @@ impl TrimmerView {
 
     fn start_loading(&mut self, cx: &mut Context<Self>) {
         let path = self.path.clone();
-        spawn_bg(cx, move || load(&path), |this, loaded, cx| {
-            this.apply_loaded(loaded, cx);
-        });
+        let stop = self.preview_stop.clone();
+        let (tx, mut rx) = unbounded::<PreviewUpdate>();
+
+        cx.spawn(async move |this, cx| {
+            while let Some(update) = rx.next().await {
+                if this
+                    .update(cx, |this, cx| this.on_preview_update(update, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        std::thread::Builder::new()
+            .name("clip-trim-previews".into())
+            .spawn(move || {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let meta = match probe_timeline(&path, 0) {
+                    Ok(meta) => meta,
+                    Err(e) => {
+                        let _ = tx.unbounded_send(PreviewUpdate::Failed(e.into()));
+                        return;
+                    }
+                };
+                if tx.unbounded_send(PreviewUpdate::Meta(meta)).is_err() {
+                    return;
+                }
+                // Decode front to back once, publishing batches so dragging works while the
+                // rest of the clip is still decoding.
+                let spec = PreviewSpec::scrub(SCRUB_FRAMES, SCRUB_WIDTH)
+                    .with_filmstrip(FILMSTRIP_FRAMES, FILMSTRIP_WIDTH);
+                let result = stream_previews(&path, spec, |batch| {
+                        if stop.load(Ordering::Relaxed) {
+                            return false;
+                        }
+                        let images: Vec<_> = batch
+                            .into_iter()
+                            .filter_map(|f| {
+                                bgra_to_render_image(f.width, f.height, f.bgra)
+                                    .map(|image| (f.pts_ms, image))
+                            })
+                            .collect();
+                        if images.is_empty() {
+                            return true;
+                        }
+                        tx.unbounded_send(PreviewUpdate::ScrubBatch(images)).is_ok()
+                    },
+                );
+                match result {
+                    Ok(streamed) => {
+                        let filmstrip = streamed
+                            .filmstrip
+                            .into_iter()
+                            .filter_map(|f| bgra_to_render_image(f.width, f.height, f.bgra))
+                            .collect();
+                        let _ = tx.unbounded_send(PreviewUpdate::Filmstrip(filmstrip));
+                        let _ = tx.unbounded_send(PreviewUpdate::Done);
+                    }
+                    Err(e) => {
+                        let _ = tx.unbounded_send(PreviewUpdate::Failed(e.into()));
+                    }
+                }
+            })
+            .ok();
     }
 
-    fn apply_loaded(&mut self, loaded: Result<Loaded, String>, cx: &mut Context<Self>) {
-        match loaded {
-            Ok(loaded) => {
-                let meta = loaded.meta;
-                self.duration_ms = meta.duration_ms;
-                self.fps = if meta.fps.is_finite() && meta.fps > 0.0 {
-                    meta.fps
-                } else {
-                    30.0
-                };
-                self.has_audio = meta.has_audio;
+    fn on_preview_update(&mut self, update: PreviewUpdate, cx: &mut Context<Self>) {
+        match update {
+            PreviewUpdate::Meta(meta) => {
                 self.in_ms = 0;
                 self.out_ms = meta.duration_ms;
                 self.playhead_ms = self.playhead_ms.min(meta.duration_ms);
-                self.filmstrip = loaded.filmstrip;
-                self.scrub = Some(loaded.scrub);
+                self.scrub.set_duration(meta.duration_ms);
                 self.meta = Some(meta);
                 self.send(PlaybackCommand::SetRange(self.in_ms, self.out_ms));
             }
-            Err(e) => self.error = Some(e.into()),
+            PreviewUpdate::ScrubBatch(batch) => {
+                for (time_ms, image) in batch {
+                    self.scrub.push(time_ms, image);
+                }
+            }
+            PreviewUpdate::Filmstrip(filmstrip) => self.filmstrip = filmstrip,
+            PreviewUpdate::Done => {}
+            PreviewUpdate::Failed(e) => {
+                if self.error.is_none() {
+                    self.error = Some(e);
+                }
+            }
         }
         cx.notify();
     }
@@ -601,8 +639,20 @@ impl TrimmerView {
         self.export.is_some()
     }
 
+    fn duration_ms(&self) -> u64 {
+        self.meta.as_ref().map_or(0, |m| m.duration_ms)
+    }
+
+    fn fps(&self) -> f32 {
+        self.meta.as_ref().map_or(30.0, |m| if m.fps.is_finite() && m.fps > 0.0 { m.fps } else { 30.0 })
+    }
+
+    fn has_audio(&self) -> bool {
+        self.meta.as_ref().is_some_and(|m| m.has_audio)
+    }
+
     fn clip_duration(&self) -> u64 {
-        self.duration_ms.max(1)
+        self.duration_ms().max(1)
     }
 
     fn set_playing(&mut self, playing: bool, cx: &mut Context<Self>) {
@@ -628,18 +678,18 @@ impl TrimmerView {
         if self.meta.is_none() || self.busy() {
             return;
         }
-        let step = (1000.0 / self.fps.max(1.0)).round().max(1.0) as u64;
+        let step = (1000.0 / self.fps().max(1.0)).round().max(1.0) as u64;
         let target = if delta < 0 {
             self.playhead_ms.saturating_sub(step)
         } else {
-            (self.playhead_ms + step).min(self.duration_ms)
+            (self.playhead_ms + step).min(self.duration_ms())
         };
         self.set_playing(false, cx);
         self.seek_to(target, cx);
     }
 
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
-        if !self.has_audio {
+        if !self.has_audio() {
             return;
         }
         self.muted = !self.muted;
@@ -650,8 +700,7 @@ impl TrimmerView {
     /// Shows the nearest cached preview frame instantly, without touching the decoder.
     /// Returns false when no cache is ready yet, so the caller can fall back to a decode.
     fn show_scrub(&mut self, ms: u64) -> bool {
-        let Some(scrub) = self.scrub.as_ref().filter(|s| !s.is_empty()) else { return false };
-        match scrub.lookup(ms) {
+        match scrub_lookup(&self.scrub, ms) {
             Some(image) => {
                 self.preview = Some(image);
                 true
@@ -668,7 +717,7 @@ impl TrimmerView {
         }
         self.in_ms = ms
             .min(self.out_ms.saturating_sub(MIN_GAP_MS))
-            .min(self.duration_ms);
+            .min(self.duration_ms());
         self.playhead_ms = self.in_ms;
         self.send(PlaybackCommand::SetRange(self.in_ms, self.out_ms));
         if !self.show_scrub(self.in_ms) {
@@ -687,8 +736,8 @@ impl TrimmerView {
         if self.meta.is_none() {
             return;
         }
-        let floor = (self.in_ms + MIN_GAP_MS).min(self.duration_ms);
-        self.out_ms = ms.max(floor).min(self.duration_ms);
+        let floor = (self.in_ms + MIN_GAP_MS).min(self.duration_ms());
+        self.out_ms = ms.max(floor).min(self.duration_ms());
         self.playhead_ms = self.out_ms;
         self.send(PlaybackCommand::SetRange(self.in_ms, self.out_ms));
         if !self.show_scrub(self.out_ms) {
@@ -704,7 +753,7 @@ impl TrimmerView {
 
     /// Live playhead drag: paint the cached frame, decode only on release.
     fn drag_playhead(&mut self, ms: u64, cx: &mut Context<Self>) {
-        self.playhead_ms = ms.min(self.duration_ms);
+        self.playhead_ms = ms.min(self.duration_ms());
         if !self.show_scrub(self.playhead_ms) {
             self.send(PlaybackCommand::Seek(self.playhead_ms));
         }
@@ -712,7 +761,7 @@ impl TrimmerView {
     }
 
     fn seek_to(&mut self, ms: u64, cx: &mut Context<Self>) {
-        self.playhead_ms = ms.min(self.duration_ms);
+        self.playhead_ms = ms.min(self.duration_ms());
         self.send(PlaybackCommand::Seek(self.playhead_ms));
         cx.notify();
     }
@@ -809,11 +858,11 @@ impl TrimmerView {
                 if let Some(thread) = thread {
                     let _ = thread.join();
                 }
-                core.trim_clip(path, start, end, replace, move |progress| {
+                core.trim_clip(&path, start, end, replace, move |progress| {
                     let _ = progress_tx.unbounded_send(progress);
                 })
             },
-            |this, result, cx| this.finish_export(result, cx),
+            TrimmerView::finish_export,
         );
     }
 
@@ -835,6 +884,7 @@ impl TrimmerView {
 
     pub fn shutdown(&mut self) -> Vec<Arc<RenderImage>> {
         self.stop.store(true, Ordering::Relaxed);
+        self.preview_stop.store(true, Ordering::Relaxed);
         self.send(PlaybackCommand::Stop);
         if let Some(thread) = self.player_thread.take() {
             let _ = thread.join();
@@ -843,12 +893,10 @@ impl TrimmerView {
         images.extend(self.preview.take());
         images.extend(self.pending_frame.take().map(|(img, _)| img));
         images.append(&mut self.filmstrip);
-        if let Some(scrub) = self.scrub.take() {
-            // The preview may already be one of the cached frames; hand each image over once.
-            for image in scrub.images {
-                if !images.iter().any(|i| Arc::ptr_eq(i, &image)) {
-                    images.push(image);
-                }
+        // The preview may already be one of the cached frames; hand each image over once.
+        for image in std::mem::replace(&mut self.scrub, ScrubFrames::new(0)).into_items() {
+            if !images.iter().any(|i| Arc::ptr_eq(i, &image)) {
+                images.push(image);
             }
         }
         images
@@ -1122,8 +1170,8 @@ impl TrimmerView {
         let overlays = div()
             .absolute()
             .inset_0()
-            .child(div().absolute().top_0().bottom_0().left_0().w(relative(in_f)).bg(rgba(0x09090BD0)))
-            .child(div().absolute().top_0().bottom_0().right_0().w(relative((1.0 - out_f).max(0.0))).bg(rgba(0x09090BD0)))
+            .child(div().absolute().top_0().bottom_0().left_0().w(relative(in_f)).bg(rgba(TRACK_DIM)))
+            .child(div().absolute().top_0().bottom_0().right_0().w(relative((1.0 - out_f).max(0.0))).bg(rgba(TRACK_DIM)))
             .child(
                 div()
                     .absolute()
@@ -1151,22 +1199,15 @@ impl TrimmerView {
             .rounded(px(RADIUS))
             .border_1()
             .border_color(rgba(BORDER))
-            .when(can_drag, |el| el.cursor_pointer())
+            .when(can_drag, gpui::Styled::cursor_pointer)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| this.on_track_down(event, cx)),
             )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                this.on_track_move(event, cx)
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| this.on_track_up(cx)),
-            )
             .child(
                 canvas(
                     move |track_bounds, _, _| *bounds.borrow_mut() = Some(track_bounds),
-                    |_, _, _, _| {},
+                    |_, (), _, _| {},
                 )
                 .absolute()
                 .inset_0(),
@@ -1202,7 +1243,7 @@ impl Render for TrimmerView {
                 if let Some(previous) = self.preview.replace(image) {
                     let _ = window.drop_image(previous);
                 }
-                if self.drag != Some(DragTarget::Playhead) {
+                if self.playing {
                     self.playhead_ms = pts_ms;
                 }
             }
@@ -1215,6 +1256,17 @@ impl Render for TrimmerView {
             .size_full()
             .bg(rgb(BG))
             .track_focus(&self.focus)
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.on_track_move(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| this.on_track_up(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| this.on_track_up(cx)),
+            )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if this.on_key(event, cx) {
                     cx.stop_propagation();
@@ -1231,48 +1283,21 @@ impl Render for TrimmerView {
 impl Drop for TrimmerView {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.preview_stop.store(true, Ordering::Relaxed);
         self.send(PlaybackCommand::Stop);
     }
 }
 
 // ---- helpers ------------------------------------------------------------------------------
 
-/// Probes timeline metadata and decodes the filmstrip plus the scrub cache concurrently on two
-/// worker threads. Both preview sets come from one decode pass (`extract_previews`).
-fn load(path: &Path) -> Result<Loaded, String> {
-    std::thread::scope(|scope| {
-        let preview_job = scope.spawn(|| {
-            match extract_previews(
-                path,
-                FILMSTRIP_FRAMES,
-                FILMSTRIP_WIDTH,
-                SCRUB_FRAMES,
-                SCRUB_WIDTH,
-            ) {
-                Ok(previews) => {
-                    let filmstrip = previews
-                        .filmstrip
-                        .into_iter()
-                        .filter_map(|f| bgra_to_render_image(f.width, f.height, f.bgra))
-                        .collect();
-                    (filmstrip, ScrubPreview::from_cache(&previews.scrub))
-                }
-                Err(_) => (Vec::new(), ScrubPreview::empty()),
-            }
-        });
-        let meta = probe_timeline(path, 0)?;
-        let (filmstrip, scrub) = preview_job.join().unwrap_or_else(|_| (Vec::new(), ScrubPreview::empty()));
-        Ok(Loaded { meta, filmstrip, scrub })
-    })
-}
-
 fn meta_line(meta: Option<&TimelineMeta>) -> SharedString {
+    use std::fmt::Write as _;
     let Some(meta) = meta else {
         return "Reading clip…".into();
     };
     let mut out = format!("{}×{}", meta.width, meta.height);
     if meta.fps.is_finite() && meta.fps > 0.0 {
-        out.push_str(&format!(" · {:.0} fps", meta.fps.round()));
+        let _ = write!(out, " · {:.0} fps", meta.fps.round());
     }
     out.push_str(" · ");
     out.push_str(&fmt_time(meta.duration_ms));
@@ -1293,7 +1318,7 @@ fn fmt_time(ms: u64) -> String {
 fn arrow_back_icon(color: Rgba) -> AnyElement {
     canvas(
         |_, _, _| (),
-        move |bounds, _, window, _| {
+        move |bounds, (), window, _| {
             let scale = f32::from(bounds.size.width).min(f32::from(bounds.size.height)) / ICON_UNITS;
             let at = |x: f32, y: f32| Point {
                 x: bounds.origin.x + px(x * scale),
@@ -1329,7 +1354,7 @@ fn stamp(fraction: f32, value: String, align_end: bool) -> AnyElement {
         .when(align_end, |el| el.ml(px(-56.0)))
         .w(px(56.0))
         .flex()
-        .when(align_end, |el| el.justify_end())
+        .when(align_end, gpui::Styled::justify_end)
         .text_size(px(FS_CAP))
         .text_color(rgb(MUTED))
         .font(tabular_font())
@@ -1346,7 +1371,7 @@ fn film_cell(image: Arc<RenderImage>) -> AnyElement {
         .child(
             canvas(
                 |_, _, _| (),
-                move |bounds, _, window, _| {
+                move |bounds, (), window, _| {
                     window
                         .paint_image(bounds, NO_CORNERS, image.clone(), 0, false)
                         .ok();
@@ -1370,7 +1395,7 @@ fn handle(id: &'static str, can_drag: bool, fraction: f32) -> AnyElement {
         .flex()
         .flex_col()
         .items_center()
-        .when(can_drag, |el| el.cursor_pointer())
+        .when(can_drag, gpui::Styled::cursor_pointer)
         .child(div().w(px(2.0)).flex_1().bg(rgb(ACCENT)))
         .child(div().w(px(HANDLE_WIDTH)).h(px(8.0)).rounded(px(2.0)).bg(rgb(ACCENT)))
         .into_any_element()
@@ -1388,7 +1413,7 @@ fn playhead(can_drag: bool, fraction: f32) -> AnyElement {
         .flex()
         .flex_col()
         .items_center()
-        .when(can_drag, |el| el.cursor_pointer())
+        .when(can_drag, gpui::Styled::cursor_pointer)
         .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(DANGER)))
         .child(div().w(px(1.0)).flex_1().bg(rgb(DANGER)))
         .into_any_element()

@@ -47,7 +47,7 @@ pub struct Encoder {
     /// avoids allocating (and zero-filling) a multi-megabyte buffer for every frame.
     out_sample: Option<IMFSample>,
     out_size: u32,
-    is_hevc: bool,
+    codec: VideoCodec,
     pub name: String,
 }
 
@@ -90,7 +90,9 @@ impl Encoder {
             let mut token = 0u32;
             let mut mgr = None;
             MFCreateDXGIDeviceManager(&mut token, &mut mgr)?;
-            let mgr = mgr.unwrap();
+            let Some(mgr) = mgr else {
+                bail!("MFCreateDXGIDeviceManager returned no device manager");
+            };
             mgr.ResetDevice(device, token)?;
             mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)?;
 
@@ -158,14 +160,18 @@ impl Encoder {
                 provides_samples: provides,
                 out_sample: None,
                 out_size: info.cbSize.max(4 * 1024 * 1024),
-                is_hevc,
+                codec: active_codec,
                 name,
             })
         }
     }
 
+    fn is_hevc(&self) -> bool {
+        self.codec == VideoCodec::Hevc
+    }
+
     pub fn codec_label(&self) -> &'static str {
-        if self.is_hevc { "HEVC" } else { "H.264" }
+        if self.is_hevc() { "HEVC" } else { "H.264" }
     }
 
     /// Drains pending encoder events without blocking.
@@ -256,7 +262,7 @@ impl Encoder {
             // first VCL NAL), so no temporary NAL lists are allocated.
             self.seq_scratch.clear();
             let key = if is_annex_b(&data) {
-                scan_frame(&data, self.is_hevc, &mut self.seq_scratch)
+                scan_frame(&data, self.is_hevc(), &mut self.seq_scratch)
             } else {
                 clean
             };
@@ -373,7 +379,9 @@ unsafe fn find_encoder(luid: LUID, codec: VideoCodec) -> Result<(IMFTransform, S
     let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
     let mut attrs = None;
     MFCreateAttributes(&mut attrs, 1)?;
-    let attrs = attrs.unwrap();
+    let Some(attrs) = attrs else {
+        bail!("MFTEnum2 attribute store was not created");
+    };
     // Only enumerate encoders on the capturing GPU (matters on dual-GPU laptops).
     let luid_bytes = std::slice::from_raw_parts(&luid as *const LUID as *const u8, std::mem::size_of::<LUID>());
     attrs.SetBlob(&MFT_ENUM_ADAPTER_LUID, luid_bytes)?;
@@ -493,12 +501,6 @@ fn is_vcl(t: u8, is_hevc: bool) -> bool {
     }
 }
 
-/// Contains an IDR picture; stops scanning at the first VCL NAL.
-#[allow(dead_code)] // full-frame check kept for tests/debugging; `scan_frame` is the hot path
-fn is_keyframe(d: &[u8], is_hevc: bool) -> bool {
-    Nals::new(d).any(|n| is_idr(nal_type(n, is_hevc), is_hevc))
-}
-
 /// Scans one Annex-B frame in a single pass: returns whether it holds an IDR picture and appends the
 /// parameter sets (H.264: SPS/PPS; HEVC: VPS/SPS/PPS) to `ps`, start-code prefixed. Stops at the
 /// first VCL NAL, as nothing after the first slice can be a parameter set.
@@ -567,7 +569,6 @@ mod tests {
         let mut ps = Vec::new();
         assert!(scan_frame(&f, false, &mut ps));
         assert_eq!(ps, [0, 0, 0, 1, 0x67, 0x11, 0, 0, 0, 1, 0x68, 0x22]);
-        assert!(is_keyframe(&f, false));
 
         let p = [0, 0, 0, 1, 0x41, 0x99]; // non-IDR slice
         let mut ps = Vec::new();
@@ -588,7 +589,6 @@ mod tests {
             0, 0, 0, 1, 0x42, 0x01,
             0, 0, 0, 1, 0x44, 0x01,
         ]);
-        assert!(is_keyframe(&f, true));
 
         let mut ps = Vec::new();
         assert!(!scan_frame(&[0, 0, 1, 0x02, 0x01], true, &mut ps)); // TRAIL_R (1): not a keyframe

@@ -22,8 +22,9 @@ use gpui::{
 pub use clip::ui_kit::theme::fmt_secs;
 
 use crate::theme::{
-    self, ACCENT, BG, BORDER, CONTROL, CONTROL_HOVER, DANGER, DANGER_HOVER, FS_CAP, FS_MD, FS_SM,
-    MUTED, RADIUS, SELECTION, SURFACE, TEXT,
+    self, ACCENT, ACCENT_HOVER, BG, BORDER, CONTROL, CONTROL_HOVER, DANGER, DANGER_HOVER,
+    DANGER_SOLID_HOVER, FOCUS_BORDER, FS_CAP, FS_MD, FS_SM, MUTED, ON_DANGER, POPOVER, RADIUS,
+    SELECTION, SURFACE, TEXT,
 };
 
 // ---- shared layout metrics ----------------------------------------------------------------
@@ -88,69 +89,58 @@ fn mix(from: u32, to: u32, t: f32) -> Rgba {
 
 // ---- shared card & page chrome ------------------------------------------------------------
 
-pub fn card() -> Div {
+fn card_shell() -> Div {
     div()
-        .flex()
-        .items_center()
-        .gap(px(10.0))
         .min_h(px(CARD_MIN_HEIGHT))
         .px(px(10.0))
-        .py(px(6.0))
         .rounded(px(RADIUS))
         .bg(rgb(SURFACE))
         .border_1()
         .border_color(rgba(BORDER))
+}
+
+pub fn card() -> Div {
+    card_shell().flex().items_center().gap(px(10.0)).py(px(6.0))
 }
 
 pub fn card_stack() -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .min_h(px(CARD_MIN_HEIGHT))
-        .px(px(10.0))
-        .py(px(8.0))
-        .rounded(px(RADIUS))
-        .bg(rgb(SURFACE))
-        .border_1()
-        .border_color(rgba(BORDER))
+    card_shell().flex().flex_col().gap(px(4.0)).py(px(8.0))
 }
 
+/// Primary header of a settings/cloud card: white `FS_MD` medium title in a fixed label column,
+/// so every card's leading text lines up whatever the control beside it is.
 pub fn card_label(text: &'static str, width: f32) -> Div {
     div()
         .w(px(width))
         .flex_shrink_0()
         .whitespace_nowrap()
+        .text_size(px(FS_MD))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(TEXT))
+        .child(text)
+}
+
+/// Muted one-line subtitle under a [`card_label`]; wraps inside the label column.
+pub fn card_subtitle(text: &'static str) -> Div {
+    div()
+        .flex_shrink_0()
+        .line_height(relative(1.25))
         .text_size(px(FS_SM))
         .text_color(rgb(MUTED))
         .child(text)
 }
 
 pub fn flex_row_end() -> Div {
-    div()
-        .flex()
-        .flex_1()
-        .min_w(px(0.0))
-        .items_center()
-        .justify_end()
-        .gap_2()
+    div().flex().flex_1().min_w(px(0.0)).items_center().justify_end().gap_2()
 }
 
 pub fn inner_row() -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .w_full()
-        .gap_2()
+    div().flex().items_center().justify_between().w_full().gap_2()
 }
 
 /// Label on the left, control flush right.
 pub fn card_row(label: impl IntoElement, control: impl IntoElement) -> AnyElement {
-    card()
-        .child(label)
-        .child(flex_row_end().child(control))
-        .into_any_element()
+    card().child(label).child(flex_row_end().child(control)).into_any_element()
 }
 
 /// Scrollable page wrapper with a measured natural-height inner column (for window height fitting).
@@ -175,13 +165,7 @@ pub fn measured_page(
                 .flex_col()
                 .flex_shrink_0()
                 .gap(px(CARD_GAP))
-                .children(error.map(|err| {
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(FS_SM))
-                        .text_color(rgb(DANGER))
-                        .child(err)
-                }))
+                .children(error.is_some().then(|| error_text(error)))
                 .child(body)
                 .child(measure_height(measured)),
         )
@@ -207,7 +191,7 @@ pub fn fitted_image(image: Arc<RenderImage>, corners: Corners<Pixels>, cover: bo
     };
     canvas(
         |_, _, _| (),
-        move |bounds, _, window, _| {
+        move |bounds, (), window, _| {
             let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
             let wider = width / height.max(1.0) > aspect;
             let (fit_w, fit_h) = if wider == cover {
@@ -220,14 +204,9 @@ pub fn fitted_image(image: Arc<RenderImage>, corners: Corners<Pixels>, cover: bo
                     x: bounds.origin.x + px((width - fit_w) / 2.0),
                     y: bounds.origin.y + px((height - fit_h) / 2.0),
                 },
-                size: Size {
-                    width: px(fit_w),
-                    height: px(fit_h),
-                },
+                size: Size { width: px(fit_w), height: px(fit_h) },
             };
-            window
-                .paint_image(target, corners, image.clone(), 0, false)
-                .ok();
+            window.paint_image(target, corners, image.clone(), 0, false).ok();
         },
     )
     .absolute()
@@ -246,6 +225,29 @@ pub enum ButtonVariant {
     DangerSolid,
 }
 
+impl ButtonVariant {
+    /// Fill, border and text colour of the resting state.
+    fn surface(self, el: Stateful<Div>) -> Stateful<Div> {
+        match self {
+            Self::Primary => el.bg(rgb(ACCENT)).text_color(rgb(BG)),
+            Self::Secondary => el.bg(rgb(CONTROL)).border_1().border_color(rgba(BORDER)).text_color(rgb(TEXT)),
+            Self::Ghost => el.text_color(rgb(MUTED)),
+            Self::Danger => el.text_color(rgb(DANGER)),
+            Self::DangerSolid => el.bg(rgb(DANGER)).text_color(rgb(ON_DANGER)),
+        }
+    }
+
+    /// Background flashed under the cursor.
+    fn hover_tint(self) -> Rgba {
+        match self {
+            Self::Primary => rgb(ACCENT_HOVER),
+            Self::Secondary | Self::Ghost => rgb(CONTROL_HOVER),
+            Self::Danger => rgba(DANGER_HOVER),
+            Self::DangerSolid => rgb(DANGER_SOLID_HOVER),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ButtonSize {
     /// 30px: page-level actions.
@@ -261,10 +263,10 @@ pub enum ButtonSize {
 impl ButtonSize {
     fn metrics(self) -> (f32, f32, f32) {
         match self {
-            ButtonSize::Regular => (30.0, 12.0, FS_MD),
-            ButtonSize::Toolbar => (22.0, 9.0, FS_SM),
-            ButtonSize::Modal => (32.0, 14.0, FS_MD),
-            ButtonSize::Xs => (24.0, 10.0, FS_SM),
+            Self::Regular => (30.0, 12.0, FS_MD),
+            Self::Toolbar => (22.0, 9.0, FS_SM),
+            Self::Modal => (32.0, 14.0, FS_MD),
+            Self::Xs => (24.0, 10.0, FS_SM),
         }
     }
 }
@@ -277,47 +279,66 @@ pub fn button(
     disabled: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let (h, pad_x, font) = size.metrics();
-    let mut el = div()
+    let (height, pad_x, font) = size.metrics();
+    let el = div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .h(px(h))
+        .h(px(height))
         .px(px(pad_x))
         .rounded(px(RADIUS))
         .text_size(px(font))
         .font_weight(FontWeight::MEDIUM)
         .child(label.into());
-
-    el = match variant {
-        ButtonVariant::Primary => el.bg(rgb(ACCENT)).text_color(rgb(BG)),
-        ButtonVariant::Secondary => el
-            .bg(rgb(CONTROL))
-            .border_1()
-            .border_color(rgba(BORDER))
-            .text_color(rgb(TEXT)),
-        ButtonVariant::Ghost => el.text_color(rgb(MUTED)),
-        ButtonVariant::Danger => el.text_color(rgb(DANGER)),
-        ButtonVariant::DangerSolid => el.bg(rgb(DANGER)).text_color(rgb(0xFFFFFF)),
-    };
-
+    let el = variant.surface(el);
     if disabled {
         return el.opacity(0.45).cursor_not_allowed().into_any_element();
     }
-
-    el = match variant {
-        ButtonVariant::Primary => el.hover(|s| s.bg(rgb(0xF6F6F8))),
-        ButtonVariant::Secondary | ButtonVariant::Ghost => el.hover(|s| s.bg(rgb(CONTROL_HOVER))),
-        ButtonVariant::Danger => el.hover(|s| s.bg(rgba(DANGER_HOVER))),
-        ButtonVariant::DangerSolid => el.hover(|s| s.bg(rgb(0xF25A5A))),
-    };
-
-    el.cursor_pointer().on_click(on_click).into_any_element()
+    let hover = variant.hover_tint();
+    el.hover(move |style| style.bg(hover)).cursor_pointer().on_click(on_click).into_any_element()
 }
 
 // ---- switches & checkboxes ----------------------------------------------------------------
+
+/// Value of a switch or checkbox, and whether it can be clicked: one enum, no invalid pairs.
+#[derive(Clone, Copy)]
+pub enum Check {
+    On,
+    Off,
+    DisabledOn,
+    DisabledOff,
+}
+
+impl Check {
+    /// An enabled control showing `on`.
+    #[must_use]
+    pub const fn enabled(on: bool) -> Self {
+        if on { Self::On } else { Self::Off }
+    }
+
+    /// The same value, unclickable when `disabled` is set.
+    #[must_use]
+    pub const fn with_disabled(self, disabled: bool) -> Self {
+        match (self, disabled) {
+            (Self::On | Self::DisabledOn, true) => Self::DisabledOn,
+            (Self::Off | Self::DisabledOff, true) => Self::DisabledOff,
+            (Self::On | Self::DisabledOn, false) => Self::On,
+            (Self::Off | Self::DisabledOff, false) => Self::Off,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_on(self) -> bool {
+        matches!(self, Self::On | Self::DisabledOn)
+    }
+
+    #[must_use]
+    pub const fn is_disabled(self) -> bool {
+        matches!(self, Self::DisabledOn | Self::DisabledOff)
+    }
+}
 
 thread_local! {
     /// Value every switch rendered the last time its id was painted.
@@ -325,6 +346,14 @@ thread_local! {
     /// A switch animates only when the value differs from the one it last rendered; a mount or
     /// tab switch paints the settled state instead of sliding every toggle into place.
     static LAST_VALUE: RefCell<HashMap<&'static str, bool>> = RefCell::new(HashMap::new());
+}
+
+/// Whether a switch should slide: the value changed since its last paint, and motion is allowed.
+fn should_animate(id: &'static str, on: bool) -> bool {
+    LAST_VALUE.with(|last| {
+        let changed = last.borrow_mut().insert(id, on).is_some_and(|before| before != on);
+        changed && !clip::ui_kit::theme::reduced_motion()
+    })
 }
 
 fn switch_track(width: f32, height: f32, thumb: f32, inset: f32, x: f32, blend: f32) -> Div {
@@ -349,45 +378,29 @@ fn switch_track(width: f32, height: f32, thumb: f32, inset: f32, x: f32, blend: 
 /// Animated switch: 40x22 (regular) or 34x18 (small, clips toolbar).
 pub fn toggle_switch(
     id: &'static str,
-    checked: bool,
+    check: Check,
     small: bool,
-    disabled: bool,
     on_toggle: impl Fn(bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let (width, height, thumb) = if small {
-        (34.0, 18.0, 14.0)
-    } else {
-        (40.0, 22.0, 18.0)
-    };
+    let (width, height, thumb) = if small { (34.0, 18.0, 14.0) } else { (40.0, 22.0, 18.0) };
     let inset = 2.0;
-    let off = inset;
-    let on = width - thumb - inset;
-
-    let animate = LAST_VALUE.with(|last| {
-        let mut last = last.borrow_mut();
-        let changed = last.get(id).is_some_and(|value| *value != checked);
-        last.insert(id, checked);
-        changed && !clip::ui_kit::theme::reduced_motion()
-    });
-
-    let track: AnyElement = if animate {
-        let (from, to) = if checked { (off, on) } else { (on, off) };
-        let suffix = if checked { "on" } else { "off" };
-        let anim_id = ElementId::Name(SharedString::from(format!("{id}:{suffix}")));
+    let (off, on) = (inset, width - thumb - inset);
+    // `delta` runs the track from its previous side (0.0) to the requested one (1.0).
+    let (from, to) = if check.is_on() { (off, on) } else { (on, off) };
+    let paint = move |delta: f32| {
+        let blend = if check.is_on() { delta } else { 1.0 - delta };
+        switch_track(width, height, thumb, inset, from + (to - from) * delta, blend)
+    };
+    let track: AnyElement = if should_animate(id, check.is_on()) {
+        let suffix = if check.is_on() { "on" } else { "off" };
+        let track_id = ElementId::Name(SharedString::from(format!("{id}:{suffix}")));
         div()
-            .with_animation(
-                anim_id,
-                Animation::new(Duration::from_millis(120)),
-                move |el, delta| {
-                    let x = from + (to - from) * delta;
-                    let blend = if checked { delta } else { 1.0 - delta };
-                    el.child(switch_track(width, height, thumb, inset, x, blend))
-                },
-            )
+            .with_animation(track_id, Animation::new(Duration::from_millis(120)), move |el, delta| {
+                el.child(paint(delta))
+            })
             .into_any_element()
     } else {
-        let (x, blend) = if checked { (on, 1.0) } else { (off, 0.0) };
-        switch_track(width, height, thumb, inset, x, blend).into_any_element()
+        paint(1.0).into_any_element()
     };
 
     div()
@@ -396,10 +409,10 @@ pub fn toggle_switch(
         .flex_shrink_0()
         .w(px(width))
         .h(px(height))
-        .when(disabled, |el| el.opacity(0.45).cursor_not_allowed())
-        .when(!disabled, |el| {
+        .when(check.is_disabled(), |el| el.opacity(0.45).cursor_not_allowed())
+        .when(!check.is_disabled(), |el| {
             el.cursor_pointer().on_click(move |_, window, cx| {
-                on_toggle(!checked, window, cx);
+                on_toggle(!check.is_on(), window, cx);
                 window.refresh();
             })
         })
@@ -410,9 +423,8 @@ pub fn toggle_switch(
 /// 16x16 checkbox with a checkmark plus a clickable label.
 pub fn checkbox(
     id: &'static str,
-    checked: bool,
+    check: Check,
     label: impl Into<SharedString>,
-    disabled: bool,
     on_toggle: impl Fn(bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let boxed = div()
@@ -424,7 +436,7 @@ pub fn checkbox(
         .rounded(px(3.0))
         .border_1()
         .border_color(rgba(BORDER))
-        .when(checked, |el| {
+        .when(check.is_on(), |el| {
             el.bg(rgb(ACCENT))
                 .text_color(rgb(BG))
                 .text_size(px(FS_CAP))
@@ -438,20 +450,15 @@ pub fn checkbox(
         .items_center()
         .gap_2()
         .flex_shrink_0()
-        .when(disabled, |el| el.opacity(0.45))
-        .when(!disabled, |el| {
+        .when(check.is_disabled(), |el| el.opacity(0.45))
+        .when(!check.is_disabled(), |el| {
             el.cursor_pointer().on_click(move |_, window, cx| {
-                on_toggle(!checked, window, cx);
+                on_toggle(!check.is_on(), window, cx);
                 window.refresh();
             })
         })
         .child(boxed)
-        .child(
-            div()
-                .text_size(px(FS_SM))
-                .text_color(rgb(TEXT))
-                .child(label.into()),
-        )
+        .child(div().text_size(px(FS_SM)).text_color(rgb(TEXT)).child(label.into()))
         .into_any_element()
 }
 
@@ -465,6 +472,28 @@ pub fn segmented_control(
     on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let on_select = Rc::new(on_select);
+    let segments = options.iter().enumerate().map(|(ix, &(key, label))| {
+        let selected = ix == active;
+        let on_select = on_select.clone();
+        div()
+            .id(ElementId::Name(SharedString::from(format!("{id}:{key}"))))
+            .flex()
+            .items_center()
+            .h_full()
+            .px_3()
+            .rounded(px(RADIUS))
+            .text_size(px(FS_SM))
+            .font_weight(FontWeight::MEDIUM)
+            .when(selected, |el| el.bg(rgb(CONTROL_HOVER)).text_color(rgb(TEXT)))
+            .when(!selected, |el| {
+                el.text_color(rgb(MUTED))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(CONTROL_HOVER)).text_color(rgb(TEXT)))
+                    .on_click(move |_, window, cx| on_select(ix, window, cx))
+            })
+            .child(label)
+    });
+
     div()
         .id(id)
         .flex()
@@ -475,29 +504,7 @@ pub fn segmented_control(
         .gap(px(2.0))
         .rounded(px(RADIUS))
         .bg(rgb(CONTROL))
-        .children(options.iter().enumerate().map(|(ix, &(key, label))| {
-            let selected = ix == active;
-            let on_select = on_select.clone();
-            div()
-                .id(ElementId::Name(SharedString::from(format!("{id}:{key}"))))
-                .flex()
-                .items_center()
-                .h_full()
-                .px_3()
-                .rounded(px(RADIUS))
-                .text_size(px(FS_SM))
-                .font_weight(FontWeight::MEDIUM)
-                .when(selected, |el| {
-                    el.bg(rgb(CONTROL_HOVER)).text_color(rgb(TEXT))
-                })
-                .when(!selected, |el| {
-                    el.text_color(rgb(MUTED))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(CONTROL_HOVER)).text_color(rgb(TEXT)))
-                        .on_click(move |_, window, cx| on_select(ix, window, cx))
-                })
-                .child(label)
-        }))
+        .children(segments)
         .into_any_element()
 }
 
@@ -515,39 +522,33 @@ pub fn slider(
     disabled: bool,
     on_change: impl Fn(f32, bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    const HIT_HEIGHT: f32 = 22.0;
-    const TRACK_HEIGHT: f32 = 5.0;
+    const HIT: f32 = 22.0;
     const THUMB: f32 = 14.0;
-    const INSET: f32 = THUMB / 2.0;
 
     let span = (max - min).abs().max(f32::EPSILON);
     let fraction = ((value - min) / span).clamp(0.0, 1.0);
-    let captured: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+    let track: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::default();
     let on_change = Rc::new(on_change);
-
     let emit = {
-        let captured = captured.clone();
+        let track = track.clone();
         let on_change = on_change.clone();
         move |position: Point<Pixels>, committed: bool, window: &mut Window, cx: &mut App| {
-            let Some(bounds) = *captured.borrow() else {
-                return;
-            };
-            let width = (f32::from(bounds.size.width) - 2.0 * INSET).max(1.0);
-            let rel = ((f32::from(position.x) - f32::from(bounds.origin.x) - INSET) / width)
+            let Some(bounds) = *track.borrow() else { return };
+            let width = (f32::from(bounds.size.width) - THUMB).max(1.0);
+            let rel = ((f32::from(position.x) - f32::from(bounds.origin.x) - THUMB / 2.0) / width)
                 .clamp(0.0, 1.0);
             on_change(min + rel * span, committed, window, cx);
         }
     };
 
-    let capture = captured.clone();
-    let el = div()
+    div()
         .id(id)
         .relative()
         .flex()
         .items_center()
         .flex_shrink_0()
         .w_full()
-        .h(px(HIT_HEIGHT))
+        .h(px(HIT))
         .when(disabled, |el| el.opacity(0.45).cursor_not_allowed())
         .when(!disabled, |el| {
             let (down, moved, up) = (emit.clone(), emit.clone(), emit.clone());
@@ -566,53 +567,48 @@ pub fn slider(
         })
         .child(
             canvas(
-                move |bounds, _, _| *capture.borrow_mut() = Some(bounds),
-                |_, _, _, _| {},
+                move |bounds, _, _| *track.borrow_mut() = Some(bounds),
+                |_, (), _, _| (),
             )
             .absolute()
             .inset_0(),
-        );
+        )
+        .child(slider_rail(fraction))
+        .into_any_element()
+}
 
-    let top = (HIT_HEIGHT - TRACK_HEIGHT) / 2.0;
-    el.child(
+/// 5px rail with its filled part and thumb; `fraction` runs `0.0..=1.0`.
+fn slider_rail(fraction: f32) -> Div {
+    const HIT: f32 = 22.0;
+    const RAIL: f32 = 5.0;
+    const THUMB: f32 = 14.0;
+    let rail = |fill: u32| {
         div()
             .absolute()
-            .left(px(INSET))
-            .right(px(INSET))
-            .top_0()
-            .bottom_0()
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(px(top))
-                    .w_full()
-                    .h(px(TRACK_HEIGHT))
-                    .rounded_full()
-                    .bg(rgb(CONTROL)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(px(top))
-                    .w(relative(fraction))
-                    .h(px(TRACK_HEIGHT))
-                    .rounded_full()
-                    .bg(rgb(ACCENT)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px((HIT_HEIGHT - THUMB) / 2.0))
-                    .left(relative(fraction))
-                    .ml(px(-THUMB / 2.0))
-                    .size(px(THUMB))
-                    .rounded_full()
-                    .bg(rgb(ACCENT)),
-            ),
-    )
-    .into_any_element()
+            .left_0()
+            .top(px((HIT - RAIL) / 2.0))
+            .h(px(RAIL))
+            .rounded_full()
+            .bg(rgb(fill))
+    };
+    div()
+        .absolute()
+        .left(px(THUMB / 2.0))
+        .right(px(THUMB / 2.0))
+        .top_0()
+        .bottom_0()
+        .child(rail(CONTROL).w_full())
+        .child(rail(ACCENT).w(relative(fraction)))
+        .child(
+            div()
+                .absolute()
+                .top(px((HIT - THUMB) / 2.0))
+                .left(relative(fraction))
+                .ml(px(-THUMB / 2.0))
+                .size(px(THUMB))
+                .rounded_full()
+                .bg(rgb(ACCENT)),
+        )
 }
 
 // ---- dropdown -----------------------------------------------------------------------------
@@ -624,6 +620,7 @@ pub struct DropdownState {
 }
 
 impl DropdownState {
+    #[must_use]
     pub fn is_open(&self) -> bool {
         self.open.get()
     }
@@ -636,17 +633,35 @@ impl DropdownState {
 pub fn select_dropdown(
     id: &'static str,
     state: &DropdownState,
-    options: Vec<SharedString>,
+    options: &[SharedString],
     selected: usize,
     disabled: bool,
     on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let on_select = Rc::new(on_select);
     let open = state.is_open();
-    let toggle = state.open.clone();
     let label = options.get(selected).cloned().unwrap_or_else(|| "—".into());
+    let on_select = Rc::new(on_select);
+    let popup = open.then(|| dropdown_popup(id, options, selected, &on_select));
+    div()
+        .id(id)
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .w_full()
+        .child(dropdown_trigger(id, state, label, Check::enabled(open).with_disabled(disabled)))
+        .children(popup)
+        .into_any_element()
+}
 
-    let trigger = div()
+fn dropdown_trigger(
+    id: &'static str,
+    state: &DropdownState,
+    label: SharedString,
+    check: Check,
+) -> Stateful<Div> {
+    let toggle = state.open.clone();
+    div()
         .id(ElementId::Name(SharedString::from(format!("{id}:trigger"))))
         .flex()
         .items_center()
@@ -660,66 +675,54 @@ pub fn select_dropdown(
         .border_color(rgba(BORDER))
         .text_size(px(FS_SM))
         .text_color(rgb(TEXT))
-        .when(disabled, |el| el.opacity(0.45).cursor_not_allowed())
-        .when(!disabled, |el| {
+        .when(check.is_disabled(), |el| el.opacity(0.45).cursor_not_allowed())
+        .when(!check.is_disabled(), |el| {
             el.cursor_pointer().on_click(move |_, window, _| {
                 toggle.set(!toggle.get());
                 window.refresh();
             })
         })
         .child(label)
-        .child(
-            div()
-                .text_size(px(FS_CAP))
-                .text_color(rgb(MUTED))
-                .child(if open { "▴" } else { "▾" }),
-        );
+        .child(div().text_size(px(FS_CAP)).text_color(rgb(MUTED)).child(if check.is_on() { "▴" } else { "▾" }))
+}
 
-    let popup = open.then(|| {
+fn dropdown_popup(
+    id: &'static str,
+    options: &[SharedString],
+    selected: usize,
+    on_select: &Rc<impl Fn(usize, &mut Window, &mut App) + 'static>,
+) -> Div {
+    let entries = options.iter().enumerate().map(|(ix, option)| {
+        let on_select = on_select.clone();
         div()
-            .absolute()
-            .top(px(30.0))
-            .left_0()
-            .w_full()
+            .id(ElementId::Name(SharedString::from(format!("{id}:option:{ix}"))))
             .flex()
-            .flex_col()
-            .py_1()
-            .rounded(px(RADIUS))
-            .bg(rgb(0x101114))
-            .border_1()
-            .border_color(rgba(BORDER))
-            .children(options.into_iter().enumerate().map(|(ix, option)| {
-                let on_select = on_select.clone();
-                div()
-                    .id(ElementId::Name(SharedString::from(format!(
-                        "{id}:option:{ix}"
-                    ))))
-                    .flex()
-                    .items_center()
-                    .h(px(28.0))
-                    .px_2()
-                    .text_size(px(FS_SM))
-                    .text_color(rgb(if ix == selected { TEXT } else { MUTED }))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(CONTROL_HOVER)).text_color(rgb(TEXT)))
-                    .child(option)
-                    .on_click(move |_, window, cx| {
-                        on_select(ix, window, cx);
-                        window.refresh();
-                    })
-            }))
+            .items_center()
+            .h(px(28.0))
+            .px_2()
+            .text_size(px(FS_SM))
+            .text_color(rgb(if ix == selected { TEXT } else { MUTED }))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(CONTROL_HOVER)).text_color(rgb(TEXT)))
+            .child(option.clone())
+            .on_click(move |_, window, cx| {
+                on_select(ix, window, cx);
+                window.refresh();
+            })
     });
-
     div()
-        .id(id)
-        .relative()
+        .absolute()
+        .top(px(30.0))
+        .left_0()
+        .w_full()
         .flex()
         .flex_col()
-        .flex_shrink_0()
-        .w_full()
-        .child(trigger)
-        .children(popup)
-        .into_any_element()
+        .py_1()
+        .rounded(px(RADIUS))
+        .bg(rgb(POPOVER))
+        .border_1()
+        .border_color(rgba(BORDER))
+        .children(entries)
 }
 
 // ---- meter --------------------------------------------------------------------------------
@@ -734,17 +737,17 @@ pub fn meter(id: &'static str, fraction: f32) -> AnyElement {
         .h(px(4.0))
         .rounded_full()
         .bg(rgb(CONTROL))
-        .child(
-            div()
-                .w(relative(fraction))
-                .h_full()
-                .rounded_full()
-                .bg(rgb(fill)),
-        )
+        .child(div().w(relative(fraction)).h_full().rounded_full().bg(rgb(fill)))
         .into_any_element()
 }
 
 // ---- text input ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum CaretStep {
+    Forward,
+    Back,
+}
 
 /// A focusable single-line text input with caret, selection and clipboard support.
 pub struct TextField {
@@ -785,6 +788,7 @@ impl TextField {
         &self.focus
     }
 
+    #[must_use]
     pub fn value(&self) -> String {
         self.chars.iter().collect()
     }
@@ -852,91 +856,86 @@ impl TextField {
         self.caret = to.min(self.chars.len());
     }
 
+    /// Ctrl/Cmd shortcuts: select all, copy, cut, paste.
+    fn handle_shortcut(&mut self, key: &str, cx: &mut Context<Self>) {
+        match key {
+            "a" => {
+                self.select_all();
+                cx.notify();
+            }
+            "c" | "x" => {
+                if let Some((start, end)) = self.selection() {
+                    let text: String = self.chars.get(start..end).unwrap_or_default().iter().collect();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if key == "x" {
+                        self.delete_selection();
+                        cx.notify();
+                    }
+                }
+            }
+            "v" => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.insert(&text);
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+        cx.stop_propagation();
+    }
+
+    /// Removes the selected text, or one character before (`back`) / after the caret.
+    fn erase(&mut self, back: bool) {
+        if self.delete_selection() {
+            return;
+        }
+        let victim = if back { self.caret.checked_sub(1) } else { Some(self.caret) };
+        let Some(index) = victim.filter(|&i| i < self.chars.len()) else { return };
+        self.chars.remove(index);
+        self.caret = index;
+    }
+
+    /// Moves the caret one character, or collapses a selection to its near end.
+    fn step_caret(&mut self, step: CaretStep, extend: bool) {
+        let to = match (self.selection(), extend, step) {
+            (Some((start, _)), false, CaretStep::Back) => start,
+            (Some((_, end)), false, _) => end,
+            (_, _, CaretStep::Forward) => self.caret + 1,
+            _ => self.caret.saturating_sub(1),
+        };
+        self.move_caret(to, extend);
+    }
+
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let key = keystroke.key.as_str();
         let shift = keystroke.modifiers.shift;
 
         if keystroke.modifiers.control || keystroke.modifiers.platform {
-            match key {
-                "a" => {
-                    self.select_all();
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "c" | "x" => {
-                    if let Some((start, end)) = self.selection() {
-                        let text: String = self.chars[start..end].iter().collect();
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        if key == "x" {
-                            self.delete_selection();
-                            cx.notify();
-                        }
-                    }
-                    cx.stop_propagation();
-                }
-                "v" => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        self.insert(&text);
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                _ => {}
-            }
+            self.handle_shortcut(key, cx);
             return;
         }
 
         match key {
-            "backspace" => {
-                if !self.delete_selection() && self.caret > 0 {
-                    self.caret -= 1;
-                    self.chars.remove(self.caret);
-                }
-                cx.stop_propagation();
-            }
-            "delete" => {
-                if !self.delete_selection() && self.caret < self.chars.len() {
-                    self.chars.remove(self.caret);
-                }
-                cx.stop_propagation();
-            }
-            "left" => {
-                let to = match self.selection() {
-                    Some((start, _)) if !shift => start,
-                    _ => self.caret.saturating_sub(1),
-                };
-                self.move_caret(to, shift);
-                cx.stop_propagation();
-            }
-            "right" => {
-                let to = match self.selection() {
-                    Some((_, end)) if !shift => end,
-                    _ => self.caret + 1,
-                };
-                self.move_caret(to, shift);
-                cx.stop_propagation();
-            }
-            "home" | "up" => {
-                self.move_caret(0, shift);
-                cx.stop_propagation();
-            }
-            "end" | "down" => {
-                self.move_caret(self.chars.len(), shift);
-                cx.stop_propagation();
-            }
             "escape" => {
                 window.blur();
                 cx.notify();
                 return;
             }
             "enter" | "tab" => return,
+            "backspace" => self.erase(true),
+            "delete" => self.erase(false),
+            "left" => self.step_caret(CaretStep::Back, shift),
+            "right" => self.step_caret(CaretStep::Forward, shift),
+            "home" | "up" => self.move_caret(0, shift),
+            "end" | "down" => self.move_caret(self.chars.len(), shift),
             _ => {
                 if let Some(text) = &keystroke.key_char {
                     self.insert(text);
                 }
             }
         }
+        cx.stop_propagation();
         cx.notify();
     }
 
@@ -944,27 +943,24 @@ impl TextField {
         if self.masked && !self.revealed {
             std::iter::repeat_n('•', range.len()).collect()
         } else {
-            self.chars[range].iter().collect()
+            self.chars.get(range).unwrap_or_default().iter().collect()
         }
     }
 
     fn run(text: String) -> Div {
-        div()
-            .flex_shrink_0()
-            .text_size(px(FS_MD))
-            .text_color(rgb(TEXT))
-            .child(text)
+        div().flex_shrink_0().text_size(px(FS_MD)).text_color(rgb(TEXT)).child(text)
     }
-}
 
-impl Render for TextField {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let focused = self.focus.is_focused(window);
+    fn caret_glyph() -> Div {
+        div().w(px(1.5)).h(px(14.0)).flex_shrink_0().bg(rgb(ACCENT))
+    }
+
+    /// Placeholder, or the text split around the selection and the caret.
+    fn value_row(&self, focused: bool) -> Stateful<Div> {
         let len = self.chars.len();
         let selection = self.selection();
-        let (sel_start, sel_end) = selection.unwrap_or((self.caret, self.caret));
-        let (sel_start, sel_end) = (sel_start.min(len), sel_end.min(len));
-
+        let (start, end) = selection.unwrap_or((self.caret, self.caret));
+        let (start, end) = (start.min(len), end.min(len));
         let mut row = div()
             .id(ElementId::Name(SharedString::from(format!("{}:input", self.id))))
             .flex()
@@ -977,56 +973,60 @@ impl Render for TextField {
 
         if len == 0 {
             if focused {
-                row = row.child(div().w(px(1.5)).h(px(14.0)).flex_shrink_0().bg(rgb(ACCENT)));
+                row = row.child(Self::caret_glyph());
             }
+            return row.child(
+                div().text_size(px(FS_MD)).text_color(rgb(MUTED)).child(self.placeholder.clone()),
+            );
+        }
+        if start > 0 {
+            row = row.child(Self::run(self.slice_text(0..start)));
+        }
+        if selection.is_some() {
             row = row.child(
                 div()
+                    .flex_shrink_0()
+                    .rounded(px(2.0))
+                    .bg(rgba(SELECTION))
                     .text_size(px(FS_MD))
-                    .text_color(rgb(MUTED))
-                    .child(self.placeholder.clone()),
+                    .text_color(rgb(TEXT))
+                    .child(self.slice_text(start..end)),
             );
-        } else {
-            if sel_start > 0 {
-                row = row.child(Self::run(self.slice_text(0..sel_start)));
-            }
-            if selection.is_some() {
-                row = row.child(
-                    div()
-                        .flex_shrink_0()
-                        .rounded(px(2.0))
-                        .bg(rgba(SELECTION))
-                        .text_size(px(FS_MD))
-                        .text_color(rgb(TEXT))
-                        .child(self.slice_text(sel_start..sel_end)),
-                );
-            } else if focused {
-                row = row.child(div().w(px(1.5)).h(px(14.0)).flex_shrink_0().bg(rgb(ACCENT)));
-            }
-            if sel_end < len {
-                row = row.child(Self::run(self.slice_text(sel_end..len)));
-            }
+        } else if focused {
+            row = row.child(Self::caret_glyph());
         }
+        if end < len {
+            row = row.child(Self::run(self.slice_text(end..len)));
+        }
+        row
+    }
 
-        let reveal = self.masked.then(|| {
-            let revealed = self.revealed;
-            div()
-                .id(ElementId::Name(SharedString::from(format!("{}:reveal", self.id))))
-                .flex()
-                .flex_shrink_0()
-                .px_2()
-                .text_size(px(FS_CAP))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(MUTED))
-                .cursor_pointer()
-                .hover(|style| style.text_color(rgb(TEXT)))
-                .child(if revealed { "Hide" } else { "Show" })
-                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
-                    this.revealed = !revealed;
-                    window.refresh();
-                    cx.notify();
-                }))
-        });
+    /// "Show"/"Hide" toggle of a masked field.
+    fn reveal_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let revealed = self.revealed;
+        div()
+            .id(ElementId::Name(SharedString::from(format!("{}:reveal", self.id))))
+            .flex()
+            .flex_shrink_0()
+            .px_2()
+            .text_size(px(FS_CAP))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(MUTED))
+            .cursor_pointer()
+            .hover(|style| style.text_color(rgb(TEXT)))
+            .child(if revealed { "Hide" } else { "Show" })
+            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
+                this.revealed = !revealed;
+                window.refresh();
+                cx.notify();
+            }))
+    }
+}
 
+impl Render for TextField {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.focus.is_focused(window);
+        let reveal = self.masked.then(|| self.reveal_button(cx));
         div()
             .id(self.id)
             .flex()
@@ -1039,7 +1039,7 @@ impl Render for TextField {
             .rounded(px(RADIUS))
             .bg(rgb(CONTROL))
             .border_1()
-            .border_color(if focused { rgba(0xE4E4E7AA) } else { rgba(BORDER) })
+            .border_color(if focused { rgba(FOCUS_BORDER) } else { rgba(BORDER) })
             .cursor_text()
             .track_focus(&self.focus)
             .on_mouse_down(
@@ -1056,25 +1056,19 @@ impl Render for TextField {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_key(event, window, cx);
             }))
-            .child(row)
+            .child(self.value_row(focused))
             .children(reveal)
     }
 }
 
 /// Muted one-line helper/caption under or beside a control.
 pub fn hint_text(text: impl Into<SharedString>) -> Div {
-    div()
-        .flex_shrink_0()
-        .text_size(px(FS_CAP))
-        .text_color(rgb(MUTED))
-        .child(text.into())
+    div().flex_shrink_0().text_size(px(FS_CAP)).text_color(rgb(MUTED)).child(text.into())
 }
 
-/// Dense red error line; renders nothing when empty.
+/// Dense red error line; renders nothing when there is no error.
 pub fn error_text(text: Option<SharedString>) -> AnyElement {
-    let Some(text) = text else {
-        return div().into_any_element();
-    };
+    let Some(text) = text else { return div().into_any_element() };
     div()
         .flex_shrink_0()
         .text_size(px(FS_SM))
@@ -1087,7 +1081,7 @@ pub fn error_text(text: Option<SharedString>) -> AnyElement {
 pub fn measure_height(height: Rc<Cell<f32>>) -> AnyElement {
     canvas(
         move |bounds, _, _| height.set(f32::from(bounds.size.height)),
-        |_, _, _, _| {},
+        |_, (), _, _| (),
     )
     .absolute()
     .inset_0()

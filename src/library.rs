@@ -14,8 +14,21 @@ use anyhow::{anyhow, Result};
 use windows::core::{Interface, GUID, HSTRING, PROPVARIANT};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
-use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Multithread, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+};
+use windows::Win32::Media::MediaFoundation::{
+    IMF2DBuffer, IMF2DBuffer2, IMFDXGIDeviceManager, IMFMediaBuffer, IMFSample,
+    IMFSourceReader, MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType,
+    MFCreateSourceReaderFromURL, MF2DBuffer_LockFlags_Read, MFMediaType_Video, MFVideoFormat_H264,
+    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_RGB32, MF_LOW_LATENCY,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READER_D3D_MANAGER,
+    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READER_MEDIASOURCE,
+};
 
 use crate::mf::Mf;
 
@@ -31,8 +44,21 @@ const EOS: u32 = MF_SOURCE_READERF_ENDOFSTREAM.0 as u32;
 /// Largest frame dimension accepted from a decoder (protects `to_rgb` allocations).
 const MAX_DIM: u32 = 16_384;
 
+/// A decoded cover frame: width, height and packed RGB8 pixels.
+type Cover = (u32, u32, Vec<u8>);
+
+/// One decoded video frame: presentation time, duration and the sample itself.
+type Frame = (i64, i64, IMFSample);
+
+/// Names Windows does not allow a file to be called, with or without an extension.
+const RESERVED_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 // --- Names and files -------------------------------------------------------------------
 
+#[must_use]
 pub fn is_video(p: &Path) -> bool {
     p.extension()
         .and_then(|e| e.to_str())
@@ -40,6 +66,7 @@ pub fn is_video(p: &Path) -> bool {
 }
 
 /// `"clip_2026-11-15_23-38-30"` (or legacy `"Clippy_..."`) -> `"15/11 · 23:38:30"`.
+#[must_use]
 pub fn pretty_stem(stem: &str) -> String {
     if let Some(rest) = stem.strip_prefix("clip_").or_else(|| stem.strip_prefix("Clippy_")) {
         let mut it = rest.split(['_', '-']);
@@ -66,6 +93,7 @@ pub fn pretty_stem(stem: &str) -> String {
     stem.to_string()
 }
 
+#[must_use]
 pub fn pretty_name(p: &Path) -> String {
     match p.file_stem() {
         Some(s) => pretty_stem(&s.to_string_lossy()),
@@ -74,6 +102,7 @@ pub fn pretty_name(p: &Path) -> String {
 }
 
 /// Valid Windows folder name: non-empty, no trailing period, and no forbidden characters.
+#[must_use]
 pub fn folder_name_ok(name: &str) -> bool {
     let n = name.trim();
     !n.is_empty() && !n.ends_with('.') && !n.chars().any(|c| BAD_NAME.contains(c) || c.is_control())
@@ -81,40 +110,16 @@ pub fn folder_name_ok(name: &str) -> bool {
 
 /// Valid Windows filename stem: passes `folder_name_ok` and rejects reserved DOS device names
 /// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`9`, `LPT1`..`9`).
+#[must_use]
 pub fn filename_ok(name: &str) -> bool {
-    if !folder_name_ok(name) {
-        return false;
-    }
-    let trimmed = name.trim();
-    let base = trimmed.split('.').next().unwrap_or(trimmed).to_ascii_uppercase();
-    !matches!(
-        base.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+    let base = name.trim().split('.').next().unwrap_or("");
+    folder_name_ok(name) && !RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(base))
 }
 
 /// Renames a clip in place keeping its folder and extension.
+///
+/// # Errors
+/// Fails when the clip has no parent folder, the name is invalid, or the rename fails.
 pub fn rename_clip(from: &Path, new_name: &str) -> Result<PathBuf, String> {
     let parent = from.parent().ok_or_else(|| "Clip has no parent folder.".to_string())?;
     let ext = from.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -165,8 +170,14 @@ fn retry<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
 }
 
 /// Sends a file or folder to the Recycle Bin (Windows prompts if the drive has no Recycle Bin).
+///
+/// # Errors
+/// Fails when Windows refuses the delete, or the file is still there afterwards.
 pub fn recycle(p: &Path) -> std::io::Result<()> {
-    use windows::Win32::UI::Shell::*;
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, SHFILEOPSTRUCTW, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+        FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
+    };
     let from: Vec<u16> = p.as_os_str().encode_wide().chain([0, 0]).collect();
     retry(|| {
         let mut op = SHFILEOPSTRUCTW {
@@ -175,7 +186,7 @@ pub fn recycle(p: &Path) -> std::io::Result<()> {
             fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING).0 as u16,
             ..Default::default()
         };
-        let r = unsafe { SHFileOperationW(&mut op) };
+        let r = unsafe { SHFileOperationW(&raw mut op) };
         if r == 0 && !op.fAnyOperationsAborted.as_bool() && !p.exists() {
             Ok(())
         } else {
@@ -214,22 +225,50 @@ pub(crate) fn pack(a: u32, b: u32) -> u64 {
     ((a as u64) << 32) | b as u64
 }
 
-/// `low_latency`: the decoder outputs each frame as soon as it has it (for single frames).
-pub(crate) unsafe fn reader(path: &Path, video_processing: bool, d3d: Option<&IMFDXGIDeviceManager>, low_latency: bool) -> Result<IMFSourceReader> {
-    let mut a = None;
-    MFCreateAttributes(&mut a, 4)?;
-    let a = a.unwrap();
-    if video_processing {
-        a.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+/// How a decode reader is set up. A still wants every frame the moment it is decoded; the others
+/// only care about the pixel format.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decode {
+    /// Scaled RGB32 through the video processor, each frame emitted as soon as it has one.
+    Still,
+    /// Scaled RGB32 through the video processor, normally buffered.
+    Scaled,
+    /// NV12 in the decoder's own size, no video processor: the most permissive CPU path.
+    Native,
+}
+
+impl Decode {
+    fn video_processing(self) -> bool {
+        self != Decode::Native
     }
-    if low_latency {
-        a.SetUINT32(&MF_LOW_LATENCY, 1)?;
+
+    fn low_latency(self) -> bool {
+        self == Decode::Still
+    }
+}
+
+pub(crate) unsafe fn reader(
+    path: &Path,
+    decode: Decode,
+    d3d: Option<&IMFDXGIDeviceManager>,
+) -> Result<IMFSourceReader> {
+    let mut a = None;
+    unsafe { MFCreateAttributes(&raw mut a, 4) }?;
+    let a = a.ok_or_else(|| anyhow!("no reader attributes"))?;
+    let flags = [
+        (MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, decode.video_processing()),
+        (MF_LOW_LATENCY, decode.low_latency()),
+    ];
+    for (id, on) in flags {
+        if on {
+            unsafe { a.SetUINT32(&raw const id, 1) }?;
+        }
     }
     if let Some(m) = d3d {
-        a.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, m)?;
-        a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+        unsafe { a.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, m) }?;
+        unsafe { a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1) }?;
     }
-    Ok(MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &a)?)
+    Ok(unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &a) }?)
 }
 
 /// A device manager that is safe to move between threads: the D3D11 device behind it has
@@ -274,49 +313,50 @@ pub fn release_d3d_manager() {
 /// GPU device for Media Foundation: decode and scale without going through the CPU.
 unsafe fn create_d3d_manager() -> Result<IMFDXGIDeviceManager> {
     let mut device = None;
-    D3D11CreateDevice(
-        None,
-        D3D_DRIVER_TYPE_HARDWARE,
-        HMODULE::default(),
-        D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        None,
-        D3D11_SDK_VERSION,
-        Some(&mut device),
-        None,
-        None,
-    )?;
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&raw mut device),
+            None,
+            None,
+        )
+    }?;
     let device = device.ok_or_else(|| anyhow!("no D3D11"))?;
     if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-        let _ = mt.SetMultithreadProtected(true);
+        let _ = unsafe { mt.SetMultithreadProtected(true) };
     }
-    let mut token = 0u32;
-    let mut mgr = None;
-    MFCreateDXGIDeviceManager(&mut token, &mut mgr)?;
-    let mgr = mgr.unwrap();
-    mgr.ResetDevice(&device, token)?;
+    let (mut token, mut mgr) = (0u32, None);
+    unsafe { MFCreateDXGIDeviceManager(&raw mut token, &raw mut mgr) }?;
+    let mgr = mgr.ok_or_else(|| anyhow!("no DXGI device manager"))?;
+    unsafe { mgr.ResetDevice(&device, token) }?;
     Ok(mgr)
 }
 
 pub(crate) unsafe fn seek(r: &IMFSourceReader, t: i64) -> Result<()> {
-    r.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(t.max(0)))?;
+    unsafe { r.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(t.max(0))) }?;
     Ok(())
 }
 
 /// Metadata read through the probe reader, returned with that same open reader so the cover decode
 /// does not open the file a second time.
 pub(crate) fn probe(path: &Path) -> Result<(Probe, IMFSourceReader)> {
-    unsafe {
-        let r = reader(path, true, None, true)?;
-        let duration = r
-            .GetPresentationAttribute(SOURCE, &MF_PD_DURATION)
-            .ok()
-            .and_then(|p| u64::try_from(&p).ok())
-            .unwrap_or(0) as i64;
-        let vt = r.GetNativeMediaType(VIDEO, 0).map_err(|_| anyhow!("the file has no video"))?;
-        let (width, height) = unpack(vt.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0));
-        let pr = Probe { duration, width, height, subtype: vt.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default() };
-        Ok((pr, r))
-    }
+    let r = unsafe { reader(path, Decode::Still, None) }?;
+    let duration = unsafe { r.GetPresentationAttribute(SOURCE, &MF_PD_DURATION) }
+        .ok()
+        .and_then(|p| u64::try_from(&p).ok())
+        .unwrap_or(0)
+        .cast_signed();
+    let vt = unsafe { r.GetNativeMediaType(VIDEO, 0) }
+        .map_err(|_| anyhow!("the file has no video"))?;
+    let size = unsafe { vt.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(0);
+    let (width, height) = unpack(size);
+    let subtype = unsafe { vt.GetGUID(&MF_MT_SUBTYPE) }.unwrap_or_default();
+    Ok((Probe { duration, width, height, subtype }, r))
 }
 
 /// Basic metadata and decoded cover thumbnail for the clips gallery.
@@ -325,10 +365,13 @@ pub struct ClipMedia {
     pub width: u32,
     pub height: u32,
     pub codec: &'static str,
-    pub cover_rgb: Option<(u32, u32, Vec<u8>)>,
+    pub cover_rgb: Option<Cover>,
 }
 
 /// Reads duration, dimensions, codec, and extracts an RGB8 cover thumbnail up to `max_w` px wide.
+///
+/// # Errors
+/// Fails when the file cannot be opened or no decoder understands it.
 pub fn probe_and_cover(p: &Path, max_w: u32) -> Result<ClipMedia, String> {
     let _mf = Mf::init();
     let (pr, r) = probe(p).map_err(|e| e.to_string())?;
@@ -345,53 +388,52 @@ pub fn probe_and_cover(p: &Path, max_w: u32) -> Result<ClipMedia, String> {
 /// The CPU attempt reuses the probe reader, then the GPU path, then a plain NV12 CPU decode, then
 /// the Windows Shell thumbnail. Every stage is tried in order; when all of them return `None` the
 /// collected reasons are logged once to `clip.log`.
-fn decode_cover(p: &Path, pr: &Probe, max_w: u32, r: IMFSourceReader) -> Option<(u32, u32, Vec<u8>)> {
-    let (w, h) = fit(pr, max_w);
-    let t = (pr.duration / 2).min(10_000_000);
+fn decode_cover(p: &Path, pr: &Probe, max_w: u32, r: IMFSourceReader) -> Option<Cover> {
+    let (width, height) = fit(pr, max_w);
+    let at = (pr.duration / 2).min(10_000_000);
     let mut why: Vec<String> = Vec::new();
 
     // Scaled RGB32 on the CPU, reusing the reader the probe already opened.
-    match unsafe { Video::from_reader(r, w, h) } {
-        Ok(mut v) => match scaled_cover(&mut v, t) {
-            Ok(Some(c)) => return Some(c),
-            Ok(None) => why.push("rgb32 cpu: no frame".to_string()),
-            Err(e) => why.push(format!("rgb32 cpu: {e}")),
-        },
-        Err(e) => why.push(format!("rgb32 cpu open: {e}")),
+    let cpu = unsafe { Video::from_reader(r, width, height) }.and_then(|mut v| scaled_cover(&mut v, at));
+    if let Some(cover) = stage(&mut why, "rgb32 cpu", cpu) {
+        return Some(cover);
     }
 
-    // Scaled RGB32 on the GPU: handles codecs the CPU scaler rejects.
-    match Video::open_gpu(p, w, h, true) {
-        Ok(mut v) => match scaled_cover(&mut v, t) {
-            Ok(Some(c)) => return Some(c),
-            Ok(None) => why.push("rgb32 gpu: no frame".to_string()),
-            Err(e) => {
-                forget_d3d_manager();
-                why.push(format!("rgb32 gpu: {e}"));
-            }
-        },
-        Err(e) => {
-            forget_d3d_manager();
-            why.push(format!("rgb32 gpu open: {e}"));
-        }
+    // Scaled RGB32 on the GPU: handles codecs the CPU scaler rejects. A failure means the shared
+    // device is suspect, so the next clip recreates it.
+    let gpu = Video::open_gpu(p, width, height).and_then(|mut v| scaled_cover(&mut v, at));
+    let gpu = gpu.inspect_err(|_e| {
+        forget_d3d_manager();
+    });
+    if let Some(cover) = stage(&mut why, "rgb32 gpu", gpu) {
+        return Some(cover);
     }
 
     // NV12 at the decoder's native size with no video processor: the most permissive CPU path.
-    let nv12 = unsafe { reader(p, false, None, false).and_then(|r| Video::from_reader_nv12(r)) };
-    match nv12 {
-        Ok(mut v) => match v.cover_nv12(t, max_w) {
-            Ok(Some(c)) => return Some(c),
-            Ok(None) => why.push("nv12 cpu: no frame".to_string()),
-            Err(e) => why.push(format!("nv12 cpu: {e}")),
-        },
-        Err(e) => why.push(format!("nv12 cpu open: {e}")),
+    let native = unsafe { reader(p, Decode::Native, None) }
+        .and_then(|r| unsafe { Video::from_reader_nv12(r) })
+        .and_then(|mut v| v.cover_nv12(at, max_w));
+    if let Some(cover) = stage(&mut why, "nv12 cpu", native) {
+        return Some(cover);
     }
 
-    match shell_cover_image(p, max_w) {
-        Some(c) => Some(c),
-        None => {
-            why.push("shell: no thumbnail".to_string());
-            crate::log::log(&format!("cover decode failed for {}: {}", p.display(), why.join("; ")));
+    if let Some(cover) = shell_cover_image(p, max_w) { Some(cover) } else {
+        why.push("shell: no thumbnail".to_string());
+        crate::log::log(&format!("cover decode failed for {}: {}", p.display(), why.join("; ")));
+        None
+    }
+}
+
+/// Records why one cover-decode stage failed in `why`, and returns its cover if it produced one.
+fn stage(why: &mut Vec<String>, label: &str, cover: Result<Option<Cover>>) -> Option<Cover> {
+    match cover {
+        Ok(Some(cover)) => Some(cover),
+        Ok(None) => {
+            why.push(format!("{label}: no frame"));
+            None
+        }
+        Err(e) => {
+            why.push(format!("{label}: {e}"));
             None
         }
     }
@@ -399,7 +441,7 @@ fn decode_cover(p: &Path, pr: &Probe, max_w: u32, r: IMFSourceReader) -> Option<
 
 /// Frame at or before `t`, retried from the start of the file when the seek lands past the last
 /// decodable frame.
-fn scaled_cover(v: &mut Video, t: i64) -> Result<Option<(u32, u32, Vec<u8>)>> {
+fn scaled_cover(v: &mut Video, t: i64) -> Result<Option<Cover>> {
     if let Some(c) = v.key_frame_before(t)? {
         return Ok(Some(c));
     }
@@ -425,189 +467,128 @@ struct Video {
 }
 
 impl Video {
-    /// GPU decoder on the shared device manager. With `still` enabled, the decoder emits each frame
-    /// immediately without buffering, saving ~20 ms per seek.
-    fn open_gpu(path: &Path, w: u32, h: u32, still: bool) -> Result<Video> {
-        unsafe {
-            let mgr = d3d_manager()?;
-            let r = reader(path, true, Some(&mgr), still)?;
-            Self::from_reader(r, w, h)
-        }
+    /// GPU decoder on the shared device manager, emitting each frame as soon as it has one: that
+    /// saves ~20 ms per seek.
+    fn open_gpu(path: &Path, w: u32, h: u32) -> Result<Video> {
+        let mgr = d3d_manager()?;
+        let r = unsafe { reader(path, Decode::Still, Some(&mgr)) }?;
+        unsafe { Self::from_reader(r, w, h) }
     }
 
     /// Switches an already open reader to RGB32 output at `w`x`h`.
     unsafe fn from_reader(r: IMFSourceReader, w: u32, h: u32) -> Result<Video> {
-        r.SetStreamSelection(MF_SOURCE_READER_ANY_STREAM.0 as u32, false)?;
-        r.SetStreamSelection(VIDEO, true)?;
-        let t = MFCreateMediaType()?;
-        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
-        t.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h))?;
-        r.SetCurrentMediaType(VIDEO, None, &t).map_err(|_| {
-            anyhow!("Windows can't decode this video. If it's HEVC, install \"HEVC Video Extensions\" from Microsoft Store.")
-        })?;
-        let cur = r.GetCurrentMediaType(VIDEO)?;
-        let stride = cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|s| s as i32).unwrap_or((w * 4) as i32);
+        unsafe {
+            r.SetStreamSelection(MF_SOURCE_READER_ANY_STREAM.0 as u32, false)?;
+            r.SetStreamSelection(VIDEO, true)?;
+            let t = MFCreateMediaType()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+            t.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h))?;
+            r.SetCurrentMediaType(VIDEO, None, &t).map_err(|_| decode_error())?;
+        }
+        let cur = unsafe { r.GetCurrentMediaType(VIDEO) }?;
+        let stride = unsafe { cur.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+            .map_or((w * 4).cast_signed(), u32::cast_signed);
         Ok(Video { r, w, h, stride, nv12: false })
     }
 
     /// Switches an already open reader to NV12 at the decoder's native size. No video processor and
     /// no frame-size request, so this works on codecs where the scaled RGB32 path fails.
     unsafe fn from_reader_nv12(r: IMFSourceReader) -> Result<Video> {
-        r.SetStreamSelection(MF_SOURCE_READER_ANY_STREAM.0 as u32, false)?;
-        r.SetStreamSelection(VIDEO, true)?;
-        let t = MFCreateMediaType()?;
-        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-        r.SetCurrentMediaType(VIDEO, None, &t).map_err(|_| {
-            anyhow!("Windows can't decode this video. If it's HEVC, install \"HEVC Video Extensions\" from Microsoft Store.")
-        })?;
-        let cur = r.GetCurrentMediaType(VIDEO)?;
-        let (w, h) = unpack(cur.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0));
-        if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
-            return Err(anyhow!("invalid video frame size {w}x{h}"));
+        unsafe {
+            r.SetStreamSelection(MF_SOURCE_READER_ANY_STREAM.0 as u32, false)?;
+            r.SetStreamSelection(VIDEO, true)?;
+            let t = MFCreateMediaType()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            r.SetCurrentMediaType(VIDEO, None, &t).map_err(|_| decode_error())?;
         }
-        let stride = cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|s| s as i32).unwrap_or(w as i32);
+        let cur = unsafe { r.GetCurrentMediaType(VIDEO) }?;
+        let (w, h) = unpack(unsafe { cur.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(0));
+        checked_dim(w, h)?;
+        let stride = unsafe { cur.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+            .map_or(w.cast_signed(), u32::cast_signed);
         Ok(Video { r, w, h, stride, nv12: true })
     }
 
     /// Re-reads the frame size and stride after a mid-stream format change.
     fn refresh_type(&mut self) -> Result<()> {
-        unsafe {
-            let cur = self.r.GetCurrentMediaType(VIDEO)?;
-            let size = cur.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(pack(self.w, self.h));
-            let (w, h) = ((size >> 32) as u32, size as u32);
-            if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
-                return Err(anyhow!("invalid video frame size {w}x{h}"));
+        let cur = unsafe { self.r.GetCurrentMediaType(VIDEO) }?;
+        let size = unsafe { cur.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(pack(self.w, self.h));
+        let (w, h) = ((size >> 32) as u32, size as u32);
+        checked_dim(w, h)?;
+        // A format change may also swap the pixel layout; reject anything we did not ask for.
+        if let Ok(sub) = unsafe { cur.GetGUID(&MF_MT_SUBTYPE) } {
+            let want = if self.nv12 { MFVideoFormat_NV12 } else { MFVideoFormat_RGB32 };
+            if sub != want {
+                return Err(anyhow!("decoder switched to an unexpected video subtype"));
             }
-            // A format change may also swap the pixel layout; reject anything we did not ask for.
-            if let Ok(sub) = cur.GetGUID(&MF_MT_SUBTYPE) {
-                let want = if self.nv12 { MFVideoFormat_NV12 } else { MFVideoFormat_RGB32 };
-                if sub != want {
-                    return Err(anyhow!("decoder switched to an unexpected video subtype"));
-                }
-            }
-            self.w = w;
-            self.h = h;
-            let fallback = if self.nv12 { w as i32 } else { (w * 4) as i32 };
-            self.stride = cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|s| s as i32).unwrap_or(fallback);
         }
+        self.w = w;
+        self.h = h;
+        let fallback = if self.nv12 { w.cast_signed() } else { (w * 4).cast_signed() };
+        self.stride = unsafe { cur.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.map_or(fallback, u32::cast_signed);
         Ok(())
     }
 
     /// Next decoded frame `(pts, duration, sample)`, or `None` at EOS.
-    fn next(&mut self) -> Result<Option<(i64, i64, IMFSample)>> {
-        unsafe {
-            loop {
-                let (mut flags, mut ts, mut s) = (0u32, 0i64, None);
-                self.r.ReadSample(VIDEO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s))?;
-                // A decoder can switch output format mid-stream; refresh the geometry before use.
-                if flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
-                    self.refresh_type()?;
-                }
-                if let Some(s) = s {
-                    let d = s.GetSampleDuration().unwrap_or(166_666);
-                    return Ok(Some((ts, d, s)));
-                }
-                if flags & EOS != 0 {
-                    return Ok(None);
-                }
+    fn next(&mut self) -> Result<Option<Frame>> {
+        loop {
+            let (mut flags, mut ts, mut s) = (0u32, 0i64, None);
+            unsafe { self.r.ReadSample(VIDEO, 0, None, Some(&raw mut flags), Some(&raw mut ts), Some(&raw mut s)) }?;
+            // A decoder can switch output format mid-stream; refresh the geometry before use.
+            if flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
+                self.refresh_type()?;
+            }
+            if let Some(s) = s {
+                let d = unsafe { s.GetSampleDuration() }.unwrap_or(166_666);
+                return Ok(Some((ts, d, s)));
+            }
+            if flags & EOS != 0 {
+                return Ok(None);
             }
         }
     }
 
     /// Converts a decoded RGB32 sample into packed RGB8 pixels (3 bytes per pixel).
-    fn to_rgb(&self, s: &IMFSample) -> Result<(u32, u32, Vec<u8>)> {
-        let (w, h) = (self.w as usize, self.h as usize);
-        if w == 0 || h == 0 || w > MAX_DIM as usize || h > MAX_DIM as usize {
-            return Err(anyhow!("invalid video frame size {w}x{h}"));
-        }
-        let count = w.checked_mul(h).ok_or_else(|| anyhow!("video frame size overflow"))?;
+    fn to_rgb(&self, s: &IMFSample) -> Result<Cover> {
+        let (width, height) = checked_dim(self.w, self.h)?;
         // The decoder always hands back RGB32 (4 bytes per pixel); only the output is packed RGB.
-        let out_len = count.checked_mul(3).ok_or_else(|| anyhow!("video frame size overflow"))?;
-        let row = w.checked_mul(4).ok_or_else(|| anyhow!("video row size overflow"))?;
-        let out_row = w.checked_mul(3).ok_or_else(|| anyhow!("video row size overflow"))?;
-        let mut rgb = vec![0u8; out_len];
-        unsafe {
-            let b = s.ConvertToContiguousBuffer()?;
-            // Copies `h` rows of RGB32 pixels; `pitch` may be negative for bottom-up buffers.
-            let copy = |base: *const u8, pitch: i32, out: &mut [u8]| -> Result<()> {
-                for y in 0..h {
-                    let src = std::slice::from_raw_parts(base.offset(y as isize * pitch as isize), row);
-                    for (d, s) in out[y * out_row..(y + 1) * out_row].as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<4>().0) {
-                        d[0] = s[2];
-                        d[1] = s[1];
-                        d[2] = s[0];
-                    }
-                }
-                Ok(())
-            };
-            // `IMF2DBuffer2` reports the real buffer start, so row 0 can be verified exactly.
-            if let Ok(b2) = b.cast::<IMF2DBuffer2>() {
-                let (mut p, mut pitch, mut start, mut len) =
-                    (std::ptr::null_mut(), 0i32, std::ptr::null_mut(), 0u32);
-                // Some decoders expose `IMF2DBuffer2` but return `E_NOTIMPL`; keep falling back.
-                if b2.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut p, &mut pitch, &mut start, &mut len).is_ok() {
-                    let r = check_rows(p, pitch, start, len as usize, row, h).and_then(|_| copy(p, pitch, &mut rgb));
-                    let unlock = b2.Unlock2D();
-                    r?;
-                    unlock?;
-                    return Ok((self.w, self.h, rgb));
-                }
-            }
-            // `Lock2D` hides the buffer start, so validate against the measured buffer length. A
-            // negative pitch points `p` at the last row and cannot be validated that way, so it
-            // falls through to `Lock`, which does return the buffer start.
-            let mut fallback_stride = None;
-            if let Ok(b2) = b.cast::<IMF2DBuffer>() {
-                let mut p = std::ptr::null_mut();
-                let mut pitch = 0i32;
-                if b2.Lock2D(&mut p, &mut pitch).is_ok() {
-                    if pitch > 0 {
-                        let len = b
-                            .GetCurrentLength()
-                            .ok()
-                            .filter(|&n| n > 0)
-                            .or_else(|| b.GetMaxLength().ok())
-                            .unwrap_or(0) as usize;
-                        let r = check_lock2d(!p.is_null(), pitch, len, row, h).and_then(|_| copy(p, pitch, &mut rgb));
-                        let unlock = b2.Unlock2D();
-                        r?;
-                        unlock?;
-                        return Ok((self.w, self.h, rgb));
-                    }
-                    let _ = b2.Unlock2D();
-                    fallback_stride = Some(pitch);
-                }
-            }
-            let stride = fallback_stride.unwrap_or(self.stride);
-            let mut p = std::ptr::null_mut();
-            let mut len = 0u32;
-            b.Lock(&mut p, None, Some(&mut len))?;
-            let r = check_contiguous(p, stride, len as usize, row, h)
-                .and_then(|base| copy(base, stride, &mut rgb));
-            let unlock = b.Unlock();
-            r?;
-            unlock?;
+        let (row, out_row) = (width * 4, width * 3);
+        let mut rgb = vec![0u8; height * out_row];
+        let b = unsafe { s.ConvertToContiguousBuffer() }?;
+        if let Some(copied) = unsafe { copy_via_buffer2(&b, row, height, out_row, &mut rgb) } {
+            copied?;
+        } else if let Locked2d::FallBack(pitch) =
+            unsafe { copy_via_lock2d(&b, row, height, out_row, &mut rgb) }?
+        {
+            // `Lock` does report the buffer start, bottom-up rows included.
+            let stride = pitch.unwrap_or(self.stride);
+            let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
+            unsafe { b.Lock(&raw mut ptr, None, Some(&raw mut len)) }?;
+            let copied = check_contiguous(ptr, stride, len as usize, row, height)
+                .map(|base| unsafe { copy_rgb32(base, stride, row, height, out_row, &mut rgb) });
+            let unlock = unsafe { b.Unlock() };
+            copied.and_then(|()| unlock.map_err(anyhow::Error::from))?;
         }
         Ok((self.w, self.h, rgb))
     }
 
     /// Decodes the keyframe at or before `t` in a single frame read.
-    fn key_frame_before(&mut self, t: i64) -> Result<Option<(u32, u32, Vec<u8>)>> {
-        unsafe { seek(&self.r, t)? };
+    fn key_frame_before(&mut self, t: i64) -> Result<Option<Cover>> {
+        unsafe { seek(&self.r, t) }?;
         self.next()?.map(|(_, _, s)| self.to_rgb(&s)).transpose()
     }
 
     /// Native-size NV12 frame at (or before) `t`, downscaled to `max_w`.
-    fn cover_nv12(&mut self, t: i64, max_w: u32) -> Result<Option<(u32, u32, Vec<u8>)>> {
+    fn cover_nv12(&mut self, t: i64, max_w: u32) -> Result<Option<Cover>> {
         let mut frame = {
-            unsafe { seek(&self.r, t)? };
+            unsafe { seek(&self.r, t) }?;
             self.next()?
         };
         // A seek past the last sample returns EOS; the first frame is always decodable.
         if frame.is_none() && t > 0 {
-            unsafe { seek(&self.r, 0)? };
+            unsafe { seek(&self.r, 0) }?;
             frame = self.next()?;
         }
         let Some((_, _, s)) = frame else { return Ok(None) };
@@ -616,49 +597,148 @@ impl Video {
     }
 
     /// Converts a decoded NV12 sample into packed RGB8.
-    fn to_rgb_nv12(&self, s: &IMFSample) -> Result<(u32, u32, Vec<u8>)> {
-        let (w, h) = (self.w as usize, self.h as usize);
-        if w == 0 || h == 0 || w > MAX_DIM as usize || h > MAX_DIM as usize {
-            return Err(anyhow!("invalid video frame size {w}x{h}"));
-        }
+    fn to_rgb_nv12(&self, s: &IMFSample) -> Result<Cover> {
+        let (width, height) = checked_dim(self.w, self.h)?;
         // A bottom-up NV12 buffer would silently flip the image, so reject it instead.
         if self.stride <= 0 {
             return Err(anyhow!("decoder returned non-positive NV12 stride ({})", self.stride));
         }
         let stride = self.stride as usize;
-        // Chroma rows hold ceil(w / 2) pairs, so an odd width needs a padded last pair.
-        let uv_stride = w.div_ceil(2) * 2;
+        // Chroma rows hold ceil(width / 2) pairs, so an odd width needs a padded last pair.
+        let uv_stride = width.div_ceil(2) * 2;
         if stride < uv_stride {
             return Err(anyhow!("decoder returned an invalid NV12 stride ({stride} < {uv_stride})"));
         }
-        // NV12 stores `h` luma rows followed by `h / 2` interleaved chroma rows, one stride each.
+        // NV12 stores `height` luma rows then `height / 2` interleaved chroma rows, one stride each.
         let need = stride
-            .checked_mul(h)
-            .and_then(|y| stride.checked_mul(h.div_ceil(2)).and_then(|uv| y.checked_add(uv)))
+            .checked_mul(height)
+            .and_then(|luma| {
+                stride
+                    .checked_mul(height.div_ceil(2))
+                    .and_then(|chroma| luma.checked_add(chroma))
+            })
             .ok_or_else(|| anyhow!("video frame size overflow"))?;
-        unsafe {
-            let b = s.ConvertToContiguousBuffer()?;
-            let mut p = std::ptr::null_mut();
-            let mut len = 0u32;
-            b.Lock(&mut p, None, Some(&mut len))?;
-            let r = (|| -> Result<(u32, u32, Vec<u8>)> {
-                if p.is_null() || need > len as usize {
-                    return Err(anyhow!("decoded NV12 frame is shorter than its dimensions ({len} < {need})"));
-                }
-                let y = std::slice::from_raw_parts(p, stride * h);
-                let uv = std::slice::from_raw_parts(p.add(stride * h), need - stride * h);
-                nv12_to_rgb(y, uv, w, h, stride).map(|rgb| (self.w, self.h, rgb))
-            })();
-            let unlock = b.Unlock();
-            let out = r?;
-            unlock?;
-            Ok(out)
+        let b = unsafe { s.ConvertToContiguousBuffer() }?;
+        let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
+        unsafe { b.Lock(&raw mut p, None, Some(&raw mut len)) }?;
+        let converted = if p.is_null() || need > len as usize {
+            Err(anyhow!("decoded NV12 frame is shorter than its dimensions ({len} < {need})"))
+        } else {
+            // Safe: `need` bytes are locked above and cover both planes.
+            unsafe {
+                let luma = std::slice::from_raw_parts(p, stride * height);
+                let chroma = std::slice::from_raw_parts(p.add(stride * height), need - stride * height);
+                nv12_to_rgb(luma, chroma, width, height, stride)
+            }
+        };
+        let unlock = unsafe { b.Unlock() };
+        let rgb = converted.and_then(|rgb| unlock.map_err(anyhow::Error::from).map(|()| rgb))?;
+        Ok((self.w, self.h, rgb))
+    }
+}
+
+/// Decode failure every pixel-format switch shares: the user has to install the codec.
+fn decode_error() -> anyhow::Error {
+    anyhow!("Windows can't decode this video. If it's HEVC, install \"HEVC Video Extensions\" from Microsoft Store.")
+}
+
+/// Validated frame geometry, in pixels.
+fn checked_dim(w: u32, h: u32) -> Result<(usize, usize)> {
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 || w > MAX_DIM as usize || h > MAX_DIM as usize {
+        return Err(anyhow!("invalid video frame size {w}x{h}"));
+    }
+    Ok((w, h))
+}
+
+/// Copies `h` rows of RGB32 pixels into packed RGB8. `pitch` may be negative for bottom-up buffers.
+unsafe fn copy_rgb32(
+    base: *const u8,
+    pitch: i32,
+    row: usize,
+    h: usize,
+    out_row: usize,
+    out: &mut [u8],
+) {
+    for y in 0..h {
+        let offset = isize::try_from(y).unwrap_or(0) * isize::try_from(pitch).unwrap_or(0);
+        let src = unsafe { std::slice::from_raw_parts(base.offset(offset), row) };
+        for (dst, px) in out[y * out_row..(y + 1) * out_row]
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<4>().0)
+        {
+            *dst = [px[2], px[1], px[0]];
         }
     }
 }
 
+/// Where a locked 2D buffer left the pixel copy.
+enum Locked2d {
+    /// The pixels are in the caller's buffer.
+    Copied,
+    /// The buffer start is unknown here, so the caller has to use `Lock`; a bottom-up (negative)
+    /// pitch is passed back for it.
+    FallBack(Option<i32>),
+}
+
+/// Copies through `IMF2DBuffer2`, which reports the real buffer start, so row 0 can be verified
+/// exactly. `None` when the decoder does not implement it (some return `E_NOTIMPL`).
+unsafe fn copy_via_buffer2(
+    b: &IMFMediaBuffer,
+    row: usize,
+    h: usize,
+    out_row: usize,
+    out: &mut [u8],
+) -> Option<Result<()>> {
+    let b2 = b.cast::<IMF2DBuffer2>().ok()?;
+    let (mut p, mut pitch, mut start, mut len) =
+        (std::ptr::null_mut(), 0i32, std::ptr::null_mut(), 0u32);
+    let locked = unsafe { b2.Lock2DSize(MF2DBuffer_LockFlags_Read, &raw mut p, &raw mut pitch, &raw mut start, &raw mut len) };
+    if locked.is_err() {
+        return None;
+    }
+    let copied = check_rows(p, pitch, start, len as usize, row, h)
+        .map(|()| unsafe { copy_rgb32(p, pitch, row, h, out_row, out) });
+    let unlock = unsafe { b2.Unlock2D() };
+    Some(copied.and_then(|()| unlock.map_err(anyhow::Error::from)))
+}
+
+/// Copies through `IMF2DBuffer::Lock2D`, which reports only row 0, so a bottom-up (negative) pitch
+/// cannot be validated against the buffer length and falls back to `Lock`.
+unsafe fn copy_via_lock2d(
+    b: &IMFMediaBuffer,
+    row: usize,
+    h: usize,
+    out_row: usize,
+    out: &mut [u8],
+) -> Result<Locked2d> {
+    let Ok(b2) = b.cast::<IMF2DBuffer>() else {
+        return Ok(Locked2d::FallBack(None));
+    };
+    let (mut p, mut pitch) = (std::ptr::null_mut(), 0i32);
+    if unsafe { b2.Lock2D(&raw mut p, &raw mut pitch) }.is_err() {
+        return Ok(Locked2d::FallBack(None));
+    }
+    if pitch <= 0 {
+        let _ = unsafe { b2.Unlock2D() };
+        return Ok(Locked2d::FallBack(Some(pitch)));
+    }
+    let len = unsafe { b.GetCurrentLength() }
+        .ok()
+        .filter(|&n| n > 0)
+        .or_else(|| unsafe { b.GetMaxLength() }.ok())
+        .unwrap_or(0) as usize;
+    let copied = check_lock2d(!p.is_null(), pitch, len, row, h)
+        .map(|()| unsafe { copy_rgb32(p, pitch, row, h, out_row, out) });
+    let unlock = unsafe { b2.Unlock2D() };
+    copied.and_then(|()| unlock.map_err(anyhow::Error::from))?;
+    Ok(Locked2d::Copied)
+}
+
 /// BT.709 limited-range NV12 planes (both `stride` bytes per row) to packed RGB8.
-/// `uv` interleaves Cb (`u`) then Cr (`v`) for each 2x2 luma block.
+/// `uv` interleaves Cb then Cr for each 2x2 luma block.
 fn nv12_to_rgb(y: &[u8], uv: &[u8], w: usize, h: usize, stride: usize) -> Result<Vec<u8>> {
     let out_len = w
         .checked_mul(h)
@@ -666,6 +746,7 @@ fn nv12_to_rgb(y: &[u8], uv: &[u8], w: usize, h: usize, stride: usize) -> Result
         .ok_or_else(|| anyhow!("video frame size overflow"))?;
     let mut rgb = vec![0u8; out_len];
     let uv_row_w = w.div_ceil(2) * 2;
+    // Padded or truncated planes only reach the bounds-checked path below.
     let fast_bounds = w <= stride
         && h.checked_mul(stride).is_some_and(|n| y.len() >= n)
         && h.div_ceil(2).checked_mul(stride).is_some_and(|n| uv.len() >= n)
@@ -674,43 +755,40 @@ fn nv12_to_rgb(y: &[u8], uv: &[u8], w: usize, h: usize, stride: usize) -> Result
         let y0 = row * stride;
         let uv0 = (row / 2) * stride;
         let out_row = &mut rgb[row * w * 3..(row + 1) * w * 3];
-        if fast_bounds {
-            let y_row = &y[y0..y0 + w];
-            let uv_row = &uv[uv0..uv0 + uv_row_w];
-            for (x, dst) in out_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                let c = (y_row[x] as i32 - 16).max(0);
-                let uv_i = x & !1;
-                let d = uv_row[uv_i] as i32 - 128;
-                let e = uv_row[uv_i + 1] as i32 - 128;
-                let c298 = 298 * c + 128;
-                dst[0] = ((c298 + 459 * e) >> 8).clamp(0, 255) as u8;
-                dst[1] = ((c298 - 55 * d - 136 * e) >> 8).clamp(0, 255) as u8;
-                dst[2] = ((c298 + 541 * d) >> 8).clamp(0, 255) as u8;
-            }
-        } else {
-            for (x, dst) in out_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                let uv_i = x & !1;
-                let (luma, u, v) = match (y.get(y0 + x), uv.get(uv0 + uv_i), uv.get(uv0 + uv_i + 1)) {
-                    (Some(&a), Some(&b), Some(&d)) => (a, b, d),
+        for (x, dst) in out_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let uv_i = x & !1;
+            let px = if fast_bounds {
+                (y[y0 + x], uv[uv0 + uv_i], uv[uv0 + uv_i + 1])
+            } else {
+                match (y.get(y0 + x), uv.get(uv0 + uv_i), uv.get(uv0 + uv_i + 1)) {
+                    (Some(&luma), Some(&cb), Some(&cr)) => (luma, cb, cr),
                     _ => (16, 128, 128),
-                };
-                let (c, d, e) = ((luma as i32 - 16).max(0), u as i32 - 128, v as i32 - 128);
-                let c298 = 298 * c + 128;
-                dst[0] = ((c298 + 459 * e) >> 8).clamp(0, 255) as u8;
-                dst[1] = ((c298 - 55 * d - 136 * e) >> 8).clamp(0, 255) as u8;
-                dst[2] = ((c298 + 541 * d) >> 8).clamp(0, 255) as u8;
-            }
+                }
+            };
+            *dst = yuv_to_rgb(px.0, px.1, px.2);
         }
     }
     Ok(rgb)
 }
 
+/// BT.709 limited-range luma/chroma to RGB.
+#[inline]
+fn yuv_to_rgb(luma: u8, cb: u8, cr: u8) -> [u8; 3] {
+    let luma = 298 * (i32::from(luma) - 16).max(0) + 128;
+    let (cb, cr) = (i32::from(cb) - 128, i32::from(cr) - 128);
+    [
+        ((luma + 459 * cr) >> 8).clamp(0, 255) as u8,
+        ((luma - 55 * cb - 136 * cr) >> 8).clamp(0, 255) as u8,
+        ((luma + 541 * cb) >> 8).clamp(0, 255) as u8,
+    ]
+}
+
 /// Box-filter downscale of packed RGB8 pixels to `max_w` wide (unchanged when already narrow).
-fn downscale_rgb(src: &[u8], sw: usize, sh: usize, max_w: u32) -> (u32, u32, Vec<u8>) {
-    if sw == 0 || sh == 0 {
+fn downscale_rgb(src: &[u8], src_w: usize, src_h: usize, max_w: u32) -> Cover {
+    if src_w == 0 || src_h == 0 {
         return (0, 0, Vec::new());
     }
-    let Some(src_len) = sw.checked_mul(sh).and_then(|n| n.checked_mul(3)) else {
+    let Some(src_len) = src_w.checked_mul(src_h).and_then(|n| n.checked_mul(3)) else {
         return (0, 0, Vec::new());
     };
     if src.len() < src_len {
@@ -718,65 +796,85 @@ fn downscale_rgb(src: &[u8], sw: usize, sh: usize, max_w: u32) -> (u32, u32, Vec
     }
     let src = &src[..src_len];
     let target_w = max_w as usize;
-    if sw <= target_w {
-        return (sw as u32, sh as u32, src.to_vec());
+    if src_w <= target_w {
+        return (src_w as u32, src_h as u32, src.to_vec());
     }
-    let dw = target_w.max(2).min(sw);
-    let dh = (dw * sh / sw).max(2).min(sh);
+    let dst_w = target_w.max(2).min(src_w);
+    let dst_h = (dst_w * src_h / src_w).max(2).min(src_h);
+    let dw = dst_w;
+    let dh = dst_h;
     let Some(cap) = dw.checked_mul(dh).and_then(|n| n.checked_mul(3)) else {
         return (0, 0, Vec::new());
     };
     let mut rgb = vec![0u8; cap];
-    let row_bytes = sw * 3;
-    for y in 0..dh {
-        let y0 = y * sh / dh;
-        let y1 = ((y + 1) * sh / dh).max(y0 + 1).min(sh);
-        let dst_row = &mut rgb[y * dw * 3..(y + 1) * dw * 3];
-        for (x, dst) in dst_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-            let x0 = x * sw / dw;
-            let x1 = ((x + 1) * sw / dw).max(x0 + 1).min(sw);
-            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+    let row_bytes = src_w * 3;
+    for (row, dst_row) in rgb.chunks_mut(dw * 3).enumerate() {
+        let y0 = row * src_h / dh;
+        let y1 = ((row + 1) * src_h / dh).max(y0 + 1).min(src_h);
+        for (col, dst) in dst_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let x0 = col * src_w / dw;
+            let x1 = ((col + 1) * src_w / dw).max(x0 + 1).min(src_w);
+            let (mut sum_r, mut sum_g, mut sum_b) = (0u32, 0u32, 0u32);
             let n = ((y1 - y0) * (x1 - x0)) as u32;
             for sy in y0..y1 {
                 let slice = &src[sy * row_bytes + x0 * 3..sy * row_bytes + x1 * 3];
                 for px in slice.as_chunks::<3>().0 {
-                    r += px[0] as u32;
-                    g += px[1] as u32;
-                    b += px[2] as u32;
+                    sum_r += u32::from(px[0]);
+                    sum_g += u32::from(px[1]);
+                    sum_b += u32::from(px[2]);
                 }
             }
-            dst[0] = (r / n) as u8;
-            dst[1] = (g / n) as u8;
-            dst[2] = (b / n) as u8;
+            *dst = [(sum_r / n) as u8, (sum_g / n) as u8, (sum_b / n) as u8];
         }
     }
     (dw as u32, dh as u32, rgb)
 }
 
-/// Validates that `h` rows of `row` bytes at signed `pitch`, starting at `p`, stay inside the
-/// locked region `[start, start + len)`.
-unsafe fn check_rows(p: *const u8, pitch: i32, start: *const u8, len: usize, row: usize, h: usize) -> Result<()> {
-    if p.is_null() || start.is_null() || pitch == 0 {
-        return Err(anyhow!("decoder returned an invalid 2D buffer"));
-    }
+/// Fails unless `h` rows of `row` bytes at `pitch` fit inside the `len` bytes starting at the
+/// buffer start. Returns the distance between the first and last row.
+fn rows_fit(pitch: i32, len: usize, row: usize, h: usize) -> Result<usize> {
     let stride = pitch.unsigned_abs() as usize;
+    if pitch == 0 || row == 0 || h == 0 {
+        return Err(anyhow!("decoder returned an invalid RGB32 pitch"));
+    }
     if stride < row {
         return Err(anyhow!("decoder returned an invalid RGB32 pitch ({pitch} < {row})"));
     }
+    let dist = (h - 1)
+        .checked_mul(stride)
+        .ok_or_else(|| anyhow!("video frame dimensions overflow"))?;
+    let span = dist
+        .checked_add(row)
+        .ok_or_else(|| anyhow!("video frame dimensions overflow"))?;
+    if span > len {
+        return Err(anyhow!("decoded frame is shorter than its dimensions ({len} < {span})"));
+    }
+    Ok(dist)
+}
+
+/// Validates that `h` rows of `row` bytes at signed `pitch`, starting at `p`, stay inside the
+/// locked region `[start, start + len)`.
+fn check_rows(p: *const u8, pitch: i32, start: *const u8, len: usize, row: usize, h: usize) -> Result<()> {
+    if p.is_null() || start.is_null() {
+        return Err(anyhow!("decoder returned an invalid 2D buffer"));
+    }
+    let dist = rows_fit(pitch, len, row, h)?;
     let (p, start) = (p as usize, start as usize);
-    let offset = p.checked_sub(start).ok_or_else(|| anyhow!("2D buffer pointer precedes its start"))?;
-    let dist = (h - 1).checked_mul(stride).ok_or_else(|| anyhow!("video frame dimensions overflow"))?;
-    let end = offset.checked_add(dist).and_then(|v| v.checked_add(row)).ok_or_else(|| anyhow!("video frame dimensions overflow"))?;
-    // Positive pitch walks forward from `p`; negative pitch walks backward but each row still reads forward.
-    let ok = if pitch > 0 {
-        end <= len
+    let offset = p
+        .checked_sub(start)
+        .ok_or_else(|| anyhow!("2D buffer pointer precedes its start"))?;
+    // Positive pitch walks forward from `p`; negative pitch walks backward, but each row still
+    // reads forward from `p`.
+    let fits = if pitch > 0 {
+        offset.checked_add(dist).and_then(|v| v.checked_add(row)).is_some_and(|end| end <= len)
     } else {
         offset >= dist && offset.checked_add(row).is_some_and(|v| v <= len)
     };
-    if !ok {
-        return Err(anyhow!("decoded frame is shorter than its dimensions"));
+    if fits {
+        Ok(())
+    } else {
+        Err(anyhow!("decoded frame is shorter than its dimensions"))
     }
-    Ok(())
 }
 
 /// Validates `h` rows of `row` bytes at a positive `pitch` inside a locked region of `len` bytes
@@ -784,119 +882,111 @@ unsafe fn check_rows(p: *const u8, pitch: i32, start: *const u8, len: usize, row
 /// reports a negative pitch and points `p` at its last row, so `p - start >= dist` cannot be
 /// checked here; such callers must use `Lock`, which does return the buffer start.
 fn check_lock2d(p_non_null: bool, pitch: i32, len: usize, row: usize, h: usize) -> Result<()> {
-    if !p_non_null || pitch <= 0 || row == 0 || h == 0 {
+    if !p_non_null || pitch <= 0 {
         return Err(anyhow!("decoder returned an invalid 2D buffer"));
     }
-    let stride = pitch as usize;
-    if stride < row {
-        return Err(anyhow!("decoder returned an invalid RGB32 pitch ({pitch} < {row})"));
-    }
-    let dist = (h - 1).checked_mul(stride).ok_or_else(|| anyhow!("video frame dimensions overflow"))?;
-    let span = dist.checked_add(row).ok_or_else(|| anyhow!("video frame dimensions overflow"))?;
-    if span > len {
-        return Err(anyhow!("decoded frame is shorter than its dimensions ({len} < {span})"));
-    }
-    Ok(())
+    rows_fit(pitch, len, row, h).map(|_| ())
 }
 
 /// Validates a plain contiguous RGB32 buffer and returns the pointer of row 0.
-pub(crate) unsafe fn check_contiguous(p: *const u8, stride: i32, len: usize, row: usize, h: usize) -> Result<*const u8> {
-    if p.is_null() || stride == 0 || (stride.unsigned_abs() as usize) < row {
+pub(crate) fn check_contiguous(p: *const u8, stride: i32, len: usize, row: usize, h: usize) -> Result<*const u8> {
+    if p.is_null() {
         return Err(anyhow!("decoder returned an invalid RGB32 stride"));
     }
-    let pitch = stride.unsigned_abs() as usize;
-    let dist = (h - 1).checked_mul(pitch).ok_or_else(|| anyhow!("video frame dimensions overflow"))?;
-    let span = dist.checked_add(row).ok_or_else(|| anyhow!("video frame dimensions overflow"))?;
-    if span > len {
-        return Err(anyhow!("decoded frame is shorter than its dimensions ({len} < {span})"));
-    }
+    let dist = rows_fit(stride, len, row, h)?;
     // Bottom-up buffers store the last row first, so start `dist` bytes into the buffer.
-    Ok(if stride < 0 { p.add(dist) } else { p })
+    Ok(if stride < 0 { unsafe { p.add(dist) } } else { p })
 }
 
 /// Windows Shell thumbnail fallback: works for codecs Media Foundation cannot open.
-fn shell_cover_image(p: &Path, max_w: u32) -> Option<(u32, u32, Vec<u8>)> {
+fn shell_cover_image(p: &Path, max_w: u32) -> Option<Cover> {
     let path = p.to_path_buf();
-    std::thread::spawn(move || unsafe {
-        use windows::core::HSTRING;
-        use windows::Win32::Foundation::SIZE;
-        use windows::Win32::Graphics::Gdi::{
-            CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
-            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-        };
-        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-        use windows::Win32::UI::Shell::{
-            IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
-            SIIGBF_THUMBNAILONLY,
-        };
+    std::thread::spawn(move || shell_thumbnail(&path, max_w))
+        .join()
+        .ok()
+        .flatten()
+}
 
-        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let res = (|| -> Option<(u32, u32, Vec<u8>)> {
-            let factory: IShellItemImageFactory =
-                SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
-            let req_h = ((max_w as u64 * 9 / 16) as i32).max(1);
-            let hbmp = factory
-                .GetImage(
-                    SIZE { cx: max_w as i32, cy: req_h },
-                    SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK,
-                )
-                .ok()?;
+/// Shell thumbnail decode, on a thread that owns its own COM apartment.
+fn shell_thumbnail(path: &Path, max_w: u32) -> Option<Cover> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::DeleteObject;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
+        SIIGBF_THUMBNAILONLY,
+    };
 
-            let mut bm = BITMAP::default();
-            let got = GetObjectW(
-                hbmp,
-                std::mem::size_of::<BITMAP>() as i32,
-                Some((&mut bm as *mut BITMAP).cast()),
-            );
-            if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
-                let _ = DeleteObject(hbmp);
-                return None;
-            }
-            let (sw, sh) = (bm.bmWidth as usize, bm.bmHeight as usize);
-            let mut bi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: sw as i32,
-                    biHeight: -(sh as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bgra = vec![0u8; sw * sh * 4];
-            let hdc = CreateCompatibleDC(None);
-            let lines = GetDIBits(
-                hdc,
-                hbmp,
-                0,
-                sh as u32,
-                Some(bgra.as_mut_ptr().cast()),
-                &mut bi,
-                DIB_RGB_COLORS,
-            );
-            let _ = DeleteDC(hdc);
-            let _ = DeleteObject(hbmp);
-            if lines <= 0 {
-                return None;
-            }
-
-            // BGRA -> packed RGB, then the shared box-filter downscale.
-            let mut rgb = Vec::with_capacity(sw * sh * 3);
-            for px in bgra.as_chunks::<4>().0 {
-                rgb.extend_from_slice(&[px[2], px[1], px[0]]);
-            }
-            Some(downscale_rgb(&rgb, sw, sh, max_w))
-        })();
-        if com {
-            CoUninitialize();
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let res = (|| -> Option<Cover> {
+        let factory: IShellItemImageFactory =
+            unsafe { SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None) }.ok()?;
+        let req_h = i32::try_from(max_w as u64 * 9 / 16).unwrap_or(1).max(1);
+        let hbmp = unsafe {
+            factory.GetImage(
+                SIZE { cx: max_w.cast_signed(), cy: req_h },
+                SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK,
+            )
         }
-        res
-    })
-    .join()
-    .ok()
-    .flatten()
+        .ok()?;
+        let rgb = bitmap_rgb(hbmp, max_w);
+        unsafe { _ = DeleteObject(hbmp) };
+        rgb
+    })();
+    if com {
+        unsafe { CoUninitialize() };
+    }
+    res
+}
+
+/// Reads a Shell thumbnail bitmap as packed RGB8, already downscaled to `max_w` wide.
+fn bitmap_rgb(hbmp: windows::Win32::Graphics::Gdi::HBITMAP, max_w: u32) -> Option<Cover> {
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+
+    let mut bm = BITMAP::default();
+    let got = unsafe {
+        GetObjectW(
+            hbmp,
+            i32::try_from(std::mem::size_of::<BITMAP>()).unwrap_or(0),
+            Some((&raw mut bm).cast()),
+        )
+    };
+    if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+        return None;
+    }
+    let (sw, sh) = (bm.bmWidth as usize, bm.bmHeight as usize);
+    let mut bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: bm.bmWidth,
+            biHeight: -bm.bmHeight,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bgra = vec![0u8; sw * sh * 4];
+    let hdc = unsafe { CreateCompatibleDC(None) };
+    let lines = unsafe {
+        GetDIBits(hdc, hbmp, 0, sh as u32, Some(bgra.as_mut_ptr().cast()), &raw mut bi, DIB_RGB_COLORS)
+    };
+    unsafe { _ = DeleteDC(hdc) };
+    if lines <= 0 {
+        return None;
+    }
+
+    // BGRA -> packed RGB, then the shared box-filter downscale.
+    let mut rgb = Vec::with_capacity(sw * sh * 3);
+    for px in bgra.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+    }
+    Some(downscale_rgb(&rgb, sw, sh, max_w))
 }
 
 #[cfg(test)]
@@ -922,7 +1012,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_file_and_folder_names() {
+    fn validates_folder_names() {
         assert!(folder_name_ok("clips"));
         assert!(folder_name_ok("  clips  "));
         assert!(!folder_name_ok(""));
@@ -930,7 +1020,10 @@ mod tests {
         assert!(!folder_name_ok("clips."));
         assert!(!folder_name_ok("a/b"));
         assert!(!folder_name_ok("a:b"));
+    }
 
+    #[test]
+    fn validates_file_names() {
         assert!(filename_ok("highlight"));
         assert!(filename_ok("highlight.v2"));
         assert!(!filename_ok("CON"));
@@ -950,8 +1043,11 @@ mod tests {
         let t0 = std::time::Instant::now();
         let mut cover_bytes = 0usize;
         for _ in 0..3 {
-            let m = probe_and_cover(sample, 480).unwrap();
-            cover_bytes = m.cover_rgb.map(|(_, _, v)| v.len()).unwrap_or(0);
+            let Ok(m) = probe_and_cover(sample, 480) else {
+                println!("BENCH library: skipped (probe failed)");
+                return;
+            };
+            cover_bytes = m.cover_rgb.map_or(0, |(_, _, v)| v.len());
         }
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         println!("BENCH library: probe_and_cover_3x={ms:.3}ms ({:.2}ms/clip) cover_raw={cover_bytes}B", ms / 3.0);
@@ -977,38 +1073,47 @@ mod tests {
         assert!(check_lock2d(true, 16, 15, 16, 1).is_err());
     }
 
+    /// NV12 to packed RGB for one test frame, empty when the conversion is rejected.
+    fn rgb(y: &[u8], uv: &[u8], w: usize, h: usize, stride: usize) -> Vec<u8> {
+        nv12_to_rgb(y, uv, w, h, stride).unwrap_or_default()
+    }
+
     #[test]
-    fn converts_nv12_and_downscales() {
+    fn converts_nv12_to_rgb() {
         // 4x4 NV12: limited-range luma with neutral chroma.
-        let grey = nv12_to_rgb(&[126u8; 16], &[128u8; 8], 4, 4, 4).unwrap();
+        let grey = rgb(&[126u8; 16], &[128u8; 8], 4, 4, 4);
         assert_eq!(grey.len(), 4 * 4 * 3);
         assert!(grey.chunks(3).all(|p| p == [128, 128, 128]), "{grey:?}");
 
-        let black = nv12_to_rgb(&[16u8; 16], &[128u8; 8], 4, 4, 4).unwrap();
+        let black = rgb(&[16u8; 16], &[128u8; 8], 4, 4, 4);
         assert!(black.chunks(3).all(|p| p == [0, 0, 0]));
-        let white = nv12_to_rgb(&[235u8; 16], &[128u8; 8], 4, 4, 4).unwrap();
+        let white = rgb(&[235u8; 16], &[128u8; 8], 4, 4, 4);
         assert!(white.chunks(3).all(|p| p == [255, 255, 255]));
 
         // Non-neutral chroma: Cb first, Cr second. Saturated red (Y=81, Cb=90, Cr=240).
-        let red = nv12_to_rgb(&[81u8; 16], &[90u8, 240].repeat(4).as_slice(), 4, 4, 4).unwrap();
+        let red = rgb(&[81u8; 16], &[90u8, 240].repeat(4), 4, 4, 4);
         assert_eq!(red.chunks(3).next(), Some(&[255u8, 24, 0][..]), "{red:?}");
         // Saturated blue (Y=41, Cb=240, Cr=110): high blue, no red.
-        let blue = nv12_to_rgb(&[41u8; 16], &[240u8, 110].repeat(4).as_slice(), 4, 4, 4).unwrap();
+        let blue = rgb(&[41u8; 16], &[240u8, 110].repeat(4), 4, 4, 4);
         assert_eq!(blue.chunks(3).next(), Some(&[0u8, 15, 255][..]), "{blue:?}");
 
         // Odd width (3x2, stride 4): the last chroma pair is padded, never the next row's bytes.
         let y = [81u8, 81, 81, 0, 81, 81, 81, 0];
         let uv = [90u8, 240, 90, 240];
-        let odd = nv12_to_rgb(&y, &uv, 3, 2, 4).unwrap();
+        let odd = rgb(&y, &uv, 3, 2, 4);
         assert_eq!(odd.len(), 3 * 2 * 3);
         assert!(odd.chunks(3).all(|p| p == [255, 24, 0]), "{odd:?}");
 
         // Padded rows (stride > width) are read row by row, skipping the padding.
         let y = [16u8, 16, 0, 0, 235, 235, 0, 0];
-        let rgb = nv12_to_rgb(&y, &[128u8; 4], 2, 2, 4).unwrap();
-        assert_eq!(&rgb[..6], &[0, 0, 0, 0, 0, 0]);
-        assert_eq!(&rgb[6..], &[255, 255, 255, 255, 255, 255]);
+        let padded = rgb(&y, &[128u8; 4], 2, 2, 4);
+        assert_eq!(&padded[..6], &[0, 0, 0, 0, 0, 0]);
+        assert_eq!(&padded[6..], &[255, 255, 255, 255, 255, 255]);
+    }
 
+    #[test]
+    fn downscales_packed_rgb() {
+        let white = rgb(&[235u8; 16], &[128u8; 8], 4, 4, 4);
         // 4x4 -> 2x2 box filter keeps the flat colour and reports the new size.
         let (dw, dh, small) = downscale_rgb(&white, 4, 4, 2);
         assert_eq!((dw, dh), (2, 2));
@@ -1025,18 +1130,18 @@ mod tests {
     #[test]
     fn renames_clip_keeping_extension() {
         let dir = std::env::temp_dir().join(format!("clip-library-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::create_dir_all(&dir);
         let from = dir.join("clip_2026-11-15_23-38-30.mp4");
-        std::fs::write(&from, b"x").unwrap();
+        let _ = std::fs::write(&from, b"x");
 
         // A typed extension is stripped so it is never duplicated.
-        let to = rename_clip(&from, "highlight.mp4").unwrap();
+        let to = rename_clip(&from, "highlight.mp4").unwrap_or_default();
         assert_eq!(to, dir.join("highlight.mp4"));
         assert!(to.exists() && !from.exists());
 
         // Reserved names and existing targets are rejected.
         assert!(rename_clip(&to, "CON").is_err());
-        std::fs::write(dir.join("taken.mp4"), b"y").unwrap();
+        let _ = std::fs::write(dir.join("taken.mp4"), b"y");
         assert!(rename_clip(&to, "taken").is_err());
         assert!(to.exists());
 

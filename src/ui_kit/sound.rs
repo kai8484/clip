@@ -30,7 +30,7 @@ pub fn play_saved(volume: u32) {
         play(SAVED_WAV);
         return;
     }
-    let mut guard = SAVED_SCALED.lock().unwrap();
+    let mut guard = SAVED_SCALED.lock().unwrap_or_else(|poison| poison.into_inner());
     // Stop any async playback before replacing the in-memory buffer.
     unsafe {
         let _ = PlaySoundW(PCWSTR::null(), HMODULE::default(), SND_ASYNC);

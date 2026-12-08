@@ -99,7 +99,7 @@ export default {
     if (!SLUG_RE.test(name)) {
       return notFound();
     }
-    return serveCached(request, ctx, () => handlePage(request, env, url, name), true);
+    return serveCached(request, ctx, () => handlePage(request, env, url, name));
   },
 
   // Hourly Cron trigger: deletes objects whose age exceeds the current TTL setting.
@@ -112,7 +112,7 @@ export default {
 // cacheable; misses are (re)stored in the background, but only when the response is actually
 // cacheable. Expiring responses (a short max-age from a shortened TTL) must never be pinned at the
 // edge, otherwise they would outlive the TTL they were capped for.
-async function serveCached(request, ctx, render, varyUserAgent = false) {
+async function serveCached(request, ctx, render) {
   if (request.method !== "GET" || !edgeCache) {
     return render();
   }
@@ -120,30 +120,16 @@ async function serveCached(request, ctx, render, varyUserAgent = false) {
     return render();
   }
 
-  const cacheKey = varyUserAgent ? userAgentCacheKey(request) : request;
-  const cached = await edgeCache.match(cacheKey);
+  const cached = await edgeCache.match(request);
   if (cached) {
     return cached;
   }
 
   const response = await render();
   if (response.status === 200 && isCacheableResponse(response)) {
-    ctx?.waitUntil(edgeCache.put(cacheKey, response.clone()));
+    ctx?.waitUntil(edgeCache.put(request, response.clone()));
   }
   return response;
-}
-
-// Discord's crawler is answered with a redirect (never cached), but the edge cache is keyed by URL
-// and ignores Vary. Split the cache key by user-agent class so a cached browser page can never be
-// served to Discord, or a Discord response to a browser.
-function userAgentCacheKey(request) {
-  const url = new URL(request.url);
-  url.searchParams.set("__embed", isDiscordBot(request) ? "discord" : "browser");
-  return new Request(url.toString(), { method: "GET" });
-}
-
-function isDiscordBot(request) {
-  return /discordbot/i.test(request.headers.get("User-Agent") || "");
 }
 
 // A response is only stored at the edge when its Cache-Control opts into a positive lifetime.
@@ -563,22 +549,6 @@ async function handlePage(request, env, url, slug) {
     return notFound();
   }
 
-  // Discord's crawler renders an HTML OpenGraph page as an embed box and falls back to the URL
-  // slug as a blue title when og:title is missing. Bounce it straight to the MP4 instead: Discord
-  // then shows a native video player with just the link, no embed box and no title. no-store keeps
-  // the redirect out of the edge cache so it can never be served to a browser (or vice versa).
-  if (isDiscordBot(request)) {
-    return new Response(null, {
-      status: 302,
-      headers: withSecurityHeaders(
-        new Headers({
-          Location: `${url.origin}/${slug}.mp4`,
-          "Cache-Control": "no-store",
-        }),
-      ),
-    });
-  }
-
   const headers = new Headers({
     "Content-Type": "text/html; charset=utf-8",
     "Cache-Control": pageCacheControl(ttlSeconds, remaining),
@@ -602,7 +572,7 @@ async function handlePage(request, env, url, slug) {
   const titleTag = `  <title>${escTitle} — clip</title>\n`;
   const escPageUrl = escapeHtml(pageUrl);
   const escVideoUrl = escapeHtml(videoUrl);
-  const componentEmbedTag = buildComponentEmbedTag(title, pageUrl, videoUrl);
+  const componentEmbedTag = buildComponentEmbedTag(videoUrl);
 
   const ogDimTags =
     width && height
@@ -1408,19 +1378,13 @@ function escapeHtml(s) {
     .replace(/'/g, "&#39;");
 }
 
-function escapeDiscordMarkdown(s) {
-  return String(s).replace(/([\\*_~`<>|#[\]()])/g, "\\$1");
-}
-
-function serializeComponentEmbed(title, pageUrl, videoUrl) {
+// A bare Components V2 Media Gallery is the root component: no Container (17) wrapper and no Text
+// Display (10) title, so Discord renders the video alone with no embed box or blue slug title.
+function serializeComponentEmbed(videoUrl) {
   const payload = {
     component: {
       type: 17,
       components: [
-        {
-          type: 10,
-          content: `### [${escapeDiscordMarkdown(title)}](${pageUrl})`,
-        },
         {
           type: 12,
           items: [{ media: { url: videoUrl } }],
@@ -1437,24 +1401,11 @@ function serializeComponentEmbed(title, pageUrl, videoUrl) {
     .replace(/\u2029/g, "\\u2029");
 }
 
-function buildComponentEmbedTag(title, pageUrl, videoUrl) {
-  const safePageUrl = String(pageUrl);
-  const safeVideoUrl = String(videoUrl);
-  let jsonText = serializeComponentEmbed(title, safePageUrl, safeVideoUrl);
+function buildComponentEmbedTag(videoUrl) {
+  const jsonText = serializeComponentEmbed(String(videoUrl));
 
   if (TEXT_ENCODER.encode(jsonText).byteLength > COMPONENT_EMBED_MAX_BYTES) {
-    let fitted = null;
-    for (let len = Math.min(title.length, 120); len >= 1; len -= 10) {
-      const candidate = serializeComponentEmbed(`${title.slice(0, len)}...`, safePageUrl, safeVideoUrl);
-      if (TEXT_ENCODER.encode(candidate).byteLength <= COMPONENT_EMBED_MAX_BYTES) {
-        fitted = candidate;
-        break;
-      }
-    }
-    if (!fitted) {
-      return "";
-    }
-    jsonText = fitted;
+    return "";
   }
 
   return `  <script id="discord:component-embed" type="application/json">${jsonText}</script>\n`;

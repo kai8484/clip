@@ -363,15 +363,25 @@ test("the clip page puts a compact download clip software CTA and 5 distinct dan
   // The surrounding page contract must survive the extra markup.
   assert.match(html, /<meta property="og:video" content="https:\/\/clips\.test\/cta\.mp4" \/>/);
   assert.match(html, /<script id="discord:component-embed" type="application\/json">/);
+  const embedJson = JSON.parse(
+    html.match(/<script id="discord:component-embed" type="application\/json">([\s\S]*?)<\/script>/)[1],
+  );
+  assert.equal(embedJson.component.type, 17);
+  assert.equal(embedJson.component.components.length, 1);
+  assert.equal(embedJson.component.components[0].type, 12);
+  assert.deepEqual(embedJson.component.components[0].items, [
+    { media: { url: "https://clips.test/cta.mp4" } },
+  ]);
   assert.match(html, /Download MP4<\/a>/);
 });
 
-test("Discordbot is redirected to the MP4 while a browser gets the HTML watch page", async () => {
+test("Discordbot gets the HTML watch page with a Components V2 Container Media Gallery embed", async () => {
   const bucket = new MockBucket();
   await upload(bucket, "embed", mp4Body("embed"));
 
-  // Discord's crawler gets a 302 straight to the video so it renders a native player with no
-  // embed box and no title (case-insensitive User-Agent match).
+  // Discord's crawler is served the same HTML page as a browser, and the component embed it reads
+  // is a type 12 Media Gallery inside a type 17 Container with no Text Display (10) title, so
+  // Discord renders the video with no embed box and no blue slug title.
   for (const method of ["GET", "HEAD"]) {
     const botRes = await get(bucket, "/embed", {
       method,
@@ -379,13 +389,42 @@ test("Discordbot is redirected to the MP4 while a browser gets the HTML watch pa
         "User-Agent": "Mozilla/5.0 (compatible; DiScOrDbOt/2.0; +https://discordapp.com)",
       },
     });
-    assert.equal(botRes.status, 302, `${method} should redirect Discordbot`);
-    assert.equal(botRes.headers.get("Location"), "https://clips.test/embed.mp4");
-    assert.equal(botRes.headers.get("Cache-Control"), "no-store");
-    assert.equal(await botRes.text(), "");
+    assert.equal(botRes.status, 200, `${method} should serve HTML to Discordbot`);
+    assert.equal(botRes.headers.get("Content-Type"), "text/html; charset=utf-8");
+    if (method === "HEAD") continue;
+
+    const html = await botRes.text();
+    const tagMatch = html.match(
+      /<script id="discord:component-embed" type="application\/json">([\s\S]*?)<\/script>/,
+    );
+    assert.ok(tagMatch, "Discordbot HTML should carry the component embed JSON");
+    const payload = JSON.parse(tagMatch[1]);
+    assert.deepEqual(payload, {
+      component: {
+        type: 17,
+        components: [
+          {
+            type: 12,
+            items: [{ media: { url: "https://clips.test/embed.mp4" } }],
+          },
+        ],
+      },
+    });
+    assert.equal(payload.component.type, 17, "must wrap in a Container");
+    assert.equal(payload.component.components.length, 1);
+    assert.equal(payload.component.components[0].type, 12);
+    assert.equal(
+      payload.component.components[0].items[0].media.url,
+      "https://clips.test/embed.mp4",
+    );
+    assert.equal(
+      payload.component.components.some((c) => c.type === 10),
+      false,
+      "must not carry any Text Display (type 10) title",
+    );
   }
 
-  // A missing clip still 404s for Discordbot instead of redirecting to a dead MP4.
+  // A missing clip still 404s for Discordbot.
   const missing = await get(bucket, "/nope", {
     headers: { "User-Agent": "Discordbot/2.0" },
   });

@@ -5,6 +5,9 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 description = "clip instant-replay recorder (GPUI UI)"
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "clip"
 path = "src/main.rs"

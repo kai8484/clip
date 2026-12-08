@@ -57,7 +57,9 @@ fn write_inner(job: &Job) -> Result<()> {
 
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 2)?;
-        let attrs = attrs.unwrap();
+        let Some(attrs) = attrs else {
+            bail!("sink writer attributes were not created");
+        };
         attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
         attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
         // No MF_MPEG4SINK_MOOV_BEFORE_MDAT here: the sink fails Finalize with E_ACCESSDENIED on
@@ -97,7 +99,10 @@ fn write_inner(job: &Job) -> Result<()> {
                 let t = time_of(ai as i64);
                 let d = time_of((ai + frames) as i64) - t;
                 let bytes = std::slice::from_raw_parts(audio[ai * 2..].as_ptr() as *const u8, frames * FRAME_BYTES);
-                writer.WriteSample(a_stream.unwrap(), &mf::sample(bytes, t, d)?)?;
+                let Some(stream) = a_stream else {
+                    bail!("audio stream missing while audio samples remain");
+                };
+                writer.WriteSample(stream, &mf::sample(bytes, t, d)?)?;
                 ai += frames;
             } else {
                 let p = &job.packets[vi];
@@ -248,12 +253,12 @@ fn read_boxes(f: &mut File, len: u64) -> io::Result<Vec<TopBox>> {
         let mut h = [0u8; 16];
         f.seek(SeekFrom::Start(pos))?;
         f.read_exact(&mut h[..8])?;
-        let mut size = u32::from_be_bytes(h[..4].try_into().unwrap()) as u64;
+        let mut size = u32::from_be_bytes(std::array::from_fn(|i| h[i])) as u64;
         let kind = [h[4], h[5], h[6], h[7]];
         let mut header = 8u64;
         if size == 1 {
             f.read_exact(&mut h[8..16])?;
-            size = u64::from_be_bytes(h[8..16].try_into().unwrap());
+            size = u64::from_be_bytes(std::array::from_fn(|i| h[8 + i]));
             header = 16;
         } else if size == 0 {
             size = len - pos;
@@ -326,7 +331,7 @@ fn patch_chunk_offsets(body: &mut [u8], boxes: &[TopBox], starts: &[u64], depth:
     }
     let mut pos = 0usize;
     while pos + 8 <= body.len() {
-        let size32 = u32::from_be_bytes(body[pos..pos + 4].try_into().unwrap()) as u64;
+        let size32 = u32::from_be_bytes(std::array::from_fn(|i| body[pos + i])) as u64;
         let kind = [body[pos + 4], body[pos + 5], body[pos + 6], body[pos + 7]];
         let (size, header) = match size32 {
             0 => ((body.len() - pos) as u64, 8usize),
@@ -334,7 +339,7 @@ fn patch_chunk_offsets(body: &mut [u8], boxes: &[TopBox], starts: &[u64], depth:
                 if pos + 16 > body.len() {
                     bail!("truncated MP4 box header");
                 }
-                (u64::from_be_bytes(body[pos + 8..pos + 16].try_into().unwrap()), 16)
+                (u64::from_be_bytes(std::array::from_fn(|i| body[pos + 8 + i])), 16)
             }
             n => (n, 8),
         };
@@ -360,7 +365,7 @@ fn patch_offsets(body: &mut [u8], wide: bool, boxes: &[TopBox], starts: &[u64]) 
     if body.len() < 8 {
         bail!("short chunk offset box");
     }
-    let count = u32::from_be_bytes(body[4..8].try_into().unwrap()) as usize;
+    let count = u32::from_be_bytes(std::array::from_fn(|i| body[4 + i])) as usize;
     let width = if wide { 8 } else { 4 };
     let end = count
         .checked_mul(width)
@@ -372,9 +377,9 @@ fn patch_offsets(body: &mut [u8], wide: bool, boxes: &[TopBox], starts: &[u64]) 
     for k in 0..count {
         let at = 8 + k * width;
         let old = if wide {
-            u64::from_be_bytes(body[at..at + 8].try_into().unwrap())
+            u64::from_be_bytes(std::array::from_fn(|i| body[at + i]))
         } else {
-            u32::from_be_bytes(body[at..at + 4].try_into().unwrap()) as u64
+            u32::from_be_bytes(std::array::from_fn(|i| body[at + i])) as u64
         };
         let new = old as i64 + shift_of(old, boxes, starts);
         if new < 0 {

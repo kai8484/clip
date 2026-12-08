@@ -1,6 +1,9 @@
 //! Persistent configuration (`data\config.json`).
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
 use std::path::PathBuf;
 
 use crate::log::{app_dir, exe_dir};
@@ -49,6 +52,114 @@ pub enum VideoCodec {
     Hevc,
 }
 
+/// One audio capture source that can be recorded with a clip.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AudioChannel {
+    /// Audio of the detected fullscreen game process.
+    Game,
+    /// Everything else playing on the system (Discord, music, ...).
+    Desktop,
+    /// Microphone.
+    Mic,
+}
+
+impl AudioChannel {
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Game => 1 << 0,
+            Self::Desktop => 1 << 1,
+            Self::Mic => 1 << 2,
+        }
+    }
+}
+
+/// Set of audio sources recorded with a clip. Serializes flat as the legacy
+/// `game_audio` / `desktop_audio` / `mic_audio` booleans in `config.json`, so
+/// existing config files keep loading unchanged.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AudioChannels(u8);
+
+impl Default for AudioChannels {
+    fn default() -> Self {
+        Self(AudioChannel::Game.bit() | AudioChannel::Desktop.bit())
+    }
+}
+
+impl AudioChannels {
+    /// Channel set containing only `channel`.
+    #[must_use]
+    pub const fn only(channel: AudioChannel) -> Self {
+        Self(channel.bit())
+    }
+
+    #[must_use]
+    pub fn contains(self, channel: AudioChannel) -> bool {
+        self.0 & channel.bit() != 0
+    }
+
+    pub fn set(&mut self, channel: AudioChannel, on: bool) {
+        if on {
+            self.0 |= channel.bit();
+        } else {
+            self.0 &= !channel.bit();
+        }
+    }
+
+    pub fn toggle(&mut self, channel: AudioChannel) {
+        self.0 ^= channel.bit();
+    }
+
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[must_use]
+    pub fn count(self) -> u32 {
+        self.0.count_ones()
+    }
+}
+
+impl Serialize for AudioChannels {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry("game_audio", &self.contains(AudioChannel::Game))?;
+        map.serialize_entry("desktop_audio", &self.contains(AudioChannel::Desktop))?;
+        map.serialize_entry("mic_audio", &self.contains(AudioChannel::Mic))?;
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for AudioChannels {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AudioChannelsVisitor;
+
+        impl<'de> Visitor<'de> for AudioChannelsVisitor {
+            type Value = AudioChannels;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("audio channel booleans")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut channels = AudioChannels::default();
+                while let Some(key) = map.next_key::<&str>()? {
+                    let on = map.next_value::<bool>()?;
+                    match key {
+                        "game_audio" => channels.set(AudioChannel::Game, on),
+                        "desktop_audio" => channels.set(AudioChannel::Desktop, on),
+                        "mic_audio" => channels.set(AudioChannel::Mic, on),
+                        _ => {}
+                    }
+                }
+                Ok(channels)
+            }
+        }
+
+        deserializer.deserialize_map(AudioChannelsVisitor)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -63,14 +174,12 @@ pub struct Config {
     pub codec: VideoCodec,
     /// Maximum output height (0 = native, 1080 = 1080p, 720 = 720p).
     pub max_height: u32,
-    /// Game audio (auto-detected fullscreen process; see `game`).
-    pub game_audio: bool,
+    /// Enabled audio sources (game, desktop, microphone), stored flat in `config.json`.
+    #[serde(flatten)]
+    pub audio_channels: AudioChannels,
     pub game_volume: u32,
-    /// Desktop audio (everything else: Discord, music, etc.).
-    pub desktop_audio: bool,
     pub desktop_volume: u32,
-    /// Microphone (off by default). Empty `mic_device` = Windows default.
-    pub mic_audio: bool,
+    /// Microphone volume. Empty `mic_device` = Windows default.
     pub mic_volume: u32,
     pub mic_device: String,
     pub capture_mode: CaptureMode,
@@ -130,11 +239,9 @@ impl Default for Config {
             bitrate_mbps: 2,
             codec: VideoCodec::H264,
             max_height: 720,
-            game_audio: true,
+            audio_channels: AudioChannels::default(),
             game_volume: 100,
-            desktop_audio: true,
             desktop_volume: 100,
-            mic_audio: false,
             mic_volume: 100,
             mic_device: String::new(),
             capture_mode: CaptureMode::GamesOnly,
@@ -156,8 +263,13 @@ impl Config {
         (self.enabled, self.fps, self.bitrate_mbps, self.codec, self.max_height)
     }
 
+    #[must_use]
+    pub fn audio_enabled(&self, channel: AudioChannel) -> bool {
+        self.audio_channels.contains(channel)
+    }
+
     pub fn audio_on(&self) -> bool {
-        self.game_audio || self.desktop_audio || self.mic_audio
+        !self.audio_channels.is_empty()
     }
 
     pub fn sanitize(&mut self) {
@@ -209,7 +321,7 @@ impl Config {
     /// Estimated RAM usage while recording (MB), matching Task Manager: app overhead (~40 MB),
     /// raw audio, and encoded video (typical bitrate averages ~10% of the cap).
     pub fn typical_ram_mb(&self) -> u32 {
-        let channels = self.game_audio as u32 + self.desktop_audio as u32 + self.mic_audio as u32;
+        let channels = self.audio_channels.count();
         let audio = channels * self.seconds * 192 / 1000;
         let video = self.bitrate_mbps * self.seconds / 80;
         (40 + audio + video).div_ceil(10) * 10
@@ -299,5 +411,27 @@ mod tests {
             assert_eq!(serde_json::from_str::<CaptureMode>(&stored).unwrap(), mode, "round-trip {name}");
         }
         assert_eq!(CaptureMode::from("unknown".to_string()), CaptureMode::GamesOnly);
+    }
+
+    #[test]
+    fn audio_channels_keep_flat_legacy_json_shape() {
+        let legacy = r#"{"enabled":true,"game_audio":false,"desktop_audio":true,"mic_audio":true}"#;
+        let cfg: Config = serde_json::from_str(legacy).unwrap();
+        assert!(!cfg.audio_enabled(AudioChannel::Game));
+        assert!(cfg.audio_enabled(AudioChannel::Desktop));
+        assert!(cfg.audio_enabled(AudioChannel::Mic));
+
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(saved.contains("\"game_audio\":false"), "saved: {saved}");
+        assert!(saved.contains("\"desktop_audio\":true"), "saved: {saved}");
+        assert!(saved.contains("\"mic_audio\":true"), "saved: {saved}");
+        let reloaded: Config = serde_json::from_str(&saved).unwrap();
+        assert_eq!(reloaded.audio_channels, cfg.audio_channels);
+
+        // Missing channel keys fall back to the defaults (game + desktop on, mic off).
+        let partial: Config = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert!(partial.audio_enabled(AudioChannel::Game));
+        assert!(partial.audio_enabled(AudioChannel::Desktop));
+        assert!(!partial.audio_enabled(AudioChannel::Mic));
     }
 }

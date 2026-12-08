@@ -29,25 +29,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use clip::app::clips::{ClipEntry, ClipUploadStateEvent};
 use clip::app::mode::Window as ClipWindow;
 use clip::app::runtime::SharedApp;
-use clip::app::state::{FrontendConfig, RecorderState};
-use clip::app::update::{UpdatePhase, UpdateStatus};
+use clip::app::state::{FrontendConfig, RecorderState, RecorderStatus};
+use clip::app::update::{UpdateState, UpdateStatus};
 use clip::log::{exe_dir, log};
 use clip::ui_kit::window::find_current_process_window;
 
-use crate::clips_view::{ClipsEvent, ClipsView};
+use crate::clips_view::{ClipsEvent, ClipsSync, ClipsView};
 use crate::cloudflare_view::{CloudflareEvent, CloudflareView, R2Action};
 use crate::modals::{
     ConfirmEvent, ConfirmModal, ConfirmSpec, InstallEvent, InstallModal, RenameEvent, RenameModal,
 };
 use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::theme::{
-    self, BG, BORDER, CLOSE_HOVER, CONTROL_HOVER, DANGER, FS_MD, FS_SM, LIVE, MUTED,
-    RADIUS, SURFACE, TEXT, TITLEBAR_HEIGHT, TOOLBAR_HEIGHT,
+    self, BG, BORDER, CLOSE_HOVER, CONTROL_HOVER, DANGER, FS_MD, FS_SM, LIVE, MUTED, RADIUS,
+    SURFACE, TEXT, TITLEBAR_HEIGHT, TOOLBAR_HEIGHT,
 };
 use crate::trimmer_view::{TrimmerEvent, TrimmerView};
 use crate::widgets::{
     button, format_bytes, plural, segmented_control, spawn_bg, toggle_switch, ButtonSize,
-    ButtonVariant,
+    ButtonVariant, Check,
 };
 
 pub use crate::theme::{WINDOW_HEIGHT, WINDOW_MIN_HEIGHT, WINDOW_WIDTH};
@@ -80,14 +80,21 @@ impl Tab {
     }
 }
 
-/// The modal currently covering the shell. Only one dialog can be open at a time.
-enum Modal {
-    Install(Entity<InstallModal>),
-    Rename(Entity<RenameModal>),
-    Confirm(Entity<ConfirmModal>),
+/// The one open dialog, with the subscription that keeps its events flowing.
+struct Dialog {
+    body: DialogBody,
+    _subscription: Subscription,
 }
 
-/// Action executed when the currently open `ConfirmModal` is accepted.
+/// Which dialog is up. A confirm always carries the action it runs, so a confirm can never be
+/// accepted without one, or run an action belonging to a dialog that already closed.
+enum DialogBody {
+    Install(Entity<InstallModal>),
+    Rename(Entity<RenameModal>),
+    Confirm { modal: Entity<ConfirmModal>, action: ConfirmAction },
+}
+
+/// The action a confirm dialog runs when it is accepted.
 enum ConfirmAction {
     DeleteClips(Vec<String>),
     Cloud(R2Action),
@@ -95,18 +102,42 @@ enum ConfirmAction {
     ReplaceOriginal,
 }
 
-/// A clip action the gallery asked for that needs a `Window` to run (opening a modal does).
-enum ClipsAction {
-    Rename(String),
-    Delete(Vec<String>),
-    Trim(ClipEntry),
+/// Work a page asked for that needs a `Window`, served on the next render.
+enum Pending {
+    RenameClip(String),
+    DeleteClips(Vec<String>),
+    OpenTrimmer(ClipEntry),
+    Confirm(ConfirmSpec, ConfirmAction),
+    CloseTrimmer,
 }
 
-/// A dialog a page asked for, deferred until the next render where a `Window` is at hand.
-enum PendingModal {
-    Cloud { spec: ConfirmSpec, action: R2Action },
-    Quit,
-    ReplaceOriginal,
+/// The trimmer page, with the subscription that keeps its events flowing.
+struct Trimmer {
+    view: Entity<TrimmerView>,
+    _subscription: Subscription,
+}
+
+/// Folder-scan pipeline: one walk at a time, and every request that arrives meanwhile collapses
+/// into one follow-up walk instead of piling up a full disk walk each.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scan {
+    /// The first walk waits for the first painted frame so window creation stays instant.
+    Deferred,
+    Idle,
+    /// A walk is in flight.
+    Running,
+    /// The list is stale: a walk is owed once the window is up, or the one in flight ends.
+    Stale,
+}
+
+/// Window-height fitting state.
+struct Fit {
+    /// Height applied last, so an unchanged page costs no resize.
+    window: Option<f32>,
+    /// Page height measured last, so a new measurement asks for another frame.
+    page: Option<f32>,
+    /// Another frame is already requested to wait for a first measurement.
+    awaiting: bool,
 }
 
 /// Root view: titlebar, active page, clips toolbar and modal host.
@@ -116,12 +147,8 @@ pub struct ShellView {
     cfg: FrontendConfig,
     state: RecorderState,
     update: UpdateStatus,
-    update_busy: bool,
-    modal: Option<Modal>,
-    /// Dropped when a modal closes, which unsubscribes its events.
-    subscriptions: Vec<Subscription>,
-    pending_confirm: Option<ConfirmAction>,
-    pending_modal: Option<PendingModal>,
+    dialog: Option<Dialog>,
+    pending: Option<Pending>,
     select_mode: bool,
     selected: Vec<String>,
     clips_view: Entity<ClipsView>,
@@ -130,19 +157,11 @@ pub struct ShellView {
     _settings_subscription: Subscription,
     cloudflare_view: Entity<CloudflareView>,
     _cloudflare_subscription: Subscription,
-    pending_clips: Option<ClipsAction>,
-    trimmer: Option<Entity<TrimmerView>>,
-    _trimmer_subscription: Option<Subscription>,
-    pending_trimmer_close: bool,
+    trimmer: Option<Trimmer>,
     /// Gallery cache, refreshed asynchronously on `clips-changed`.
     clips: Vec<ClipEntry>,
+    scan: Scan,
     clips_scan_gen: u64,
-    /// One folder scan at a time: requests arriving meanwhile collapse into one follow-up scan
-    /// instead of piling up a full disk walk each.
-    clips_scan_running: bool,
-    clips_scan_dirty: bool,
-    /// The first folder scan waits for the first painted frame so window creation stays instant.
-    initial_scan_pending: bool,
     /// `false` while the window is hidden in the tray: no folder walks for nobody to see.
     active: bool,
     /// Monotonic versions so child views only re-sync when state actually changed.
@@ -150,31 +169,26 @@ pub struct ShellView {
     clips_synced: u64,
     pages_gen: u64,
     pages_synced: u64,
-    window_height: Option<f32>,
-    measured_page: Option<f32>,
-    awaiting_measure: bool,
+    fit: Fit,
 }
 
 impl ShellView {
     pub fn new(core: SharedApp, state: RecorderState, cx: &mut Context<Self>) -> Self {
         let update = core.get_update_status();
-        let cfg = {
-            let st = core.0.lock().unwrap();
-            FrontendConfig::from_config(&st.cfg)
-        };
+        let cfg = FrontendConfig::from_config(&core.lock().cfg);
         let clips_view = cx.new(|cx| ClipsView::new(core.clone(), cx));
         let clips_subscription = cx.subscribe(&clips_view, |this, _, ev: &ClipsEvent, cx| {
-            this.on_clips_event(ev, cx)
+            this.on_clips_event(ev, cx);
         });
         let settings_view = cx.new(|_| SettingsView::new(core.clone(), cfg.clone(), state.clone()));
         let settings_subscription =
             cx.subscribe(&settings_view, |this, _, ev: &SettingsEvent, cx| {
-                this.on_settings_event(ev, cx)
+                this.on_settings_event(ev, cx);
             });
         let cloudflare_view = cx.new(|cx| CloudflareView::new(core.clone(), cfg.clone(), cx));
         let cloudflare_subscription =
             cx.subscribe(&cloudflare_view, |this, _, ev: &CloudflareEvent, cx| {
-                this.on_cloudflare_event(ev, cx)
+                this.on_cloudflare_event(ev, cx);
             });
         Self {
             core,
@@ -182,11 +196,8 @@ impl ShellView {
             cfg,
             state,
             update,
-            update_busy: false,
-            modal: None,
-            subscriptions: Vec::new(),
-            pending_confirm: None,
-            pending_modal: None,
+            dialog: None,
+            pending: None,
             select_mode: false,
             selected: Vec::new(),
             clips_view,
@@ -195,28 +206,34 @@ impl ShellView {
             _settings_subscription: settings_subscription,
             cloudflare_view,
             _cloudflare_subscription: cloudflare_subscription,
-            pending_clips: None,
             trimmer: None,
-            _trimmer_subscription: None,
-            pending_trimmer_close: false,
             clips: Vec::new(),
+            scan: Scan::Deferred,
             clips_scan_gen: 0,
-            clips_scan_running: false,
-            clips_scan_dirty: false,
-            initial_scan_pending: true,
             active: true,
             clips_gen: 1,
             clips_synced: 0,
             pages_gen: 1,
             pages_synced: 0,
-            window_height: None,
-            measured_page: None,
-            awaiting_measure: false,
+            fit: Fit { window: None, page: None, awaiting: false },
         }
     }
 
     fn share_configured(&self) -> bool {
-        !self.cfg.share_url.trim().is_empty() && self.cfg.has_share_key
+        !self.cfg.share_url.trim().is_empty() && self.cfg.has_share_key()
+    }
+
+    /// A check or download is in flight. Read off the status, so the two can never disagree.
+    fn update_busy(&self) -> bool {
+        matches!(self.update.state, UpdateState::Checking | UpdateState::Downloading)
+    }
+
+    fn dialog_open(&self) -> bool {
+        self.dialog.is_some()
+    }
+
+    fn installing(&self) -> bool {
+        matches!(self.dialog.as_ref().map(|d| &d.body), Some(DialogBody::Install(_)))
     }
 
     fn apply_state_inner(&mut self, state: RecorderState, cx: &mut Context<Self>) {
@@ -246,8 +263,8 @@ impl ShellView {
         state: RecorderState,
         cx: &mut Context<Self>,
     ) {
-        let share_changed = (!cfg.share_url.trim().is_empty() && cfg.has_share_key)
-            != self.share_configured();
+        let share_changed =
+            (!cfg.share_url.trim().is_empty() && cfg.has_share_key()) != self.share_configured();
         let dir_changed = cfg.output_dir != self.cfg.output_dir;
         self.cfg = cfg;
         if share_changed {
@@ -265,11 +282,8 @@ impl ShellView {
             return;
         }
         self.tab = tab;
-        // Re-sync the newly visible page on the next render (the Cloud page's sync is
-        // skipped while it is hidden).
         self.pages_gen += 1;
-        self.settings_view
-            .update(cx, |view, cx| view.cancel_capture(cx));
+        self.settings_view.update(cx, SettingsView::cancel_capture);
         if tab != Tab::Clips {
             self.close_trimmer(cx);
         }
@@ -278,22 +292,16 @@ impl ShellView {
 
     /// Aborts a hotkey capture; `main.rs` calls this when the window is closed to the tray.
     pub fn cancel_hotkey_capture(&mut self, cx: &mut Context<Self>) {
-        self.settings_view
-            .update(cx, |view, cx| view.cancel_capture(cx));
-    }
-
-    /// Stops trim preview playback when the window is hidden to the tray.
-    pub fn suspend_trimmer(&mut self, cx: &mut Context<Self>) {
-        if let Some(trimmer) = &self.trimmer {
-            trimmer.update(cx, |view, cx| view.suspend(cx));
-        }
+        self.settings_view.update(cx, SettingsView::cancel_capture);
     }
 
     /// Window closed to the tray: stop preview playback and free the gallery's decoded covers
     /// along with the shared decode device they were rendered with.
     pub fn suspend_for_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active = false;
-        self.suspend_trimmer(cx);
+        if let Some(trimmer) = &self.trimmer {
+            trimmer.view.update(cx, TrimmerView::suspend);
+        }
         self.clips_view
             .update(cx, |view, cx| view.set_active(false, window, cx));
         self.core.release_idle_gpu();
@@ -305,8 +313,7 @@ impl ShellView {
         self.active = true;
         self.clips_view
             .update(cx, |view, cx| view.set_active(true, window, cx));
-        if self.clips_scan_dirty {
-            self.clips_scan_dirty = false;
+        if self.scan == Scan::Stale {
             self.refresh_clips_async(cx);
         }
     }
@@ -338,16 +345,16 @@ impl ShellView {
     /// A scan already in flight is not duplicated: the request is remembered and served by one
     /// follow-up scan when it finishes, so a burst of clip events costs at most two folder walks.
     fn refresh_clips_async(&mut self, cx: &mut Context<Self>) {
+        if self.scan == Scan::Running {
+            self.scan = Scan::Stale;
+            return;
+        }
         if !self.active {
             // Hidden in the tray: remember that the list is stale and scan once on the next show.
-            self.clips_scan_dirty = true;
+            self.scan = Scan::Stale;
             return;
         }
-        if self.clips_scan_running {
-            self.clips_scan_dirty = true;
-            return;
-        }
-        self.clips_scan_running = true;
+        self.scan = Scan::Running;
         self.clips_scan_gen += 1;
         let gen = self.clips_scan_gen;
         let core = self.core.clone();
@@ -355,7 +362,6 @@ impl ShellView {
             cx,
             move || (core.list_clips(), core.state_snapshot()),
             move |this, (clips, state), cx| {
-                this.clips_scan_running = false;
                 if this.clips_scan_gen == gen {
                     this.clips = clips;
                     this.selected
@@ -365,8 +371,9 @@ impl ShellView {
                     this.pages_gen += 1;
                 }
                 // Serve whatever arrived while this scan ran with one more scan.
-                if this.clips_scan_dirty {
-                    this.clips_scan_dirty = false;
+                let owed = this.scan == Scan::Stale;
+                this.scan = Scan::Idle;
+                if owed {
                     this.refresh_clips_async(cx);
                 }
                 cx.notify();
@@ -374,46 +381,75 @@ impl ShellView {
         );
     }
 
-    // ---- clips gallery -------------------------------------------------------------------
+    // ---- work a page asked for -----------------------------------------------------------
 
     fn on_clips_event(&mut self, event: &ClipsEvent, cx: &mut Context<Self>) {
         match event {
             ClipsEvent::Selection(paths) => {
-                self.selected = paths.clone();
+                self.selected.clone_from(paths);
                 if !self.selected.is_empty() {
                     self.select_mode = true;
                 }
                 self.clips_gen += 1;
-                cx.notify();
             }
-            ClipsEvent::Rename(path) => {
-                self.pending_clips = Some(ClipsAction::Rename(path.clone()));
-                cx.notify();
-            }
-            ClipsEvent::Delete(paths) => {
-                self.pending_clips = Some(ClipsAction::Delete(paths.clone()));
-                cx.notify();
-            }
+            ClipsEvent::Rename(path) => self.pending = Some(Pending::RenameClip(path.clone())),
+            ClipsEvent::Delete(paths) => self.pending = Some(Pending::DeleteClips(paths.clone())),
             ClipsEvent::OpenTrimmer(clip) => {
-                self.pending_clips = Some(ClipsAction::Trim(clip.clone()));
-                cx.notify();
+                self.pending = Some(Pending::OpenTrimmer(clip.clone()));
             }
         }
+        cx.notify();
     }
 
-    fn flush_clips_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.pending_clips.take() {
-            Some(ClipsAction::Rename(path)) => {
-                if let Some(clip) = self.clips.iter().find(|clip| clip.path == path).cloned() {
+    fn on_settings_event(&mut self, event: &SettingsEvent, cx: &mut Context<Self>) {
+        match event {
+            SettingsEvent::Quit => {
+                self.pending = Some(Pending::Confirm(quit_confirm(), ConfirmAction::Quit));
+            }
+            SettingsEvent::CheckUpdates => self.check_updates(cx),
+            SettingsEvent::ApplyUpdate => self.start_update(cx),
+        }
+        cx.notify();
+    }
+
+    fn on_cloudflare_event(&mut self, event: &CloudflareEvent, cx: &mut Context<Self>) {
+        match event {
+            CloudflareEvent::Confirm { spec, action } => {
+                self.pending = Some(Pending::Confirm(spec.clone(), ConfirmAction::Cloud(action.clone())));
+            }
+            CloudflareEvent::ClipsChanged => self.apply_clips_changed(cx),
+        }
+        cx.notify();
+    }
+
+    fn on_trimmer_event(&mut self, event: &TrimmerEvent, cx: &mut Context<Self>) {
+        match event {
+            TrimmerEvent::Close => self.pending = Some(Pending::CloseTrimmer),
+            TrimmerEvent::ConfirmReplace => self.pending = Some(Pending::Confirm(
+                replace_confirm(),
+                ConfirmAction::ReplaceOriginal,
+            )),
+        }
+        cx.notify();
+    }
+
+    /// Serves the work pages queued, now that a `Window` is at hand.
+    fn flush_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.pending.take() {
+            Some(Pending::RenameClip(path)) => {
+                if let Some(clip) = self.clips.iter().find(|clip| clip.path == path) {
+                    let clip = clip.clone();
                     self.open_rename_modal(&clip, window, cx);
                 }
             }
-            Some(ClipsAction::Delete(paths)) => {
+            Some(Pending::DeleteClips(paths)) => {
                 self.selected = paths;
                 self.clips_gen += 1;
                 self.confirm_delete_selected(window, cx);
             }
-            Some(ClipsAction::Trim(clip)) => self.open_trimmer(&clip, cx),
+            Some(Pending::OpenTrimmer(clip)) => self.open_trimmer(&clip, cx),
+            Some(Pending::Confirm(spec, action)) => self.open_confirm_modal(spec, action, window, cx),
+            Some(Pending::CloseTrimmer) => self.close_trimmer(cx),
             None => {}
         }
     }
@@ -424,38 +460,26 @@ impl ShellView {
         self.close_trimmer(cx);
         let view = cx.new(|cx| TrimmerView::new(self.core.clone(), clip.clone(), cx));
         let subscription = cx.subscribe(&view, |this, _, event: &TrimmerEvent, cx| {
-            this.on_trimmer_event(event, cx)
+            this.on_trimmer_event(event, cx);
         });
-        self._trimmer_subscription = Some(subscription);
-        self.trimmer = Some(view);
+        self.trimmer = Some(Trimmer { view, _subscription: subscription });
         cx.notify();
-    }
-
-    fn on_trimmer_event(&mut self, event: &TrimmerEvent, cx: &mut Context<Self>) {
-        match event {
-            TrimmerEvent::Close => {
-                self.pending_trimmer_close = true;
-                cx.notify();
-            }
-            TrimmerEvent::ConfirmReplace => {
-                self.pending_modal = Some(PendingModal::ReplaceOriginal);
-                cx.notify();
-            }
-        }
     }
 
     /// Drops the trimmer, stopping its player thread and freeing the preview/atlas bitmaps.
     fn close_trimmer(&mut self, cx: &mut Context<Self>) {
-        let Some(view) = self.trimmer.take() else { return };
-        self._trimmer_subscription = None;
-        self.pending_trimmer_close = false;
-        let images = view.update(cx, |view, _| view.shutdown());
+        let Some(trimmer) = self.trimmer.take() else {
+            return;
+        };
+        let images = trimmer.view.update(cx, |view, _| view.shutdown());
         for image in images {
             cx.drop_image(image, None);
         }
         self.refresh_clips_async(cx);
         cx.notify();
     }
+
+    // ---- snapshots into child views ------------------------------------------------------
 
     /// Hands the gallery the snapshot it renders from, only when state actually changed.
     fn sync_clips_view(&mut self, cx: &mut Context<Self>) {
@@ -467,22 +491,43 @@ impl ShellView {
         let (clips, selected, select_mode) = (&self.clips, &self.selected, self.select_mode);
         let hotkey_label = &self.state.hotkey_label;
         self.clips_view.update(cx, |view, _| {
-            view.sync(clips, selected, select_mode, share_configured, hotkey_label)
+            view.sync(ClipsSync { clips, selected, select_mode, share_configured, hotkey_label });
         });
     }
 
+    /// Pushes the shell's snapshot into non-gallery pages only when state actually changed.
+    fn sync_pages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pages_synced == self.pages_gen {
+            return;
+        }
+        self.pages_synced = self.pages_gen;
+        let (cfg, state, update) = (&self.cfg, &self.state, &self.update);
+        self.settings_view.update(cx, |view, _| view.sync(cfg, state, update));
+        self.cloudflare_view.update(cx, |view, cx| view.sync(cfg, window, cx));
+    }
+
+    // ---- keyboard ------------------------------------------------------------------------
+
+    fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.select_mode = false;
+        self.clips_gen += 1;
+    }
+
+    fn select_all(&mut self) {
+        self.selected = self.clips.iter().map(|clip| clip.path.clone()).collect();
+        self.clips_gen += 1;
+    }
+
     fn on_clips_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tab != Tab::Clips || self.modal.is_some() {
+        if self.tab != Tab::Clips || self.dialog_open() {
             return;
         }
         let keystroke = &event.keystroke;
         let command = keystroke.modifiers.control || keystroke.modifiers.platform;
         match keystroke.key.as_str() {
             "escape" if self.select_mode || !self.selected.is_empty() => {
-                self.selected.clear();
-                self.select_mode = false;
-                self.clips_gen += 1;
-                cx.notify();
+                self.clear_selection();
                 cx.stop_propagation();
             }
             "delete" if !self.selected.is_empty() => {
@@ -491,73 +536,33 @@ impl ShellView {
             }
             "f2" if self.selected.len() == 1 => {
                 let path = &self.selected[0];
-                if let Some(clip) = self.clips.iter().find(|c| &c.path == path).cloned() {
+                if let Some(clip) = self.clips.iter().find(|c| &c.path == path) {
+                    let clip = clip.clone();
                     self.open_rename_modal(&clip, window, cx);
                     cx.stop_propagation();
                 }
             }
             "a" if command && !self.clips.is_empty() => {
-                self.selected = self.clips.iter().map(|clip| clip.path.clone()).collect();
+                self.select_all();
                 self.select_mode = true;
-                self.clips_gen += 1;
-                cx.notify();
                 cx.stop_propagation();
             }
             _ => {}
         }
+        cx.notify();
     }
 
-    fn on_settings_event(&mut self, event: &SettingsEvent, cx: &mut Context<Self>) {
-        match event {
-            SettingsEvent::Quit => {
-                self.pending_modal = Some(PendingModal::Quit);
-                cx.notify();
-            }
-            SettingsEvent::CheckUpdates => self.check_updates(cx),
-            SettingsEvent::ApplyUpdate => self.start_update(cx),
+    fn on_trimmer_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        if self.dialog_open() {
+            return false;
         }
-    }
-
-    fn on_cloudflare_event(&mut self, event: &CloudflareEvent, cx: &mut Context<Self>) {
-        match event {
-            CloudflareEvent::Confirm { spec, action } => {
-                self.pending_modal = Some(PendingModal::Cloud {
-                    spec: spec.clone(),
-                    action: action.clone(),
-                });
-                cx.notify();
-            }
-            CloudflareEvent::ClipsChanged => self.apply_clips_changed(cx),
-        }
-    }
-
-    fn flush_pending_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal.is_some() || self.pending_modal.is_none() {
-            return;
-        }
-        let (spec, action) = match self.pending_modal.take() {
-            Some(PendingModal::Cloud { spec, action }) => (spec, ConfirmAction::Cloud(action)),
-            Some(PendingModal::Quit) => (
-                ConfirmSpec::new("Quit clip?", "Exit")
-                    .subtitle("Recording stops and everything closes.")
-                    .body("Recording stops and this window closes. Anything you haven't saved as a clip yet is lost.")
-                    .body("If you only want to close the window, use the X: clip keeps recording in the background."),
-                ConfirmAction::Quit,
-            ),
-            Some(PendingModal::ReplaceOriginal) => (
-                ConfirmSpec::new("Replace the original clip?", "Replace")
-                    .body("The trimmed version overwrites the clip file in place. This can't be undone.")
-                    .body("Use \"Save copy\" instead to keep both versions."),
-                ConfirmAction::ReplaceOriginal,
-            ),
-            None => return,
+        let Some(trimmer) = &self.trimmer else {
+            return false;
         };
-        self.pending_confirm = Some(action);
-        self.open_confirm_modal(spec, window, cx);
+        trimmer.view.update(cx, |view, cx| view.on_key(event, cx))
     }
 
     pub fn apply_update_status(&mut self, status: UpdateStatus, cx: &mut Context<Self>) {
-        self.update_busy = false;
         self.update = status;
         self.pages_gen += 1;
         cx.notify();
@@ -565,37 +570,58 @@ impl ShellView {
 
     // ---- modal host ----------------------------------------------------------------------
 
-    fn close_modal(&mut self, cx: &mut Context<Self>) {
-        self.modal = None;
-        self.subscriptions.clear();
-        self.pending_confirm = None;
+    fn close_dialog(&mut self, cx: &mut Context<Self>) {
+        self.dialog = None;
         cx.notify();
     }
 
-    fn mount_modal(
-        &mut self,
-        modal: Modal,
-        subscription: Subscription,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.subscriptions = vec![subscription];
-        self.modal = Some(modal);
-        self.focus_modal(window, cx);
+    fn mount_dialog(&mut self, body: DialogBody, sub: Subscription, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog = Some(Dialog { body, _subscription: sub });
+        self.focus_dialog(window, cx);
         cx.notify();
     }
 
     /// Shows the first-run wizard; `main.rs` calls this right after the window exists.
     pub fn open_install_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal.is_some() {
+        if self.dialog_open() {
             return;
         }
         let core = self.core.clone();
         let modal = cx.new(|cx| InstallModal::new(&core, cx));
         let sub = cx.subscribe(&modal, |this, _, ev: &InstallEvent, cx| {
-            this.on_install_event(ev, cx)
+            this.on_install_event(ev, cx);
         });
-        self.mount_modal(Modal::Install(modal), sub, window, cx);
+        self.mount_dialog(DialogBody::Install(modal), sub, window, cx);
+    }
+
+    pub fn open_rename_modal(&mut self, clip: &ClipEntry, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open() {
+            return;
+        }
+        let core = self.core.clone();
+        let clip = clip.clone();
+        let modal = cx.new(|cx| RenameModal::new(&core, &clip, cx));
+        let sub = cx.subscribe(&modal, |this, _, ev: &RenameEvent, cx| {
+            this.on_rename_event(ev, cx);
+        });
+        self.mount_dialog(DialogBody::Rename(modal), sub, window, cx);
+    }
+
+    fn open_confirm_modal(
+        &mut self,
+        spec: ConfirmSpec,
+        action: ConfirmAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog_open() {
+            return;
+        }
+        let modal = cx.new(|cx| ConfirmModal::new(spec, cx));
+        let sub = cx.subscribe(&modal, |this, _, ev: &ConfirmEvent, cx| {
+            this.on_confirm_event(ev, cx);
+        });
+        self.mount_dialog(DialogBody::Confirm { modal, action }, sub, window, cx);
     }
 
     /// Launches a newly installed or updated copy and lets it take over this instance.
@@ -613,9 +639,7 @@ impl ShellView {
                     core.shutdown_core();
                 });
             }
-            Err(e) => {
-                log(&format!("{err_prefix}: {e}"));
-            }
+            Err(e) => log(&format!("{err_prefix}: {e}")),
         }
     }
 
@@ -626,102 +650,54 @@ impl ShellView {
                 self.core.shutdown_core();
             }
             InstallEvent::Installed { handoff } => {
-                self.modal = None;
-                self.subscriptions.clear();
-                match handoff {
-                    Some((exe, dir)) => self.handoff_to(
-                        exe,
-                        dir,
-                        "--installed",
-                        "clip was installed, but launching it failed",
-                    ),
-                    None => {
-                        self.state = self.core.state_snapshot();
-                        self.pages_gen += 1;
-                        self.refresh_clips_async(cx);
-                    }
+                self.dialog = None;
+                if let Some((exe, dir)) = handoff {
+                    self.handoff_to(exe, dir, "--installed", "clip was installed, but launching it failed");
+                } else {
+                    self.state = self.core.state_snapshot();
+                    self.pages_gen += 1;
+                    self.refresh_clips_async(cx);
                 }
                 cx.notify();
             }
         }
     }
 
-    pub fn open_rename_modal(
-        &mut self,
-        clip: &ClipEntry,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.modal.is_some() {
-            return;
-        }
-        let core = self.core.clone();
-        let clip = clip.clone();
-        let modal = cx.new(|cx| RenameModal::new(&core, &clip, cx));
-        let sub = cx.subscribe(&modal, |this, _, ev: &RenameEvent, cx| {
-            this.on_rename_event(ev, cx)
-        });
-        self.mount_modal(Modal::Rename(modal), sub, window, cx);
-    }
-
     fn on_rename_event(&mut self, event: &RenameEvent, cx: &mut Context<Self>) {
         match event {
-            RenameEvent::Cancelled => self.close_modal(cx),
-            RenameEvent::Saved(_entry) => {
-                self.close_modal(cx);
+            RenameEvent::Cancelled => self.close_dialog(cx),
+            RenameEvent::Saved(_) => {
+                self.close_dialog(cx);
                 self.refresh_clips_async(cx);
             }
         }
     }
 
-    fn open_confirm_modal(
-        &mut self,
-        spec: ConfirmSpec,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.modal.is_some() {
-            return;
-        }
-        let modal = cx.new(|cx| ConfirmModal::new(spec, cx));
-        let sub = cx.subscribe(&modal, |this, _, ev: &ConfirmEvent, cx| {
-            this.on_confirm_event(ev, cx)
-        });
-        self.mount_modal(Modal::Confirm(modal), sub, window, cx);
-    }
-
     fn on_confirm_event(&mut self, event: &ConfirmEvent, cx: &mut Context<Self>) {
-        let ConfirmEvent::Confirmed { checked } = event else {
-            self.close_modal(cx);
+        let ConfirmEvent::Confirmed { checked } = *event else {
+            self.close_dialog(cx);
             return;
         };
-        let checked = *checked;
-        let Some(action) = self.pending_confirm.take() else {
-            self.close_modal(cx);
+        let Some(Dialog { body: DialogBody::Confirm { action, .. }, .. }) = self.dialog.take() else {
             return;
         };
-        self.modal = None;
-        self.subscriptions.clear();
         match action {
             ConfirmAction::Quit => {
                 self.core.begin_exit();
                 self.core.shutdown_core();
             }
             ConfirmAction::Cloud(r2) => {
-                self.cloudflare_view
-                    .update(cx, |view, cx| view.run_action(r2, checked, cx));
+                self.cloudflare_view.update(cx, |view, cx| view.run_action(r2, checked, cx));
                 cx.notify();
             }
             ConfirmAction::ReplaceOriginal => {
                 if let Some(trimmer) = &self.trimmer {
-                    trimmer.update(cx, |view, cx| view.start_export(true, cx));
+                    trimmer.view.update(cx, |view, cx| view.start_export(true, cx));
                 }
                 cx.notify();
             }
             ConfirmAction::DeleteClips(paths) => {
-                self.selected.clear();
-                self.select_mode = false;
-                self.clips_gen += 1;
+                self.clear_selection();
                 cx.notify();
                 let core = self.core.clone();
                 spawn_bg(cx, move || core.delete_clips(paths), |this, result, cx| {
@@ -734,22 +710,23 @@ impl ShellView {
         }
     }
 
-    fn focus_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let handle = match &self.modal {
-            Some(Modal::Install(modal)) => modal.read(cx).field().read(cx).focus_handle().clone(),
-            Some(Modal::Rename(modal)) => modal.read(cx).field().read(cx).focus_handle().clone(),
-            Some(Modal::Confirm(modal)) => modal.read(cx).focus_handle().clone(),
-            None => return,
+    fn focus_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = &self.dialog else {
+            return;
+        };
+        let handle = match &dialog.body {
+            DialogBody::Install(modal) => modal.read(cx).field().read(cx).focus_handle().clone(),
+            DialogBody::Rename(modal) => modal.read(cx).field().read(cx).focus_handle().clone(),
+            DialogBody::Confirm { modal, .. } => modal.read(cx).focus_handle().clone(),
         };
         window.focus(&handle);
     }
 
-    fn modal_element(&self) -> Option<AnyElement> {
-        match &self.modal {
-            Some(Modal::Install(m)) => Some(m.clone().into_any_element()),
-            Some(Modal::Rename(m)) => Some(m.clone().into_any_element()),
-            Some(Modal::Confirm(m)) => Some(m.clone().into_any_element()),
-            None => None,
+    fn dialog_element(&self) -> Option<AnyElement> {
+        match &self.dialog.as_ref()?.body {
+            DialogBody::Install(modal) => Some(modal.clone().into_any_element()),
+            DialogBody::Rename(modal) => Some(modal.clone().into_any_element()),
+            DialogBody::Confirm { modal, .. } => Some(modal.clone().into_any_element()),
         }
     }
 
@@ -757,13 +734,13 @@ impl ShellView {
 
     fn status(&self) -> (u32, &'static str) {
         let state = &self.state;
-        if !state.running {
+        if !state.status.is_running() {
             (MUTED, "Recorder closed")
         } else if state.error.is_some() {
             (DANGER, "Error")
-        } else if state.idle_waiting {
+        } else if state.status == RecorderStatus::WaitingForGame {
             (LIVE, "Waiting for game")
-        } else if state.enabled {
+        } else if state.status.is_enabled() {
             (LIVE, "Recording")
         } else {
             (MUTED, "Paused")
@@ -795,7 +772,7 @@ impl ShellView {
                     // Controls sit on the drag strip: their clicks must not start a window move.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(window_button("win-min", "–", false, |window, _| {
-                        window.minimize_window()
+                        window.minimize_window();
                     }))
                     .child(window_button("win-close", "×", true, |_, _| request_close())),
             );
@@ -813,7 +790,7 @@ impl ShellView {
             .border_b_1()
             .border_color(rgba(BORDER))
             .on_mouse_down(MouseButton::Left, |event, window, _| {
-                begin_window_drag(event.position, window.scale_factor())
+                begin_window_drag(event.position, window.scale_factor());
             })
             .child(
                 div()
@@ -830,10 +807,10 @@ impl ShellView {
         if self.core.setup_pending() {
             return None;
         }
-        let (label, enabled) = match self.update.phase {
-            UpdatePhase::Available => ("Update available", true),
-            UpdatePhase::Downloading => ("Downloading…", false),
-            UpdatePhase::Ready => ("Restarting…", false),
+        let (label, enabled) = match &self.update.state {
+            UpdateState::Available { .. } => ("Update available", true),
+            UpdateState::Downloading => ("Downloading…", false),
+            UpdateState::Ready { .. } => ("Restarting…", false),
             _ => return None,
         };
         Some(
@@ -846,7 +823,7 @@ impl ShellView {
                     label,
                     ButtonVariant::Primary,
                     ButtonSize::Xs,
-                    !enabled || self.update_busy,
+                    !enabled || self.update_busy(),
                     cx.listener(|this, _: &ClickEvent, _, cx| this.start_update(cx)),
                 ))
                 .into_any_element(),
@@ -856,12 +833,10 @@ impl ShellView {
     // ---- updates -------------------------------------------------------------------------
 
     fn check_updates(&mut self, cx: &mut Context<Self>) {
-        if self.update_busy || self.core.setup_pending() {
+        if self.update_busy() || self.core.setup_pending() {
             return;
         }
-        self.update_busy = true;
-        self.update.phase = UpdatePhase::Checking;
-        self.update.error = None;
+        self.update.state = UpdateState::Checking;
         self.pages_gen += 1;
         cx.notify();
 
@@ -872,11 +847,10 @@ impl ShellView {
     }
 
     fn start_update(&mut self, cx: &mut Context<Self>) {
-        if self.update_busy || self.update.phase != UpdatePhase::Available {
+        if self.update_busy() || !matches!(self.update.state, UpdateState::Available { .. }) {
             return;
         }
-        self.update_busy = true;
-        self.update.phase = UpdatePhase::Downloading;
+        self.update.state = UpdateState::Downloading;
         self.pages_gen += 1;
         cx.notify();
 
@@ -898,44 +872,60 @@ impl ShellView {
         relaunch: bool,
         cx: &mut Context<Self>,
     ) {
-        self.update_busy = false;
         match result {
             Ok(status) => {
                 self.update = status;
                 if relaunch {
-                    match std::env::current_exe() {
-                        Ok(exe) => self.handoff_to(
-                            &exe,
-                            &exe_dir(),
-                            "--updated",
-                            "clip was updated, but restarting it failed",
-                        ),
-                        Err(e) => {
-                            log(&format!("clip updated; restart it to finish: {e}"));
-                        }
-                    }
+                    self.relaunch_into_update();
                 }
             }
-            Err(e) => {
-                self.update.phase = UpdatePhase::Error;
-                self.update.error = Some(e);
-            }
+            Err(e) => self.update.state = UpdateState::Failed { message: e },
         }
         self.pages_gen += 1;
         cx.notify();
     }
 
+    /// Starts the freshly installed copy and lets it take over this instance.
+    fn relaunch_into_update(&mut self) {
+        match std::env::current_exe() {
+            Ok(exe) => self.handoff_to(
+                &exe,
+                &exe_dir(),
+                "--updated",
+                "clip was updated, but restarting it failed",
+            ),
+            Err(e) => log(&format!("clip updated; restart it to finish: {e}")),
+        }
+    }
+
     // ---- clips toolbar -------------------------------------------------------------------
 
     fn clips_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let installing = matches!(self.modal, Some(Modal::Install(_)));
-        let (dot, status) = if installing {
+        let (dot, status) = if self.installing() {
             (MUTED, "Setup required")
         } else {
             self.status()
         };
+        div()
+            .id("clips-toolbar")
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_shrink_0()
+            .h(px(TOOLBAR_HEIGHT))
+            .px_3()
+            .gap_2()
+            .bg(rgb(BG))
+            .border_b_1()
+            .border_color(rgba(BORDER))
+            .child(self.toolbar_status(dot, status))
+            .child(self.toolbar_actions(cx))
+            .into_any_element()
+    }
 
-        let mut left = div()
+    /// Recorder state on the left: the status dot plus pause/resume or "Start recorder".
+    fn toolbar_status(&self, dot: u32, status: &'static str) -> AnyElement {
+        let mut bar = div()
             .flex()
             .items_center()
             .gap_2()
@@ -948,48 +938,50 @@ impl ShellView {
                     .text_color(rgb(TEXT))
                     .child(status),
             );
-
-        if !installing {
-            let core = self.core.clone();
-            if self.state.running {
-                let enabled = self.state.enabled;
-                left = left.child(toggle_switch(
-                    "chk-status-enabled",
-                    enabled,
-                    true,
-                    false,
-                    move |on, window, _| {
-                        if on != enabled {
-                            let _ = core.pause_resume();
-                            window.refresh();
-                        }
-                    },
-                ));
-            } else {
-                left = left.child(button(
-                    "btn-start-recorder",
-                    "Start recorder",
-                    ButtonVariant::Primary,
-                    ButtonSize::Toolbar,
-                    false,
-                    move |_, _, _| {
-                        let _ = core.start_recorder();
-                    },
-                ));
-            }
+        if self.installing() {
+            return bar.into_any_element();
         }
+        let core = self.core.clone();
+        if self.state.status.is_running() {
+            let enabled = self.state.status.is_enabled();
+            bar = bar.child(toggle_switch(
+                "chk-status-enabled",
+                Check::enabled(enabled),
+                true,
+                move |on, window, _| {
+                    if on != enabled {
+                        let _ = core.pause_resume();
+                        window.refresh();
+                    }
+                },
+            ));
+        } else {
+            bar = bar.child(button(
+                "btn-start-recorder",
+                "Start recorder",
+                ButtonVariant::Primary,
+                ButtonSize::Toolbar,
+                false,
+                move |_, _, _| {
+                    let _ = core.start_recorder();
+                },
+            ));
+        }
+        bar.into_any_element()
+    }
 
-        let mut right = div().flex().items_center().gap_2().h_full().child(
+    /// Clip count on the right, plus the selection actions when selecting.
+    fn toolbar_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut bar = div().flex().items_center().gap_2().h_full().child(
             div()
                 .text_size(px(FS_SM))
                 .text_color(rgb(MUTED))
                 .child(plural(self.state.clips_count as u64, "clip", "clips")),
         );
-
         if self.select_mode {
             let selected = self.selected.len();
             let all_selected = !self.clips.is_empty() && selected == self.clips.len();
-            right = right
+            bar = bar
                 .child(button(
                     "btn-clips-select-all",
                     if all_selected { "Deselect all" } else { "Select all" },
@@ -997,12 +989,13 @@ impl ShellView {
                     ButtonSize::Toolbar,
                     self.clips.is_empty(),
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.selected = if all_selected {
-                            Vec::new()
+                        // "Deselect all" keeps selection mode on: the toolbar buttons stay put.
+                        if all_selected {
+                            this.selected.clear();
+                            this.clips_gen += 1;
                         } else {
-                            this.clips.iter().map(|clip| clip.path.clone()).collect()
-                        };
-                        this.clips_gen += 1;
+                            this.select_all();
+                        }
                         cx.notify();
                     }),
                 ))
@@ -1027,62 +1020,52 @@ impl ShellView {
                     ButtonSize::Toolbar,
                     false,
                     cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.select_mode = false;
-                        this.selected.clear();
-                        this.clips_gen += 1;
+                        this.clear_selection();
                         cx.notify();
                     }),
                 ));
-        } else {
-            let core = self.core.clone();
-            right = right
-                .child(button(
-                    "btn-clips-select",
-                    "Select clips",
-                    ButtonVariant::Secondary,
-                    ButtonSize::Toolbar,
-                    self.clips.is_empty(),
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.select_mode = true;
-                        this.selected.clear();
-                        this.clips_gen += 1;
-                        cx.notify();
-                    }),
-                ))
-                .child(button(
-                    "btn-clips-open-folder",
-                    "Open folder",
-                    ButtonVariant::Secondary,
-                    ButtonSize::Toolbar,
-                    false,
-                    move |_, _, _| core.open_folder(),
-                ));
+            return bar.into_any_element();
         }
-
-        div()
-            .id("clips-toolbar")
-            .flex()
-            .items_center()
-            .justify_between()
-            .flex_shrink_0()
-            .h(px(TOOLBAR_HEIGHT))
-            .px_3()
-            .gap_2()
-            .bg(rgb(BG))
-            .border_b_1()
-            .border_color(rgba(BORDER))
-            .child(left)
-            .child(right)
-            .into_any_element()
+        let core = self.core.clone();
+        bar.child(button(
+            "btn-clips-select",
+            "Select clips",
+            ButtonVariant::Secondary,
+            ButtonSize::Toolbar,
+            self.clips.is_empty(),
+            cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.select_mode = true;
+                this.selected.clear();
+                this.clips_gen += 1;
+                cx.notify();
+            }),
+        ))
+        .child(button(
+            "btn-clips-open-folder",
+            "Open folder",
+            ButtonVariant::Secondary,
+            ButtonSize::Toolbar,
+            false,
+            move |_, _, _| core.open_folder(),
+        ))
+        .into_any_element()
     }
+
+    // ---- delete confirmation -------------------------------------------------------------
 
     fn confirm_delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected.is_empty() {
             return;
         }
         let paths = self.selected.clone();
+        let spec = self.delete_confirm_spec(&paths);
+        self.open_confirm_modal(spec, ConfirmAction::DeleteClips(paths), window, cx);
+    }
+
+    /// Copy for the delete confirmation: one clip shows its name and size, several show a total.
+    fn delete_confirm_spec(&self, paths: &[String]) -> ConfirmSpec {
         let count = paths.len();
-        let spec = if count == 1 {
+        if count == 1 {
             let mut spec = ConfirmSpec::new("Delete this clip?", "Delete").body(
                 "It goes to the Windows Recycle Bin. If you change your mind, you can restore it from there.",
             );
@@ -1093,44 +1076,24 @@ impl ShellView {
                     format_bytes(clip.size_bytes)
                 ));
             }
-            spec
-        } else {
-            let total: u64 = self
-                .clips
-                .iter()
-                .filter(|clip| paths.contains(&clip.path))
-                .map(|clip| clip.size_bytes)
-                .sum();
-            ConfirmSpec::new(format!("Delete {count} clips?"), "Delete")
-                .subtitle(format!("{count} clips · {} total", format_bytes(total)))
-                .body("They go to the Windows Recycle Bin. If you change your mind, you can restore them from there.")
-        };
-        self.pending_confirm = Some(ConfirmAction::DeleteClips(paths));
-        self.open_confirm_modal(spec, window, cx);
+            return spec;
+        }
+        let total: u64 = self
+            .clips
+            .iter()
+            .filter(|clip| paths.contains(&clip.path))
+            .map(|clip| clip.size_bytes)
+            .sum();
+        ConfirmSpec::new(format!("Delete {count} clips?"), "Delete")
+            .subtitle(format!("{count} clips · {} total", format_bytes(total)))
+            .body("They go to the Windows Recycle Bin. If you change your mind, you can restore them from there.")
     }
 
     // ---- page bodies ---------------------------------------------------------------------
 
-    /// Pushes the shell's snapshot into non-gallery pages only when state actually changed.
-    fn sync_pages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pages_synced == self.pages_gen {
-            return;
-        }
-        self.pages_synced = self.pages_gen;
-        let (cfg, state, update) = (&self.cfg, &self.state, &self.update);
-        self.settings_view
-            .update(cx, |view, _| view.sync(cfg, state, update));
-        // Syncing the Cloud page kicks its R2 stats query: keep that off the startup path and
-        // only do it while the page is actually on screen.
-        if self.tab == Tab::Cloudflare {
-            self.cloudflare_view
-                .update(cx, |view, cx| view.sync(cfg, window, cx));
-        }
-    }
-
     fn body(&self) -> AnyElement {
         let page: AnyElement = if let Some(trimmer) = &self.trimmer {
-            trimmer.clone().into_any_element()
+            trimmer.view.clone().into_any_element()
         } else {
             match self.tab {
                 Tab::Clips => self.clips_view.clone().into_any_element(),
@@ -1147,58 +1110,65 @@ impl ShellView {
             .into_any_element()
     }
 
+    /// Height of the page that is up, and the toolbar above it.
+    fn page_height(&self, cx: &mut Context<Self>) -> (f32, f32) {
+        if self.trimmer.is_some() {
+            return (WINDOW_HEIGHT, 0.0);
+        }
+        match self.tab {
+            Tab::Clips => (self.clips_view.read(cx).page_height(), TOOLBAR_HEIGHT),
+            Tab::Settings => (self.settings_view.read(cx).content_height(), 0.0),
+            Tab::Cloudflare => (self.cloudflare_view.read(cx).content_height(), 0.0),
+        }
+    }
+
     /// Fits the window height to the page that is up.
     fn fit_window_height(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal.is_some() {
+        if self.dialog_open() {
             return;
         }
         let target = if self.trimmer.is_some() {
             WINDOW_HEIGHT
         } else {
-            let (page, toolbar) = match self.tab {
-                Tab::Clips => (self.clips_view.read(cx).page_height(), TOOLBAR_HEIGHT),
-                Tab::Settings => (self.settings_view.read(cx).content_height(), 0.0),
-                Tab::Cloudflare => (self.cloudflare_view.read(cx).content_height(), 0.0),
-            };
+            let (page, toolbar) = self.page_height(cx);
             if page <= 0.0 {
-                if !self.awaiting_measure {
-                    self.awaiting_measure = true;
+                if !self.fit.awaiting {
+                    self.fit.awaiting = true;
                     window.request_animation_frame();
                 }
                 return;
             }
-            self.awaiting_measure = false;
-            if self
-                .measured_page
-                .is_none_or(|last| (last - page).abs() > 0.5)
-            {
+            self.fit.awaiting = false;
+            if self.fit.page.is_none_or(|last| (last - page).abs() > 0.5) {
                 window.request_animation_frame();
             }
-            self.measured_page = Some(page);
+            self.fit.page = Some(page);
             TITLEBAR_HEIGHT + toolbar + page
         };
         let target = target.clamp(WINDOW_MIN_HEIGHT, max_window_height(window, cx));
-        if self
-            .window_height
-            .is_some_and(|last| (last - target).abs() < 0.5)
-        {
+        if self.fit.window.is_some_and(|last| (last - target).abs() < 0.5) {
             return;
         }
-        self.window_height = Some(target);
+        self.fit.window = Some(target);
         if (target - f32::from(window.bounds().size.height)).abs() >= 0.5 {
             window.resize(size(px(WINDOW_WIDTH), px(target)));
         }
     }
+}
 
-    fn on_trimmer_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        if self.modal.is_some() {
-            return false;
-        }
-        let Some(trimmer) = &self.trimmer else {
-            return false;
-        };
-        trimmer.update(cx, |view, cx| view.on_key(event, cx))
-    }
+/// The confirm dialog behind "Quit clip".
+fn quit_confirm() -> ConfirmSpec {
+    ConfirmSpec::new("Quit clip?", "Exit")
+        .subtitle("Recording stops and everything closes.")
+        .body("Recording stops and this window closes. Anything you haven't saved as a clip yet is lost.")
+        .body("If you only want to close the window, use the X: clip keeps recording in the background.")
+}
+
+/// The confirm dialog behind the trimmer's "Replace original".
+fn replace_confirm() -> ConfirmSpec {
+    ConfirmSpec::new("Replace the original clip?", "Replace")
+        .body("The trimmed version overwrites the clip file in place. This can't be undone.")
+        .body("Use \"Save copy\" instead to keep both versions.")
 }
 
 fn window_button(
@@ -1220,7 +1190,7 @@ fn window_button(
         .text_color(rgb(MUTED))
         .hover(move |style| {
             if danger {
-                style.bg(rgb(CLOSE_HOVER)).text_color(rgb(0xFFFFFF))
+                style.bg(rgb(CLOSE_HOVER)).text_color(rgb(crate::theme::ON_DANGER))
             } else {
                 style.bg(rgb(CONTROL_HOVER)).text_color(rgb(TEXT))
             }
@@ -1233,15 +1203,11 @@ impl Render for ShellView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Walk the clip folder only after this frame is on screen: the gallery starts empty
         // either way, and the scan must not compete with window creation.
-        if self.initial_scan_pending {
-            self.initial_scan_pending = false;
+        if self.scan == Scan::Deferred {
+            self.scan = Scan::Idle;
             cx.on_next_frame(window, |this, _, cx| this.refresh_clips_async(cx));
         }
-        self.flush_pending_modal(window, cx);
-        self.flush_clips_action(window, cx);
-        if self.pending_trimmer_close {
-            self.close_trimmer(cx);
-        }
+        self.flush_pending(window, cx);
         self.sync_clips_view(cx);
         self.sync_pages(window, cx);
         self.fit_window_height(window, cx);
@@ -1260,14 +1226,14 @@ impl Render for ShellView {
                     }
                     return;
                 }
-                this.on_clips_key(event, window, cx)
+                this.on_clips_key(event, window, cx);
             }))
             .child(self.titlebar(cx))
             .when(self.tab == Tab::Clips && self.trimmer.is_none(), |el| {
                 el.child(self.clips_toolbar(cx))
             })
             .child(self.body())
-            .children(self.modal_element())
+            .children(self.dialog_element())
     }
 }
 
@@ -1280,8 +1246,9 @@ fn max_window_height(window: &Window, app: &App) -> f32 {
         .iter()
         .find(|display| display.bounds().contains(&center))
         .or_else(|| displays.first())
-        .map(|display| f32::from(display.bounds().size.height) - TASKBAR_MARGIN)
-        .unwrap_or(f32::INFINITY)
+        .map_or(f32::INFINITY, |display| {
+            f32::from(display.bounds().size.height) - TASKBAR_MARGIN
+        })
         .max(WINDOW_MIN_HEIGHT)
 }
 
@@ -1350,52 +1317,55 @@ fn request_close() {
 /// Points both `WM_SETICON` slots and the class icons at the embedded `32512` resource.
 pub fn apply_window_icons() {
     let Some(hwnd) = main_window() else { return };
-    unsafe {
-        let Ok(module) = GetModuleHandleW(None) else {
-            return;
-        };
-        let instance = HINSTANCE(module.0);
-        let dpi = GetDpiForWindow(hwnd);
-        let metric = |id| {
-            if dpi != 0 {
-                GetSystemMetricsForDpi(id, dpi)
-            } else {
-                GetSystemMetrics(id)
-            }
-        };
-        let slots = [
-            (
-                load_shared_app_icon(instance, metric(SM_CXICON), metric(SM_CYICON)),
-                ICON_BIG as usize,
-                GCLP_HICON,
-            ),
-            (
-                load_shared_app_icon(instance, metric(SM_CXSMICON), metric(SM_CYSMICON)),
-                ICON_SMALL as usize,
-                GCLP_HICONSM,
-            ),
-        ];
-        for (icon, wm_slot, class_slot) in slots {
-            if !icon.is_invalid() {
-                let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(wm_slot), LPARAM(icon.0 as isize));
-                SetClassLongPtrW(hwnd, class_slot, icon.0 as isize);
-            }
+    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else {
+        return;
+    };
+    let instance = HINSTANCE(module.0);
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let metric = |id| {
+        if dpi != 0 {
+            unsafe { GetSystemMetricsForDpi(id, dpi) }
+        } else {
+            unsafe { GetSystemMetrics(id) }
+        }
+    };
+    let slots = [
+        (
+            load_shared_app_icon(instance, metric(SM_CXICON), metric(SM_CYICON)),
+            ICON_BIG as usize,
+            GCLP_HICON,
+        ),
+        (
+            load_shared_app_icon(instance, metric(SM_CXSMICON), metric(SM_CYSMICON)),
+            ICON_SMALL as usize,
+            GCLP_HICONSM,
+        ),
+    ];
+    for (icon, wm_slot, class_slot) in slots {
+        if icon.is_invalid() {
+            continue;
+        }
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(wm_slot), LPARAM(icon.0 as isize));
+            SetClassLongPtrW(hwnd, class_slot, icon.0 as isize);
         }
     }
 }
 
-unsafe fn load_shared_app_icon(instance: HINSTANCE, cx: i32, cy: i32) -> HANDLE {
+fn load_shared_app_icon(instance: HINSTANCE, cx: i32, cy: i32) -> HANDLE {
     if cx <= 0 || cy <= 0 {
         return HANDLE::default();
     }
-    LoadImageW(
-        instance,
-        windows::core::PCWSTR(32512 as *const u16),
-        IMAGE_ICON,
-        cx,
-        cy,
-        LR_SHARED,
-    )
+    unsafe {
+        LoadImageW(
+            instance,
+            windows::core::PCWSTR(32512 as *const u16),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_SHARED,
+        )
+    }
     .unwrap_or_default()
 }
 
@@ -1424,7 +1394,8 @@ fn device_point(pointer: Point<Pixels>, scale_factor: f32) -> (i32, i32) {
 
 /// `MAKELPARAM` for a client point: two 16-bit halves preserving negative coordinates.
 fn lparam_point(x: i32, y: i32) -> LPARAM {
-    LPARAM((((y as u16 as u32) << 16) | (x as u16 as u32)) as isize)
+    let packed = (i32::from(y as u16) << 16) | i32::from(x as u16);
+    LPARAM(packed as isize)
 }
 
 #[cfg(test)]
@@ -1435,7 +1406,7 @@ mod tests {
     #[test]
     fn caption_anchor_packs_client_coordinates() {
         assert_eq!(lparam_point(0, 0).0, 0);
-        assert_eq!(lparam_point(10, 20).0, 10 | (20 << 16));
+        assert_eq!(lparam_point(10, 20).0, 0x000a | (0x0014 << 16));
         let packed = lparam_point(-5, -7).0 as u32;
         assert_eq!((packed & 0xffff) as i16, -5);
         assert_eq!((packed >> 16) as i16, -7);

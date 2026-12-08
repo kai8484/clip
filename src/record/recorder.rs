@@ -18,7 +18,7 @@ use super::clock::{now_100ns, Timer};
 use super::convert::Converter;
 use super::encoder::{Encoder, Packet};
 use super::{game, mux};
-use crate::config::{CaptureMode, Config};
+use crate::config::{AudioChannel, CaptureMode, Config};
 use crate::log::log;
 use crate::mf::{frames_at, Mf};
 use crate::ui_kit::sound;
@@ -243,20 +243,25 @@ impl AudioState {
             }
         }
         let pid = self.game.pid();
-        let game = pid.filter(|_| cfg.game_audio).map(Source::Only);
+        let game = pid.filter(|_| cfg.audio_enabled(AudioChannel::Game)).map(Source::Only);
         self.game_ch.sync(game, None, now, "game");
         // Skip cloning `mic_device` on every capture frame when the mic is already open on it.
-        let mic_already_ok = cfg.mic_audio
+        let mic_already_ok = cfg.audio_enabled(AudioChannel::Mic)
             && matches!(&self.mic.audio, Some(a) if matches!(&a.source, Source::Mic(id) if id == &cfg.mic_device));
         if !mic_already_ok {
-            self.mic.sync(cfg.mic_audio.then(|| Source::Mic(cfg.mic_device.clone())), None, now, "microphone");
+            self.mic.sync(
+                cfg.audio_enabled(AudioChannel::Mic).then(|| Source::Mic(cfg.mic_device.clone())),
+                None,
+                now,
+                "microphone",
+            );
         }
         // Desktop = everything except the game; fall back to full system if exclusion fails.
         let (desk, fallback) = match pid {
             Some(p) => (Source::AllBut(p), Some(Source::System)),
             None => (Source::System, None),
         };
-        let on = cfg.desktop_audio;
+        let on = cfg.audio_enabled(AudioChannel::Desktop);
         self.desktop.sync(on.then_some(desk), fallback.filter(|_| on), now, "desktop");
     }
 }
@@ -274,6 +279,59 @@ fn scaled_size(src_w: u32, src_h: u32, max_h: u32) -> (u32, u32) {
     let out_h = (max_h & !1).max(2);
     let out_w = ((src_w as f64 * out_h as f64 / src_h as f64).round() as u32 & !1).max(2);
     (out_w, out_h)
+}
+
+/// Drains pending commands without blocking. `Some(End::Stop)` means the session must end.
+fn drain_commands(
+    cfg: &mut Config,
+    rx: &Receiver<Cmd>,
+    packets: &PacketRing,
+    enc: &Encoder,
+    au: &mut AudioState,
+    t0: i64,
+    frame_dur: i64,
+    notify: &Notify,
+) -> Option<End> {
+    loop {
+        match rx.try_recv() {
+            Ok(Cmd::Stop) | Err(TryRecvError::Disconnected) => return Some(End::Stop),
+            Ok(Cmd::Save) => {
+                let now = now_100ns() - t0;
+                if save_clip(cfg, packets, enc, au, now, frame_dur, notify) && cfg.sound_on_save {
+                    sound::play_saved(cfg.sound_volume);
+                    au.masks.push((now, now + sound::SAVED_LEN + SOUND_LATENCY));
+                }
+            }
+            Ok(Cmd::Update(c)) => {
+                *cfg = c;
+                au.sync(cfg, now_100ns() - t0);
+            }
+            Err(TryRecvError::Empty) => return None,
+        }
+    }
+}
+
+/// Periodic monitor aim: adopts the game monitor when it appears or moves (at its native
+/// resolution). `Some(End::Restart)` means the session must restart on that monitor.
+fn aim_at_game(
+    cap: &mut Capture,
+    au: &AudioState,
+    game_monitor: &mut Option<HMONITOR>,
+    next_aim: &mut i64,
+    now: i64,
+) -> Option<End> {
+    if now < *next_aim {
+        return None;
+    }
+    *next_aim = now + AIM_EVERY;
+    let gm = au.game.monitor();
+    let native = gm.is_some() && gm != *game_monitor;
+    *game_monitor = gm;
+    let monitor = gm.or_else(game::active_monitor)?;
+    match cap.aim(monitor, native) {
+        Aim::Restart => Some(End::Restart(monitor)),
+        Aim::Same | Aim::Switched => None,
+    }
 }
 
 /// `restarted`: game monitor that triggered a restart (already opened at its resolution).
@@ -324,22 +382,8 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
     let mut out = Vec::new();
 
     loop {
-        loop {
-            match rx.try_recv() {
-                Ok(Cmd::Stop) | Err(TryRecvError::Disconnected) => return Ok(End::Stop),
-                Ok(Cmd::Save) => {
-                    let now = now_100ns() - t0;
-                    if save_clip(cfg, &packets, &enc, &au, now, frame_dur, notify) && cfg.sound_on_save {
-                        sound::play_saved(cfg.sound_volume);
-                        au.masks.push((now, now + sound::SAVED_LEN + SOUND_LATENCY));
-                    }
-                }
-                Ok(Cmd::Update(c)) => {
-                    *cfg = c;
-                    au.sync(cfg, now_100ns() - t0);
-                }
-                Err(TryRecvError::Empty) => break,
-            }
+        if let Some(end) = drain_commands(cfg, rx, &packets, &enc, &mut au, t0, frame_dur, notify) {
+            return Ok(end);
         }
         let keep = cfg.seconds as i64 * 10_000_000;
 
@@ -353,17 +397,8 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
             log("no active game: pausing capture until a game starts");
             return Ok(End::Idle);
         }
-        if now >= next_aim {
-            next_aim = now + AIM_EVERY;
-            // When the game appears or moves to another monitor, adopt that monitor's resolution.
-            let gm = au.game.monitor();
-            let native = gm.is_some() && gm != game_monitor;
-            game_monitor = gm;
-            if let Some(m) = gm.or_else(game::active_monitor) {
-                if let Aim::Restart = cap.aim(m, native) {
-                    return Ok(End::Restart(m));
-                }
-            }
+        if let Some(end) = aim_at_game(&mut cap, &au, &mut game_monitor, &mut next_aim, now) {
+            return Ok(end);
         }
         // Alt-tabbed in "Games only" mode: the frame would be replaced by black anyway, so skip
         // `AcquireNextFrame`/`CopyResource` and let the GPU go idle.
@@ -527,9 +562,9 @@ struct MixSettings {
 impl MixSettings {
     fn new(cfg: &Config) -> Self {
         Self {
-            game: if cfg.game_audio { cfg.game_volume as f32 / 100.0 } else { 0.0 },
-            mic: if cfg.mic_audio { cfg.mic_volume as f32 / 100.0 } else { 0.0 },
-            desktop: if cfg.desktop_audio { cfg.desktop_volume as f32 / 100.0 } else { 0.0 },
+            game: if cfg.audio_enabled(AudioChannel::Game) { cfg.game_volume as f32 / 100.0 } else { 0.0 },
+            mic: if cfg.audio_enabled(AudioChannel::Mic) { cfg.mic_volume as f32 / 100.0 } else { 0.0 },
+            desktop: if cfg.audio_enabled(AudioChannel::Desktop) { cfg.desktop_volume as f32 / 100.0 } else { 0.0 },
         }
     }
 }
@@ -751,7 +786,7 @@ fn save_clip(cfg: &Config, packets: &PacketRing, enc: &Encoder, au: &AudioState,
     // Cheap snapshots only: packet list, PCM windows, mixer settings, cue masks.
     let audio = cfg.audio_on().then(|| AudioSnapshot::capture(cfg, au, frames_at(base)));
     if au.game.pid().is_none() {
-        if cfg.game_audio {
+        if cfg.audio_enabled(AudioChannel::Game) {
             log("clip has no game audio: no game was detected");
         }
         if cfg.capture_mode == CaptureMode::GamesOnly {

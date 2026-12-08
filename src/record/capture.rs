@@ -213,7 +213,9 @@ impl Capture {
                 log(&format!("recovered capture of {}", self.out.name));
             }
         }
-        let dup = self.dup.clone().unwrap();
+        let Some(dup) = self.dup.clone() else {
+            return Ok(());
+        };
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut res: Option<IDXGIResource> = None;
         match unsafe { dup.AcquireNextFrame(0, &mut info, &mut res) } {

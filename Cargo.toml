@@ -1,12 +1,40 @@
 [workspace]
 members = [".", "gpui"]
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+allow_attributes = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+cognitive_complexity = "deny"
+too_many_lines = "warn"
+bool_to_int_with_if = "warn"
+match_same_arms = "warn"
+struct_excessive_bools = "deny"
+fn_params_excessive_bools = "deny"
+
+# Noisy pedantic lints that hurt Win32/GPUI ergonomics.
+module_name_repetitions = "allow"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_lossless = "allow"
+
 [package]
 name = "clip"
 version = "0.1.14"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Lightweight Windows instant-replay recorder (GPU capture and encoding)"
+
+[lints]
+workspace = true
 
 [lib]
 name = "clip"

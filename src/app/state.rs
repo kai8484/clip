@@ -7,19 +7,42 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use crate::app::keys::hotkey_name;
 use crate::app::update;
-use crate::config::{CaptureMode, Config};
+use crate::config::{AudioChannel, AudioChannels, CaptureMode, Config};
 use crate::record::recorder::{Event, Notify};
 use crate::ui_kit::theme::fmt_secs;
 
+/// Lifecycle of the recorder thread, as shown in the UI.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+pub enum RecorderStatus {
+    /// Recorder thread is stopped.
+    Closed,
+    /// Recorder thread runs but recording is paused.
+    Paused,
+    /// Actively capturing and encoding.
+    Recording,
+    /// "Games only" mode with no game detected: capture is idle until a game starts.
+    WaitingForGame,
+}
+
+impl RecorderStatus {
+    #[must_use]
+    pub fn is_running(self) -> bool {
+        self != Self::Closed
+    }
+
+    #[must_use]
+    pub fn is_enabled(self) -> bool {
+        matches!(self, Self::Recording | Self::WaitingForGame)
+    }
+}
+
 #[derive(Clone, Serialize)]
 pub struct RecorderState {
-    pub running: bool,
-    pub enabled: bool,
-    pub idle_waiting: bool,
+    pub status: RecorderStatus,
     pub seconds: u32,
     pub clips_count: usize,
     pub hotkey_label: String,
@@ -37,6 +60,27 @@ pub struct MicDevice {
     pub name: String,
 }
 
+/// Whether an upload key is configured, without exposing the key itself.
+/// Serializes as a plain bool (`true`/`false`), like the legacy field.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShareKeyPresence {
+    Absent,
+    Present,
+}
+
+impl ShareKeyPresence {
+    #[must_use]
+    pub fn is_present(self) -> bool {
+        self == Self::Present
+    }
+}
+
+impl Serialize for ShareKeyPresence {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(self.is_present())
+    }
+}
+
 /// Redacted view of [`Config`] handed to the UI. The upload key never crosses into UI state;
 /// the UI only learns whether one is configured.
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -49,18 +93,17 @@ pub struct FrontendConfig {
     pub fps: u32,
     pub bitrate_mbps: u32,
     pub max_height: u32,
-    pub game_audio: bool,
+    #[serde(flatten)]
+    pub audio_channels: AudioChannels,
     pub game_volume: u32,
-    pub desktop_audio: bool,
     pub desktop_volume: u32,
-    pub mic_audio: bool,
     pub mic_volume: u32,
     pub mic_device: String,
     pub capture_mode: CaptureMode,
     pub sound_on_save: bool,
     pub sound_volume: u32,
     pub share_url: String,
-    pub has_share_key: bool,
+    pub share_key_present: ShareKeyPresence,
 }
 
 impl FrontendConfig {
@@ -74,19 +117,35 @@ impl FrontendConfig {
             fps: cfg.fps,
             bitrate_mbps: cfg.bitrate_mbps,
             max_height: cfg.max_height,
-            game_audio: cfg.game_audio,
+            audio_channels: cfg.audio_channels,
             game_volume: cfg.game_volume,
-            desktop_audio: cfg.desktop_audio,
             desktop_volume: cfg.desktop_volume,
-            mic_audio: cfg.mic_audio,
             mic_volume: cfg.mic_volume,
             mic_device: cfg.mic_device.clone(),
             capture_mode: cfg.capture_mode,
             sound_on_save: cfg.sound_on_save,
             sound_volume: cfg.sound_volume,
             share_url: cfg.share_url.clone(),
-            has_share_key: !cfg.share_key.trim().is_empty(),
+            share_key_present: if cfg.share_key.trim().is_empty() {
+                ShareKeyPresence::Absent
+            } else {
+                ShareKeyPresence::Present
+            },
         }
+    }
+
+    #[must_use]
+    pub fn has_share_key(&self) -> bool {
+        self.share_key_present.is_present()
+    }
+
+    pub fn set_has_share_key(&mut self, present: bool) {
+        self.share_key_present = if present { ShareKeyPresence::Present } else { ShareKeyPresence::Absent };
+    }
+
+    #[must_use]
+    pub fn audio_enabled(&self, channel: AudioChannel) -> bool {
+        self.audio_channels.contains(channel)
     }
 }
 
@@ -139,7 +198,9 @@ impl UpdateManagerState {
 /// Tells the background update checker (waiting on `shutdown`) to stop at once.
 pub fn signal_update_shutdown(shutdown: &Arc<(Mutex<bool>, Condvar)>) {
     let (lock, wake) = &**shutdown;
-    *lock.lock().unwrap() = true;
+    // A poisoned lock only means the checker thread panicked while holding it; the flag is
+    // still ours to set.
+    *lock.lock().unwrap_or_else(|poison| poison.into_inner()) = true;
     wake.notify_all();
 }
 
@@ -149,7 +210,7 @@ pub fn wait_for_update_shutdown(
     timeout: Duration,
 ) -> bool {
     let (lock, wake) = &**shutdown;
-    let guard = lock.lock().unwrap();
+    let guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
     match wake.wait_timeout(guard, timeout) {
         Ok((guard, _)) => *guard,
         // A panicked checker must not keep this thread alive.

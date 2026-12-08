@@ -23,17 +23,19 @@ use clip::app::hotkeys::WM_HOTKEY_SUSPEND;
 use clip::app::keys::{hotkey_name, pressed_key};
 use clip::app::runtime::SharedApp;
 use clip::app::state::{FrontendConfig, MicDevice, RecorderState};
-use clip::app::update::{UpdatePhase, UpdateStatus};
-use clip::config::{self, CaptureMode, Config, GlobalAction, MAX_MBPS, MAX_SECONDS, MIN_MBPS};
+use clip::app::update::{UpdateState, UpdateStatus};
+use clip::config::{self, AudioChannel, CaptureMode, Config, GlobalAction, MAX_MBPS, MAX_SECONDS, MIN_MBPS};
 
-use crate::theme::{DANGER, FS_CAP, FS_MD, FS_SM, MUTED, TEXT};
+use crate::theme::{DANGER, FS_CAP, FS_SM, MUTED, TEXT};
 use crate::widgets::{
-    button, card, card_label, card_row, flex_row_end, fmt_secs, hint_text, measured_page,
-    segmented_control, select_dropdown, slider, spawn_bg, toggle_switch, ButtonSize, ButtonVariant,
-    DropdownState, CARD_GAP, PAGE_PADDING,
+    button, card, card_label, card_row, card_subtitle, flex_row_end, fmt_secs, hint_text,
+    measured_page, segmented_control, select_dropdown, slider, spawn_bg, tabular_font,
+    toggle_switch, ButtonSize, ButtonVariant, Check, DropdownState, CARD_GAP, PAGE_PADDING,
 };
 
 const LABEL_WIDTH: f32 = 156.0;
+/// Fixed readout column so slider numbers stay put as their digits change.
+const VALUE_WIDTH: f32 = 60.0;
 const LEFT_FRACTION: f32 = 410.0 / 846.0;
 
 const FPS_OPTIONS: &[(&str, &str)] = &[("30", "30"), ("60", "60"), ("120", "120")];
@@ -97,18 +99,18 @@ enum ToggleField {
 impl ToggleField {
     fn set(self, cfg: &mut FrontendConfig, on: bool) {
         match self {
-            Self::GameAudio => cfg.game_audio = on,
-            Self::DesktopAudio => cfg.desktop_audio = on,
-            Self::Mic => cfg.mic_audio = on,
+            Self::GameAudio => cfg.audio_channels.set(AudioChannel::Game, on),
+            Self::DesktopAudio => cfg.audio_channels.set(AudioChannel::Desktop, on),
+            Self::Mic => cfg.audio_channels.set(AudioChannel::Mic, on),
             Self::SoundOnSave => cfg.sound_on_save = on,
         }
     }
 
     fn apply(self, cfg: &mut Config, on: bool) {
         match self {
-            Self::GameAudio => cfg.game_audio = on,
-            Self::DesktopAudio => cfg.desktop_audio = on,
-            Self::Mic => cfg.mic_audio = on,
+            Self::GameAudio => cfg.audio_channels.set(AudioChannel::Game, on),
+            Self::DesktopAudio => cfg.audio_channels.set(AudioChannel::Desktop, on),
+            Self::Mic => cfg.audio_channels.set(AudioChannel::Mic, on),
             Self::SoundOnSave => cfg.sound_on_save = on,
         }
     }
@@ -123,7 +125,7 @@ fn fmt_percent(value: u32) -> String {
 }
 
 fn estimate_clip_size(cfg: &FrontendConfig) -> String {
-    let audio_mbps = if cfg.game_audio || cfg.desktop_audio || cfg.mic_audio {
+    let audio_mbps = if !cfg.audio_channels.is_empty() {
         0.192
     } else {
         0.0
@@ -139,25 +141,45 @@ fn estimate_clip_size(cfg: &FrontendConfig) -> String {
 }
 
 fn update_status_text(status: &UpdateStatus) -> String {
-    match status.phase {
-        UpdatePhase::Checking => "Checking…".into(),
-        UpdatePhase::UpToDate => "Up to date".into(),
-        UpdatePhase::Available => match &status.latest_version {
-            Some(latest) => format!("v{latest} available"),
-            None => "Update available".into(),
-        },
-        UpdatePhase::Downloading => "Downloading…".into(),
-        UpdatePhase::Ready => "Restarting…".into(),
-        UpdatePhase::Error => status
-            .error
-            .clone()
-            .unwrap_or_else(|| "Couldn't check for updates".into()),
-        UpdatePhase::Idle => "Not checked yet".into(),
+    match &status.state {
+        UpdateState::Checking => "Checking…".into(),
+        UpdateState::UpToDate => "Up to date".into(),
+        UpdateState::Available { version } => format!("v{version} available"),
+        UpdateState::Downloading => "Downloading…".into(),
+        UpdateState::Ready { .. } => "Restarting…".into(),
+        UpdateState::Failed { message } => message.clone(),
+        UpdateState::Idle => "Not checked yet".into(),
     }
 }
 
 fn label(text: &'static str) -> gpui::Div {
     card_label(text, LABEL_WIDTH)
+}
+
+/// Card header with a secondary line: the title keeps the shared label column, the subtitle sits
+/// directly under it in the muted body size.
+fn label_stack(title: &'static str, subtitle: &'static str) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .w(px(LABEL_WIDTH))
+        .gap(px(1.0))
+        .child(label(title))
+        .child(card_subtitle(subtitle))
+}
+
+/// Right-aligned numeric readout next to a slider.
+fn value_text(value: impl IntoElement) -> gpui::Div {
+    div()
+        .w(px(VALUE_WIDTH))
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .text_right()
+        .font(tabular_font())
+        .text_size(px(FS_SM))
+        .text_color(rgb(TEXT))
+        .child(value)
 }
 
 // ---- view ---------------------------------------------------------------------------------
@@ -249,7 +271,7 @@ impl SettingsView {
 
     fn commit(&mut self, cx: &mut Context<Self>, mutate: impl FnOnce(&mut Config) + Send + 'static) {
         self.run_task(cx, move |core| {
-            let mut cfg = { core.0.lock().unwrap().cfg.clone() };
+            let mut cfg = { core.lock().cfg.clone() };
             mutate(&mut cfg);
             cfg.sanitize();
             core.set_config(cfg)
@@ -269,7 +291,7 @@ impl SettingsView {
     fn set_output_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         self.cfg.output_dir = dir.clone();
         self.run_task(cx, move |core| {
-            let mut cfg = { core.0.lock().unwrap().cfg.clone() };
+            let mut cfg = { core.lock().cfg.clone() };
             cfg.output_dir = dir;
             cfg.sanitize();
             config::save(&cfg).map_err(|e| format!("Failed to save config: {e}"))?;
@@ -280,7 +302,7 @@ impl SettingsView {
 
     fn set_mic_device(&mut self, device_id: String, cx: &mut Context<Self>) {
         self.cfg.mic_device = device_id.clone();
-        self.run_task(cx, move |core| core.set_mic_device(device_id));
+        self.run_task(cx, move |core| core.set_mic_device(&device_id));
     }
 
     fn set_autostart(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -355,16 +377,7 @@ impl SettingsView {
         if self.capture.is_some() {
             return;
         }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let hotkey_tid = {
-            let mut st = self.core.0.lock().unwrap();
-            if let Some(prev) = st.capture_cancel.take() {
-                prev.store(true, Ordering::Relaxed);
-            }
-            st.capture_cancel = Some(cancel.clone());
-            st.hotkeys_suspended = true;
-            st.hotkey_tid
-        };
+        let (cancel, hotkey_tid) = self.core.begin_hotkey_capture();
         post_hotkey_suspend(hotkey_tid, true);
 
         self.capture = Some(cancel.clone());
@@ -401,16 +414,11 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         self.capture = None;
-        let resume_tid = {
-            let mut st = self.core.0.lock().unwrap();
-            st.capture_cancel = None;
-            st.hotkeys_suspended = false;
-            st.hotkey_tid
-        };
+        let (_, resume_tid) = self.core.end_hotkey_capture();
 
         if !cancelled {
             if let Some((vk, mods)) = captured.filter(|&(vk, _)| vk != 0x1B) {
-                let mut new_cfg = { self.core.0.lock().unwrap().cfg.clone() };
+                let mut new_cfg = { self.core.lock().cfg.clone() };
                 let mut note = None;
                 for other in GlobalAction::ALL {
                     if other == GlobalAction::SaveClip || new_cfg.hotkey(other) != (vk, mods) {
@@ -445,11 +453,7 @@ impl SettingsView {
         if self.capture.is_none() {
             return;
         }
-        let (cancel, hotkey_tid) = {
-            let mut st = self.core.0.lock().unwrap();
-            st.hotkeys_suspended = false;
-            (st.capture_cancel.take(), st.hotkey_tid)
-        };
+        let (cancel, hotkey_tid) = self.core.end_hotkey_capture();
         if let Some(cancel) = cancel {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -495,16 +499,23 @@ impl SettingsView {
         } else {
             hotkey_name(self.cfg.hotkey_vk, self.cfg.hotkey_mods).into()
         };
-        let keycap = button(
-            "btn-hotkey",
-            text,
-            ButtonVariant::Secondary,
-            ButtonSize::Regular,
-            false,
-            cx.listener(|this, _: &ClickEvent, _, cx| this.begin_capture(cx)),
-        );
+        let keycap = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_end()
+            .min_w(px(88.0))
+            .child(button(
+                "btn-hotkey",
+                text,
+                ButtonVariant::Secondary,
+                ButtonSize::Xs,
+                false,
+                cx.listener(|this, _: &ClickEvent, _, cx| this.begin_capture(cx)),
+            ));
         card()
             .flex_col()
+            .justify_center()
             .items_start()
             .gap(px(4.0))
             .child(
@@ -530,7 +541,7 @@ impl SettingsView {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn slider_card(
         &self,
         cx: &mut Context<Self>,
@@ -561,14 +572,7 @@ impl SettingsView {
                         false,
                         on_change,
                     )))
-                    .child(
-                        div()
-                            .w(px(58.0))
-                            .flex_shrink_0()
-                            .text_size(px(FS_SM))
-                            .text_color(rgb(TEXT))
-                            .child(format(value)),
-                    ),
+                    .child(value_text(format(value))),
             )
             .into_any_element()
     }
@@ -653,6 +657,7 @@ impl SettingsView {
             card_row(
                 label("Est. clip size"),
                 div()
+                    .font(tabular_font())
                     .text_size(px(FS_SM))
                     .text_color(rgb(TEXT))
                     .child(estimate_clip_size(cfg)),
@@ -662,7 +667,7 @@ impl SettingsView {
 
     // ---- right column ---------------------------------------------------------------------
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn audio_card(
         &self,
         cx: &mut Context<Self>,
@@ -679,8 +684,7 @@ impl SettingsView {
         let on_change = self.slider_on_change(cx, volume_field, 0, volume_max, 1);
         let switch = toggle_switch(
             toggle_id,
-            on,
-            false,
+            Check::enabled(on),
             false,
             cx.processor(move |this: &mut SettingsView, value: bool, _, cx| {
                 this.set_toggle(toggle, value, cx);
@@ -691,22 +695,7 @@ impl SettingsView {
             }),
         );
         card()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w(px(140.0))
-                    .flex_shrink_0()
-                    .gap_1()
-                    .child(div().text_size(px(FS_MD)).text_color(rgb(TEXT)).truncate().child(title))
-                    .child(
-                        div()
-                            .line_height(relative(1.25))
-                            .text_size(px(FS_SM))
-                            .text_color(rgb(MUTED))
-                            .child(subtitle),
-                    ),
-            )
+            .child(label_stack(title, subtitle))
             .child(
                 div()
                     .flex()
@@ -722,14 +711,7 @@ impl SettingsView {
                         !on,
                         on_change,
                     )))
-                    .child(
-                        div()
-                            .w(px(44.0))
-                            .flex_shrink_0()
-                            .text_size(px(FS_SM))
-                            .text_color(rgb(TEXT))
-                            .child(fmt_percent(volume)),
-                    ),
+                    .child(value_text(fmt_percent(volume))),
             )
             .child(switch)
             .into_any_element()
@@ -754,7 +736,7 @@ impl SettingsView {
                 .child(div().flex_1().min_w(px(0.0)).child(select_dropdown(
                     "sel-mic-device",
                     &self.mic_dropdown,
-                    labels,
+                    &labels,
                     selected,
                     self.mics_loading,
                     on_select,
@@ -791,14 +773,7 @@ impl SettingsView {
                         !on,
                         on_change,
                     )))
-                    .child(
-                        div()
-                            .w(px(44.0))
-                            .flex_shrink_0()
-                            .text_size(px(FS_SM))
-                            .text_color(rgb(TEXT))
-                            .child(fmt_percent(volume)),
-                    )
+                    .child(value_text(fmt_percent(volume)))
                     .child(button(
                         "btn-test-sound",
                         "Test",
@@ -811,8 +786,7 @@ impl SettingsView {
                     ))
                     .child(toggle_switch(
                         "chk-sound-on-save",
-                        on,
-                        false,
+                        Check::enabled(on),
                         false,
                         cx.processor(|this: &mut SettingsView, value: bool, _, cx| {
                             this.set_toggle(ToggleField::SoundOnSave, value, cx);
@@ -824,17 +798,17 @@ impl SettingsView {
     }
 
     fn updates_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let phase = self.update.phase;
+        let state = &self.update.state;
         let working = matches!(
-            phase,
-            UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Ready
+            state,
+            UpdateState::Checking | UpdateState::Downloading | UpdateState::Ready { .. }
         );
-        let can_apply = phase == UpdatePhase::Available;
-        let action_label = match phase {
-            UpdatePhase::Available => "Update available",
-            UpdatePhase::Checking => "Checking…",
-            UpdatePhase::Downloading => "Downloading…",
-            UpdatePhase::Ready => "Restarting…",
+        let can_apply = matches!(state, UpdateState::Available { .. });
+        let action_label = match state {
+            UpdateState::Available { .. } => "Update available",
+            UpdateState::Checking => "Checking…",
+            UpdateState::Downloading => "Downloading…",
+            UpdateState::Ready { .. } => "Restarting…",
             _ => "Check for updates",
         };
         card()
@@ -854,7 +828,7 @@ impl SettingsView {
                             .min_w(px(0.0))
                             .truncate()
                             .text_size(px(FS_CAP))
-                            .text_color(rgb(if phase == UpdatePhase::Error { DANGER } else { MUTED }))
+                            .text_color(rgb(if matches!(state, UpdateState::Failed { .. }) { DANGER } else { MUTED }))
                             .child(update_status_text(&self.update)),
                     )
                     .child(button(
@@ -899,7 +873,7 @@ impl SettingsView {
                 SliderField::GameVolume,
                 "slider-game-vol",
                 100,
-                cfg.game_audio,
+                cfg.audio_enabled(AudioChannel::Game),
                 cfg.game_volume,
             ),
             self.audio_card(
@@ -911,7 +885,7 @@ impl SettingsView {
                 SliderField::DesktopVolume,
                 "slider-desktop-vol",
                 100,
-                cfg.desktop_audio,
+                cfg.audio_enabled(AudioChannel::Desktop),
                 cfg.desktop_volume,
             ),
             self.audio_card(
@@ -923,11 +897,11 @@ impl SettingsView {
                 SliderField::MicVolume,
                 "slider-mic-vol",
                 200,
-                cfg.mic_audio,
+                cfg.audio_enabled(AudioChannel::Mic),
                 cfg.mic_volume,
             ),
         ];
-        if cfg.mic_audio {
+        if cfg.audio_enabled(AudioChannel::Mic) {
             cards.push(self.mic_device_card(cx));
         }
         cards.push(self.sound_card(cx));
@@ -935,8 +909,7 @@ impl SettingsView {
             label("Start with Windows"),
             toggle_switch(
                 "chk-autostart",
-                self.state.autostart,
-                false,
+                Check::enabled(self.state.autostart),
                 false,
                 cx.processor(|this: &mut SettingsView, value: bool, _, cx| {
                     this.set_autostart(value, cx);
@@ -1004,7 +977,7 @@ fn poll_hotkey(cancel: &Arc<AtomicBool>) -> Option<(u32, u32)> {
 
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.cfg.mic_audio && self.mics.is_none() && !self.mics_loading {
+        if self.cfg.audio_enabled(AudioChannel::Mic) && self.mics.is_none() && !self.mics_loading {
             self.load_mics(cx);
         }
         let columns = div()

@@ -32,18 +32,18 @@ use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
 
 use clip::app::clips::{prune_thumb_cache, ClipUploadStateEvent, ThumbStore, UploadTracker};
 use clip::app::instance;
-use clip::app::runtime::{AppCore, AppSink, SharedApp};
+use clip::app::runtime::{AppCore, AppSink, Cached, Hotkeys, SharedApp};
 use clip::app::state::{
     make_notify, FrontendConfig, RecorderState, UpdateManagerState, WindowGeometry,
 };
 use clip::app::{autostart, update};
-use clip::config::{self, Config};
+use clip::config::{self, AudioChannel, Config};
 use clip::log::{app_dir, log};
 use clip::record::recorder::Recorder;
 use clip::share::ShareStore;
 
 use crate::shell::{ShellView, WINDOW_HEIGHT, WINDOW_MIN_HEIGHT, WINDOW_WIDTH};
-use crate::tray::{TrayAction, TrayUi};
+use crate::tray::{TrayAction, TrayInit, TrayUi};
 
 /// Everything the runtime asks of this shell, delivered to the window's event loop.
 enum UiEvent {
@@ -221,7 +221,7 @@ impl Ui {
             window.on_window_should_close(cx, move |window, cx| {
                 *geo.borrow_mut() = geometry_of(window.bounds());
                 // A key capture suspends the global hotkeys: never hide the window holding it.
-                let _ = weak.update(cx, |view, cx| view.cancel_hotkey_capture(cx));
+                let _ = weak.update(cx, shell::ShellView::cancel_hotkey_capture);
                 // Nothing behind a hidden window should keep playing or stay decoded in RAM:
                 // stop trim preview audio and drop the gallery's cached cover images.
                 let _ = weak.update(cx, |view, cx| view.suspend_for_tray(window, cx));
@@ -400,8 +400,8 @@ fn handle_tray_action(app: &mut App, ui: &mut Ui, action: TrayAction) {
             if ui.core.setup_pending() {
                 return;
             }
-            let mut cfg = { ui.core.0.lock().unwrap().cfg.clone() };
-            cfg.mic_audio = !cfg.mic_audio;
+            let mut cfg = { ui.core.lock().cfg.clone() };
+            cfg.audio_channels.toggle(AudioChannel::Mic);
             cfg.sanitize();
             let _ = config::save(&cfg);
             ui.core.apply_config(cfg, None);
@@ -486,13 +486,11 @@ fn main() {
         encoder: None,
         // Counted after the first frame: the gallery scan (or the tray-only count thread)
         // refreshes this cached value without walking the folder before the window exists.
-        clips_count: 0,
-        autostart: autostart::enabled(),
+        cached: Cached { clips_count: 0, autostart: autostart::enabled() },
         thumbs: ThumbStore::default(),
         shares: ShareStore::load(app_dir().join("shares.json")),
         uploads: UploadTracker::default(),
-        hotkey_tid: 0,
-        hotkeys_suspended: false,
+        hotkeys: Hotkeys::Off,
         capture_cancel: None,
         ev_tx,
         setup_pending: needs_setup,
@@ -572,7 +570,11 @@ fn main() {
 
         // Tray after the window: creating the icon, menu and hidden window is Win32 work that
         // used to sit in front of the first paint.
-        let tray = match TrayUi::new(&run_cfg, !needs_setup, needs_setup, tray_notify) {
+        let tray = match TrayUi::new(
+            &run_cfg,
+            TrayInit { running: !needs_setup, setup_pending: needs_setup },
+            tray_notify,
+        ) {
             Ok(tray) => Some(tray),
             Err(e) => {
                 log(&format!("tray icon error: {e}"));
@@ -601,20 +603,16 @@ fn main() {
             if needs_setup {
                 return;
             }
-            let exiting = start_core.0.lock().unwrap().exiting.clone();
+            let exiting = start_core.exiting();
             if exiting.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
             autostart::repair();
-            let tid = start_core.spawn_hotkey_thread();
-            {
-                let mut st = start_core.0.lock().unwrap();
-                st.hotkey_tid = tid;
-            }
+            start_core.spawn_hotkey_thread();
             if start_cfg.enabled {
-                let notify_tx = start_core.0.lock().unwrap().ev_tx.clone();
+                let notify_tx = start_core.lock().ev_tx.clone();
                 let rec = Recorder::start(start_cfg.clone(), make_notify(notify_tx));
-                start_core.0.lock().unwrap().rec = Some(rec);
+                start_core.lock().rec = Some(rec);
             }
             std::thread::spawn(prune_thumb_cache);
             // First check ~15 s after launch, then every 6 hours until shutdown.
@@ -637,8 +635,8 @@ fn main() {
 
     // Ensure recorder and hotkeys are stopped cleanly on exit.
     let (old_rec, tid) = {
-        let mut st = core.0.lock().unwrap();
-        (st.rec.take(), st.hotkey_tid)
+        let mut st = core.lock();
+        (st.rec.take(), st.hotkeys.tid())
     };
     if tid != 0 {
         unsafe {

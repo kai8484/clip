@@ -12,7 +12,7 @@ use gpui::{
 
 use clip::app::runtime::SharedApp;
 use clip::app::state::FrontendConfig;
-use clip::share::{R2Friend, R2Stats};
+use clip::share::{PurgeScope, R2Friend, R2Stats, RevokeClips, Role};
 
 use crate::modals::ConfirmSpec;
 use crate::theme::{DANGER, FS_CAP, FS_SM, MUTED, TEXT};
@@ -27,29 +27,28 @@ const R2_FREE_TIER_FALLBACK: u64 = 10_000_000_000;
 const TTL_CAPTION_OWNER: &str = "Applies only to your clips in R2: expired clips stop loading right away, and an hourly sweep deletes them.";
 const TTL_CAPTION_FRIEND: &str =
     "Applies only to your clips in R2 — does not change the owner's or other friends' settings.";
-
-const TTL_SECONDS: [u64; 6] = [86400, 259200, 604800, 1209600, 2592000, 0];
-const TTL_OPTIONS: &[(&str, &str)] = &[
-    ("86400", "24 h"),
-    ("259200", "3 d"),
-    ("604800", "7 d"),
-    ("1209600", "14 d"),
-    ("2592000", "30 d"),
-    ("0", "Never"),
+/// Auto-delete choices, label first; `0` keeps clips forever.
+const TTLS: [(&str, u64); 6] = [
+    ("24 h", 86_400),
+    ("3 d", 259_200),
+    ("7 d", 604_800),
+    ("14 d", 1_209_600),
+    ("30 d", 2_592_000),
+    ("Never", 0),
 ];
-const QUOTA_PRESETS: [(u64, &str); 4] = [
+const QUOTA_OPTIONS: [(u64, &str); 4] = [
     (0, "No limit"),
     (1_000_000_000, "1 GB"),
     (2_000_000_000, "2 GB"),
     (5_000_000_000, "5 GB"),
 ];
 
-// ---- events -------------------------------------------------------------------------------
+// ---- events ---------------------------------------------------------------------------------
 
 #[derive(Clone)]
 pub enum R2Action {
     Revoke { id: String },
-    Purge { scope: &'static str },
+    Purge(PurgeScope),
 }
 
 pub enum CloudflareEvent {
@@ -59,26 +58,70 @@ pub enum CloudflareEvent {
 
 impl EventEmitter<CloudflareEvent> for CloudflareView {}
 
-// ---- formatting ---------------------------------------------------------------------------
+// ---- state ----------------------------------------------------------------------------------
 
-fn fmt_storage_size(bytes: u64) -> String {
-    if bytes >= 1_000_000_000 {
-        let gb = bytes as f64 / 1e9;
-        if (gb - gb.round()).abs() < f64::EPSILON {
-            format!("{} GB", gb.round() as u64)
-        } else {
-            format!("{gb:.2} GB")
+/// Latest `/admin/stats` read for the current share identity.
+enum Stats {
+    Idle,
+    Loading,
+    Ready(R2Stats),
+    Failed(SharedString),
+}
+
+impl Stats {
+    fn ready(&self) -> Option<&R2Stats> {
+        match self {
+            Self::Ready(stats) => Some(stats),
+            _ => None,
         }
+    }
+}
+
+/// The one long-running user action: it disables its controls and swaps its button label.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Busy {
+    None,
+    Import,
+    Invite,
+    Ttl,
+    Revoke,
+    Purge(PurgeScope),
+    Disconnect,
+}
+
+impl Busy {
+    /// Verb shown on the button of the action that is running, if it has one.
+    fn running(self) -> Option<&'static str> {
+        match self {
+            Self::Import => Some("Connecting…"),
+            Self::Invite => Some("Creating…"),
+            Self::Disconnect => Some("Disconnecting…"),
+            Self::Purge(_) => Some("Deleting…"),
+            Self::None | Self::Ttl | Self::Revoke => None,
+        }
+    }
+}
+
+// ---- formatting -----------------------------------------------------------------------------
+
+/// Storage sizes at or above 1 GB in GB, smaller ones through [`format_bytes`].
+fn fmt_size(bytes: u64) -> String {
+    if bytes < 1_000_000_000 {
+        return format_bytes(bytes);
+    }
+    let gb = bytes as f64 / 1e9;
+    if (gb - gb.round()).abs() < f64::EPSILON {
+        format!("{} GB", gb.round() as u64)
     } else {
-        format_bytes(bytes)
+        format!("{gb:.2} GB")
     }
 }
 
 fn fmt_ttl(seconds: u64) -> String {
     if seconds == 0 {
         "Never".into()
-    } else if seconds.is_multiple_of(86400) {
-        format!("{} d", seconds / 86400)
+    } else if seconds.is_multiple_of(86_400) {
+        format!("{} d", seconds / 86_400)
     } else if seconds.is_multiple_of(3600) {
         format!("{} h", seconds / 3600)
     } else {
@@ -86,6 +129,16 @@ fn fmt_ttl(seconds: u64) -> String {
     }
 }
 
+/// Meter fraction for `num` out of `den`.
+fn pct(num: u64, den: u64) -> f32 {
+    if den == 0 {
+        0.0
+    } else {
+        (num as f64 / den as f64).clamp(0.0, 1.0) as f32
+    }
+}
+
+/// One storage row: summary line, caption and meter fill.
 struct StorageView {
     summary: String,
     detail: String,
@@ -93,151 +146,209 @@ struct StorageView {
     fraction: f32,
 }
 
+impl StorageView {
+    /// A status line without a meter (not connected, loading or failed).
+    fn message(summary: impl Into<String>, detail: &str, color: u32) -> Self {
+        Self {
+            summary: summary.into(),
+            detail: detail.to_string(),
+            color,
+            fraction: 0.0,
+        }
+    }
+}
+
+/// Summary, caption and meter fill for a loaded `/admin/stats`.
+fn storage_view(stats: &R2Stats) -> StorageView {
+    let free = if stats.free_tier_bytes > 0 { stats.free_tier_bytes } else { R2_FREE_TIER_FALLBACK };
+    let (used, bucket, quota) = (stats.used_bytes, stats.bucket_used_bytes, stats.quota_bytes);
+    if stats.role == Role::Friend {
+        let (summary, fraction) = if quota > 0 {
+            (format!("{} of {} limit used · {} left", fmt_size(used), fmt_size(quota), fmt_size(quota.saturating_sub(used))), pct(used, quota))
+        } else {
+            (format!("{} used by you · {} of {} bucket free tier left", fmt_size(used), fmt_size(free.saturating_sub(bucket)), fmt_size(free)), pct(bucket, free))
+        };
+        let detail = format!("{} · {} (yours)", plural(stats.clip_count, "clip", "clips"), plural(stats.object_count, "object", "objects"));
+        return StorageView { summary, detail, color: TEXT, fraction };
+    }
+    let summary = if bucket > free {
+        format!("{} used · over {} free tier", fmt_size(bucket), fmt_size(free))
+    } else {
+        format!("{} used · {} of {} free tier left", fmt_size(bucket), fmt_size(free.saturating_sub(bucket)), fmt_size(free))
+    };
+    let detail = format!(
+        "You: {} ({}) · Bucket total: {} ({})",
+        plural(stats.clip_count, "clip", "clips"),
+        format_bytes(used),
+        plural(stats.bucket_clip_count, "clip", "clips"),
+        format_bytes(bucket)
+    );
+    StorageView { summary, detail, color: TEXT, fraction: pct(bucket, free) }
+}
+
+/// Usage and auto-delete summary for one friend invite.
+fn friend_meta(friend: &R2Friend) -> String {
+    let used = if friend.quota_bytes > 0 {
+        format!("{} of {}", format_bytes(friend.used_bytes), fmt_size(friend.quota_bytes))
+    } else {
+        format_bytes(friend.used_bytes)
+    };
+    format!("{} · {used} · Auto-delete {}", plural(friend.clip_count, "clip", "clips"), fmt_ttl(friend.ttl_seconds))
+}
+
+fn key_placeholder(has_key: bool) -> &'static str {
+    if has_key {
+        "Configured (enter a new key to replace)"
+    } else {
+        "Secret upload key"
+    }
+}
+
+/// Label on the left of a row, at the shared label width.
 fn label(text: &'static str) -> gpui::Div {
     card_label(text, LABEL_WIDTH)
 }
 
-// ---- view ---------------------------------------------------------------------------------
+/// Single-line text that shrinks and ellipsizes inside a row.
+fn text_line(text: impl IntoElement, size: f32, color: u32) -> gpui::Div {
+    div().flex_1().min_w(px(0.0)).truncate().text_size(px(size)).text_color(rgb(color)).child(text)
+}
+
+/// Asks for confirmation before revoking `friend`, optionally deleting their clips.
+fn ask_revoke(friend: &R2Friend, cx: &mut Context<CloudflareView>) {
+    let name = if friend.label.trim().is_empty() { "this friend" } else { friend.label.as_str() };
+    let spec = ConfirmSpec::new(format!("Revoke {name}?"), "Revoke")
+        .subtitle(friend_meta(friend))
+        .body("This friend can no longer upload clips with the invite code.")
+        .checkbox("Also delete this friend's clips from R2", false);
+    let action = R2Action::Revoke { id: friend.id.clone() };
+    cx.emit(CloudflareEvent::Confirm { spec, action });
+}
+
+// ---- view -----------------------------------------------------------------------------------
 
 pub struct CloudflareView {
     core: SharedApp,
     cfg: FrontendConfig,
-    stats: Option<R2Stats>,
-    stats_error: Option<SharedString>,
-    stats_loading: bool,
+    stats: Stats,
+    /// Share identity the current `stats` (or the load in flight) belong to.
     stats_key: Option<(String, bool)>,
-    seen_key: Option<(String, bool)>,
+    busy: Busy,
+    error: Option<SharedString>,
     invite_field: gpui::Entity<TextField>,
-    share_url_field: gpui::Entity<TextField>,
-    share_key_field: gpui::Entity<TextField>,
-    friend_label_field: gpui::Entity<TextField>,
+    url_field: gpui::Entity<TextField>,
+    key_field: gpui::Entity<TextField>,
+    friend_field: gpui::Entity<TextField>,
     quota: DropdownState,
     quota_index: usize,
     shown_url: String,
     placeholder_has_key: Option<bool>,
-    import_busy: bool,
-    invite_creating: bool,
-    ttl_saving: bool,
-    revoking: bool,
-    purging: Option<&'static str>,
-    disconnect_busy: bool,
-    blur_registered: bool,
-    blur_subscriptions: Vec<Subscription>,
-    error: Option<SharedString>,
+    blur: Option<Subscription>,
     content_height: Rc<Cell<f32>>,
 }
 
 impl CloudflareView {
     pub fn new(core: SharedApp, cfg: FrontendConfig, cx: &mut Context<Self>) -> Self {
-        let share_url = cfg.share_url.clone();
-        let has_key = cfg.has_share_key;
-        let invite_field = cx.new(|cx| {
-            TextField::new("Paste clip-cf:... invite code", cx).with_id("inp-r2-invite")
-        });
-        let share_url_field = cx.new(|cx| {
-            let mut field =
-                TextField::new("https://clips.yourdomain.com", cx).with_id("inp-share-url");
-            field.set_value(&share_url);
+        let (shown_url, has_key) = (cfg.share_url.clone(), cfg.has_share_key());
+        let invite_field = cx.new(|cx| TextField::new("Paste clip-cf:... invite code", cx).with_id("inp-r2-invite"));
+        let url_field = cx.new(|cx| {
+            let mut field = TextField::new("https://clips.yourdomain.com", cx).with_id("inp-share-url");
+            field.set_value(&shown_url);
             field
         });
-        let share_key_field = cx.new(|cx| {
+        let key_field = cx.new(|cx| {
             let mut field = TextField::new(key_placeholder(has_key), cx).with_id("inp-share-key-input");
             field.set_masked(true);
             field.set_max_len(200);
             field
         });
-        let friend_label_field =
-            cx.new(|cx| TextField::new("Friend name", cx).with_id("inp-r2-friend-label"));
+        let friend_field = cx.new(|cx| TextField::new("Friend name", cx).with_id("inp-r2-friend-label"));
         Self {
             core,
             cfg,
-            stats: None,
-            stats_error: None,
-            stats_loading: false,
+            stats: Stats::Idle,
             stats_key: None,
-            seen_key: None,
+            busy: Busy::None,
+            error: None,
             invite_field,
-            share_url_field,
-            share_key_field,
-            friend_label_field,
+            url_field,
+            key_field,
+            friend_field,
             quota: DropdownState::default(),
             quota_index: 0,
-            shown_url: share_url,
+            shown_url,
             placeholder_has_key: None,
-            import_busy: false,
-            invite_creating: false,
-            ttl_saving: false,
-            revoking: false,
-            purging: None,
-            disconnect_busy: false,
-            blur_registered: false,
-            blur_subscriptions: Vec::new(),
-            error: None,
+            blur: None,
             content_height: Rc::new(Cell::new(0.0)),
         }
     }
 
     pub fn content_height(&self) -> f32 {
         let measured = self.content_height.get();
-        if measured <= 0.0 {
-            0.0
-        } else {
-            measured + 2.0 * PAGE_PADDING
-        }
+        if measured > 0.0 { measured + 2.0 * PAGE_PADDING } else { 0.0 }
     }
 
+    /// Keeps the fields in step with the saved config and reloads stats when the target changes.
     pub fn sync(&mut self, cfg: &FrontendConfig, window: &mut Window, cx: &mut Context<Self>) {
-        let url_focused = self
-            .share_url_field
-            .read(cx)
-            .focus_handle()
-            .is_focused(window);
-        if cfg.share_url != self.shown_url && !url_focused {
-            self.shown_url = cfg.share_url.clone();
-            self.share_url_field.update(cx, |field, cx| {
-                field.set_value(&self.shown_url);
-                cx.notify();
-            });
-        }
-        if self.placeholder_has_key != Some(cfg.has_share_key) {
-            self.placeholder_has_key = Some(cfg.has_share_key);
-            let placeholder = key_placeholder(cfg.has_share_key);
-            self.share_key_field
-                .update(cx, |field, _| field.set_placeholder(placeholder));
-        }
         self.cfg = cfg.clone();
-
-        let key = self.share_identity();
-        if self.seen_key.as_ref() != Some(&key) {
-            self.seen_key = Some(key.clone());
-            if !self.configured() {
-                self.stats = None;
-                self.stats_error = None;
-                self.stats_key = None;
-            } else if self.stats_key.as_ref() != Some(&key) {
-                self.refresh_stats(cx);
-            }
+        let url_focused = self.url_field.read(cx).focus_handle().is_focused(window);
+        if cfg.share_url != self.shown_url && !url_focused {
+            self.shown_url.clone_from(&cfg.share_url);
+            let shown = self.shown_url.clone();
+            self.url_field.update(cx, |field, cx| { field.set_value(&shown); cx.notify(); });
+        }
+        if self.placeholder_has_key != Some(cfg.has_share_key()) {
+            self.placeholder_has_key = Some(cfg.has_share_key());
+            let placeholder = key_placeholder(cfg.has_share_key());
+            self.key_field.update(cx, |field, _| field.set_placeholder(placeholder));
+        }
+        let key = self.identity();
+        if self.stats_key.as_ref() != Some(&key) {
+            self.stats_key = Some(key);
+            self.stats = Stats::Idle;
+            self.refresh_stats(cx);
         }
     }
 
-    fn share_identity(&self) -> (String, bool) {
-        (self.cfg.share_url.trim().to_string(), self.cfg.has_share_key)
+    fn identity(&self) -> (String, bool) {
+        (self.cfg.share_url.trim().to_string(), self.cfg.has_share_key())
     }
 
     fn configured(&self) -> bool {
-        !self.cfg.share_url.trim().is_empty() && self.cfg.has_share_key
+        !self.cfg.share_url.trim().is_empty() && self.cfg.has_share_key()
     }
 
     fn connected_any(&self) -> bool {
-        !self.cfg.share_url.trim().is_empty() || self.cfg.has_share_key
+        !self.cfg.share_url.trim().is_empty() || self.cfg.has_share_key()
     }
 
     fn is_owner(&self) -> bool {
-        self.stats.as_ref().is_some_and(|s| s.role == "owner")
+        self.stats.ready().is_some_and(|stats| stats.role == Role::Owner)
     }
 
     fn is_friend(&self) -> bool {
-        self.stats.as_ref().is_some_and(|s| s.role == "friend")
+        self.stats.ready().is_some_and(|stats| stats.role == Role::Friend)
+    }
+
+    /// True when no background action is running, so a new one can start.
+    fn idle(&self) -> bool {
+        self.busy == Busy::None
+    }
+
+    /// An extra-small action button; `style` is its variant and whether the context allows it.
+    fn action_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        busy: Busy,
+        style: (ButtonVariant, bool),
+        cx: &mut Context<Self>,
+        run: fn(&mut Self, &mut Context<Self>),
+    ) -> AnyElement {
+        let (variant, enabled) = style;
+        let text = if self.busy == busy { busy.running().unwrap_or(label) } else { label };
+        let disabled = !enabled || !self.idle();
+        button(id, text, variant, ButtonSize::Xs, disabled, cx.listener(move |this, _: &ClickEvent, _, cx| run(this, cx)))
     }
 
     fn report_error(&mut self, err: String) {
@@ -252,245 +363,122 @@ impl CloudflareView {
                 "Not connected".into()
             };
         }
-        if self.is_friend() {
-            let who = self
-                .stats
-                .as_ref()
-                .and_then(|s| s.label.as_deref())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("invite");
-            return format!("Connected as Friend ({who})");
-        }
-        if self.is_owner() {
-            return "Connected as Owner".into();
-        }
-        "Connected".into()
-    }
-
-    fn storage_view(&self) -> StorageView {
-        if !self.configured() {
-            return StorageView {
-                summary: "Not connected".into(),
-                detail: "Connect Cloudflare R2 to see storage usage.".into(),
-                color: MUTED,
-                fraction: 0.0,
-            };
-        }
-        if let Some(error) = &self.stats_error {
-            return StorageView {
-                summary: error.to_string(),
-                detail: String::new(),
-                color: DANGER,
-                fraction: 0.0,
-            };
-        }
-        let Some(stats) = &self.stats else {
-            return StorageView {
-                summary: "Loading…".into(),
-                detail: "Reading bucket usage…".into(),
-                color: MUTED,
-                fraction: 0.0,
-            };
-        };
-
-        let free = if stats.free_tier_bytes > 0 {
-            stats.free_tier_bytes
-        } else {
-            R2_FREE_TIER_FALLBACK
-        };
-        let (used, bucket_used) = (stats.used_bytes, stats.bucket_used_bytes);
-        let pct = |num: u64, den: u64| {
-            if den > 0 {
-                (num as f64 / den as f64).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
+        match self.stats.ready() {
+            Some(stats) if stats.role == Role::Friend => {
+                let who = stats.label.as_deref().filter(|name| !name.is_empty()).unwrap_or("invite");
+                format!("Connected as Friend ({who})")
             }
-        };
-
-        if stats.role == "friend" {
-            let detail = format!(
-                "{} · {} (yours)",
-                plural(stats.clip_count, "clip", "clips"),
-                plural(stats.object_count, "object", "objects")
-            );
-            let (summary, fraction) = if stats.quota_bytes > 0 {
-                (
-                    format!(
-                        "{} of {} limit used · {} left",
-                        fmt_storage_size(used),
-                        fmt_storage_size(stats.quota_bytes),
-                        fmt_storage_size(stats.quota_bytes.saturating_sub(used))
-                    ),
-                    pct(used, stats.quota_bytes),
-                )
-            } else {
-                (
-                    format!(
-                        "{} used by you · {} of {} bucket free tier left",
-                        fmt_storage_size(used),
-                        fmt_storage_size(free.saturating_sub(bucket_used)),
-                        fmt_storage_size(free)
-                    ),
-                    pct(bucket_used, free),
-                )
-            };
-            return StorageView {
-                summary,
-                detail,
-                color: TEXT,
-                fraction,
-            };
-        }
-
-        let detail = format!(
-            "You: {} ({}) · Bucket total: {} ({})",
-            plural(stats.clip_count, "clip", "clips"),
-            format_bytes(used),
-            plural(stats.bucket_clip_count, "clip", "clips"),
-            format_bytes(bucket_used)
-        );
-        let summary = if bucket_used > free {
-            format!(
-                "{} used · over {} free tier",
-                fmt_storage_size(bucket_used),
-                fmt_storage_size(free)
-            )
-        } else {
-            format!(
-                "{} used · {} of {} free tier left",
-                fmt_storage_size(bucket_used),
-                fmt_storage_size(free.saturating_sub(bucket_used)),
-                fmt_storage_size(free)
-            )
-        };
-        StorageView {
-            summary,
-            detail,
-            color: TEXT,
-            fraction: pct(bucket_used, free),
+            Some(_) => "Connected as Owner".into(),
+            None => "Connected".into(),
         }
     }
 
-    // ---- runtime calls --------------------------------------------------------------------
+    fn storage(&self) -> StorageView {
+        match &self.stats {
+            Stats::Idle => StorageView::message("Not connected", "Connect Cloudflare R2 to see storage usage.", MUTED),
+            Stats::Loading => StorageView::message("Loading…", "Reading bucket usage…", MUTED),
+            Stats::Failed(error) => StorageView::message(error.to_string(), "", DANGER),
+            Stats::Ready(stats) => storage_view(stats),
+        }
+    }
+
+    // ---- runtime calls ----------------------------------------------------------------------
 
     fn refresh_stats(&mut self, cx: &mut Context<Self>) {
-        if !self.configured() || self.stats_loading {
+        if !self.configured() || matches!(self.stats, Stats::Loading) {
             return;
         }
-        self.stats_loading = true;
-        self.stats_error = None;
-        let key = self.share_identity();
+        self.stats = Stats::Loading;
+        let key = self.identity();
+        self.stats_key = Some(key.clone());
         let core = self.core.clone();
         cx.notify();
-        spawn_bg(
-            cx,
-            move || core.get_r2_stats(),
-            move |this, result, cx| {
-                this.stats_loading = false;
-                this.stats_key = Some(key);
-                match result {
-                    Ok(stats) => {
-                        this.stats = Some(stats);
-                        this.stats_error = None;
-                    }
-                    Err(e) => {
-                        this.stats = None;
-                        this.stats_error = Some(SharedString::from(e));
-                    }
-                }
-                cx.notify();
-            },
-        );
-    }
-
-    fn run_config_task(
-        &mut self,
-        cx: &mut Context<Self>,
-        task: impl FnOnce(SharedApp) -> Result<FrontendConfig, String> + Send + 'static,
-    ) {
-        let core = self.core.clone();
-        spawn_bg(cx, move || task(core), |this, result, cx| {
-            match result {
-                Ok(cfg) => {
-                    this.shown_url = cfg.share_url.clone();
-                    this.cfg = cfg;
-                    this.error = None;
-                }
-                Err(e) => this.report_error(e),
+        spawn_bg(cx, move || core.get_r2_stats(), move |this, result, cx| {
+            // A reply for a share target we have moved on from must not overwrite the current one.
+            if this.stats_key.as_ref() == Some(&key) {
+                this.stats = match result {
+                    Ok(stats) => Stats::Ready(stats),
+                    Err(error) => Stats::Failed(SharedString::from(error)),
+                };
             }
             cx.notify();
         });
     }
 
-    fn clear_stats(&mut self) {
-        self.stats = None;
+    /// Runs `work` off the UI thread while `busy` is held, then applies `done` on the UI thread.
+    fn run_busy<T: Send + 'static>(
+        &mut self,
+        busy: Busy,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(SharedApp) -> Result<T, String> + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        self.busy = busy;
+        cx.notify();
+        let core = self.core.clone();
+        spawn_bg(cx, move || work(core), move |this, result, cx| {
+            this.busy = Busy::None;
+            match result {
+                Ok(value) => done(this, value, cx),
+                Err(error) => this.report_error(error),
+            }
+            cx.notify();
+        });
+    }
+
+    fn apply_config(&mut self, cfg: FrontendConfig) {
+        self.shown_url.clone_from(&cfg.share_url);
+        self.cfg = cfg;
+        self.error = None;
+    }
+
+    /// Drops the cached stats after a config change so the next `sync` reloads them.
+    fn reset_stats(&mut self) {
+        self.stats = Stats::Idle;
         self.stats_key = None;
     }
 
     fn commit_share_url(&mut self, cx: &mut Context<Self>) {
-        let url = self.share_url_field.read(cx).value().trim().to_string();
+        let url = self.url_field.read(cx).value().trim().to_string();
         if url == self.cfg.share_url.trim() {
             return;
         }
-        self.shown_url = url.clone();
-        self.cfg.share_url = url.clone();
-        self.clear_stats();
-        self.run_config_task(cx, move |core| {
-            let mut cfg = { core.0.lock().unwrap().cfg.clone() };
-            cfg.share_url = url;
-            cfg.sanitize();
-            core.set_config(cfg)
-        });
+        self.shown_url.clone_from(&url);
+        self.cfg.share_url.clone_from(&url);
+        self.reset_stats();
+        self.run_busy(Busy::None, cx, move |core| core.set_share_url(&url), |this, cfg, _| this.apply_config(cfg));
     }
 
     fn commit_share_key(&mut self, cx: &mut Context<Self>) {
-        let key = self.share_key_field.read(cx).value().trim().to_string();
+        let key = self.key_field.read(cx).value().trim().to_string();
         if key.is_empty() {
             return;
         }
-        self.share_key_field.update(cx, |field, cx| {
-            field.set_value("");
-            cx.notify();
-        });
-        self.cfg.has_share_key = true;
-        self.clear_stats();
-        self.run_config_task(cx, move |core| core.set_share_key(key));
+        self.key_field.update(cx, |field, cx| { field.set_value(""); cx.notify(); });
+        self.cfg.set_has_share_key(true);
+        self.reset_stats();
+        self.run_busy(Busy::None, cx, move |core| core.set_share_key(&key), |this, cfg, _| this.apply_config(cfg));
     }
 
     fn clear_share_key(&mut self, cx: &mut Context<Self>) {
-        self.cfg.has_share_key = false;
-        self.clear_stats();
-        self.run_config_task(cx, move |core| core.set_share_key(String::new()));
+        self.cfg.set_has_share_key(false);
+        self.reset_stats();
+        let work = |core: SharedApp| core.set_share_key("");
+        self.run_busy(Busy::None, cx, work, |this, cfg, _| this.apply_config(cfg));
     }
 
     fn disconnect(&mut self, cx: &mut Context<Self>) {
-        if !self.connected_any() || self.disconnect_busy {
+        if !self.connected_any() || !self.idle() {
             return;
         }
-        self.disconnect_busy = true;
         self.shown_url.clear();
-        self.share_url_field.update(cx, |field, cx| {
-            field.set_value("");
-            cx.notify();
-        });
-        self.clear_stats();
-        cx.notify();
-        let core = self.core.clone();
-        spawn_bg(cx, move || core.disconnect_r2(), |this, result, cx| {
-            this.disconnect_busy = false;
-            match result {
-                Ok(cfg) => {
-                    this.cfg = cfg;
-                    this.error = None;
-                }
-                Err(e) => this.report_error(e),
-            }
-            cx.notify();
-        });
+        self.url_field.update(cx, |field, cx| { field.set_value(""); cx.notify(); });
+        self.reset_stats();
+        self.run_busy(Busy::Disconnect, cx, |core| core.disconnect_r2(), |this, cfg, _| this.apply_config(cfg));
     }
 
     fn import_invite(&mut self, cx: &mut Context<Self>) {
-        if self.import_busy {
+        if !self.idle() {
             return;
         }
         let invite = self.invite_field.read(cx).value().trim().to_string();
@@ -498,234 +486,111 @@ impl CloudflareView {
             self.error = Some("Paste an invite code first".into());
             return;
         }
-        self.import_busy = true;
-        cx.notify();
-        let core = self.core.clone();
-        spawn_bg(cx, move || core.import_cf_invite(invite), |this, result, cx| {
-            this.import_busy = false;
-            match result {
-                Ok(cfg) => {
-                    this.shown_url = cfg.share_url.clone();
-                    this.cfg = cfg;
-                    this.invite_field.update(cx, |f, cx| {
-                        f.set_value("");
-                        cx.notify();
-                    });
-                    this.share_url_field.update(cx, |f, cx| {
-                        f.set_value(&this.shown_url);
-                        cx.notify();
-                    });
-                    this.clear_stats();
-                    this.seen_key = None;
-                    this.error = None;
-                    this.refresh_stats(cx);
-                    cx.emit(CloudflareEvent::ClipsChanged);
-                }
-                Err(e) => this.report_error(e),
-            }
-            cx.notify();
+        self.run_busy(Busy::Import, cx, move |core| core.import_cf_invite(&invite), |this, cfg, cx| {
+            this.apply_config(cfg);
+            this.invite_field.update(cx, |field, cx| { field.set_value(""); cx.notify(); });
+            let shown = this.shown_url.clone();
+            this.url_field.update(cx, |field, cx| { field.set_value(&shown); cx.notify(); });
+            this.reset_stats();
+            this.refresh_stats(cx);
+            cx.emit(CloudflareEvent::ClipsChanged);
         });
     }
 
     fn set_ttl(&mut self, ttl: u64, cx: &mut Context<Self>) {
-        if !self.configured()
-            || self.ttl_saving
-            || self.stats.as_ref().is_some_and(|s| s.ttl_seconds == ttl)
-        {
+        let unchanged = self.stats.ready().is_some_and(|stats| stats.ttl_seconds == ttl);
+        if !self.configured() || !self.idle() || unchanged {
             return;
         }
-        self.ttl_saving = true;
-        if let Some(stats) = self.stats.as_mut() {
+        // Show the choice immediately; the Worker's stored value replaces it on success.
+        self.update_ttl(ttl);
+        self.run_busy(Busy::Ttl, cx, move |core| core.set_r2_ttl(ttl), |this, saved, _| this.update_ttl(saved));
+    }
+
+    fn update_ttl(&mut self, ttl: u64) {
+        if let Stats::Ready(stats) = &mut self.stats {
             stats.ttl_seconds = ttl;
         }
-        cx.notify();
-        let core = self.core.clone();
-        spawn_bg(cx, move || core.set_r2_ttl(ttl), |this, result, cx| {
-            this.ttl_saving = false;
-            match result {
-                Ok(saved) => {
-                    if let Some(stats) = this.stats.as_mut() {
-                        stats.ttl_seconds = saved;
-                    }
-                }
-                Err(e) => this.report_error(e),
-            }
-            cx.notify();
-        });
     }
 
     fn create_invite(&mut self, cx: &mut Context<Self>) {
-        if !self.is_owner() || self.invite_creating {
+        if !self.is_owner() || !self.idle() {
             return;
         }
-        let label = self.friend_label_field.read(cx).value().trim().to_string();
+        let label = self.friend_field.read(cx).value().trim().to_string();
         if label.is_empty() {
             self.error = Some("Enter a friend name first".into());
             return;
         }
-        let quota_bytes = QUOTA_PRESETS.get(self.quota_index).map_or(0, |&(b, _)| b);
-        self.invite_creating = true;
+        let quota = QUOTA_OPTIONS.get(self.quota_index).map_or(0, |&(bytes, _)| bytes);
         self.quota.close();
-        cx.notify();
-        let core = self.core.clone();
-        spawn_bg(
-            cx,
-            move || core.create_r2_invite(label, quota_bytes),
-            |this, result, cx| {
-                this.invite_creating = false;
-                match result {
-                    Ok(_) => {
-                        this.friend_label_field.update(cx, |f, cx| {
-                            f.set_value("");
-                            cx.notify();
-                        });
-                        this.refresh_stats(cx);
-                    }
-                    Err(e) => this.report_error(e),
-                }
-                cx.notify();
-            },
-        );
+        self.run_busy(Busy::Invite, cx, move |core| core.create_r2_invite(&label, quota), |this, _, cx| {
+            this.friend_field.update(cx, |field, cx| { field.set_value(""); cx.notify(); });
+            this.refresh_stats(cx);
+        });
     }
 
     pub fn run_action(&mut self, action: R2Action, checked: bool, cx: &mut Context<Self>) {
-        let core = self.core.clone();
         match action {
             R2Action::Revoke { id } => {
-                self.revoking = true;
-                cx.notify();
-                spawn_bg(
-                    cx,
-                    move || core.revoke_r2_invite(id, checked),
-                    move |this, result, cx| {
-                        this.revoking = false;
-                        match result {
-                            Ok(_) => {
-                                if checked {
-                                    cx.emit(CloudflareEvent::ClipsChanged);
-                                }
-                                this.refresh_stats(cx);
-                            }
-                            Err(e) => this.report_error(e),
-                        }
-                        cx.notify();
-                    },
-                );
+                let work = move |core: SharedApp| core.revoke_r2_invite(&id, RevokeClips::from(checked));
+                self.run_busy(Busy::Revoke, cx, work, move |this, _, cx| {
+                    if checked {
+                        cx.emit(CloudflareEvent::ClipsChanged);
+                    }
+                    this.refresh_stats(cx);
+                });
             }
-            R2Action::Purge { scope } => {
-                self.purging = Some(scope);
-                cx.notify();
-                spawn_bg(
-                    cx,
-                    move || core.delete_all_r2_clips(Some(scope.to_string())),
-                    |this, result, cx| {
-                        this.purging = None;
-                        match result {
-                            Ok(_) => {
-                                cx.emit(CloudflareEvent::ClipsChanged);
-                                this.refresh_stats(cx);
-                            }
-                            Err(e) => this.report_error(e),
-                        }
-                        cx.notify();
-                    },
-                );
+            R2Action::Purge(scope) => {
+                let work = move |core: SharedApp| core.delete_all_r2_clips(scope);
+                self.run_busy(Busy::Purge(scope), cx, work, |this, _, cx| {
+                    cx.emit(CloudflareEvent::ClipsChanged);
+                    this.refresh_stats(cx);
+                });
             }
         }
     }
 
-    // ---- confirmations --------------------------------------------------------------------
-
-    fn friend_meta(friend: &R2Friend) -> String {
-        let used = if friend.quota_bytes > 0 {
-            format!(
-                "{} of {}",
-                format_bytes(friend.used_bytes),
-                fmt_storage_size(friend.quota_bytes)
-            )
-        } else {
-            format_bytes(friend.used_bytes)
-        };
-        format!(
-            "{} · {} · Auto-delete {}",
-            plural(friend.clip_count, "clip", "clips"),
-            used,
-            fmt_ttl(friend.ttl_seconds)
-        )
+    fn ask_purge_mine(&mut self, cx: &mut Context<Self>) {
+        self.ask_purge(PurgeScope::Mine, cx);
     }
 
-    fn ask_revoke(&mut self, friend: &R2Friend, cx: &mut Context<Self>) {
-        let name = if friend.label.trim().is_empty() {
-            "this friend"
-        } else {
-            friend.label.as_str()
-        };
-        let spec = ConfirmSpec::new(format!("Revoke {name}?"), "Revoke")
-            .subtitle(Self::friend_meta(friend))
-            .body("This friend can no longer upload clips with the invite code.")
-            .checkbox("Also delete this friend's clips from R2", false);
-        cx.emit(CloudflareEvent::Confirm {
-            spec,
-            action: R2Action::Revoke {
-                id: friend.id.clone(),
-            },
-        });
+    fn ask_purge_all(&mut self, cx: &mut Context<Self>) {
+        self.ask_purge(PurgeScope::All, cx);
     }
 
-    fn ask_purge(&mut self, scope: &'static str, cx: &mut Context<Self>) {
-        if !self.configured() || self.purging.is_some() {
+    fn ask_purge(&mut self, scope: PurgeScope, cx: &mut Context<Self>) {
+        if !self.configured() || !self.idle() {
             return;
         }
-        let Some(stats) = self.stats.clone() else {
+        let Some(stats) = self.stats.ready().cloned() else {
             self.refresh_stats(cx);
             return;
         };
-        let mine = scope == "mine";
-        let owner = stats.role == "owner";
-        let (clips, bytes) = if mine {
-            (stats.clip_count, stats.used_bytes)
-        } else {
-            (stats.bucket_clip_count, stats.bucket_used_bytes)
+        let (clips, bytes) = match scope {
+            PurgeScope::Mine => (stats.clip_count, stats.used_bytes),
+            PurgeScope::All => (stats.bucket_clip_count, stats.bucket_used_bytes),
         };
-        let (title, confirm, prefix, body) = if mine {
-            (
-                "Delete my clips in R2?",
-                "Delete mine",
-                "You",
-                format!(
-                    "Your clips are deleted from R2 and their cached share links stop working.{}",
-                    if owner {
-                        " Your friends' clips stay untouched."
-                    } else {
-                        ""
-                    }
-                ),
-            )
-        } else {
-            (
-                "Delete everybody's clips in R2?",
-                "Delete everybody's",
-                "Bucket total",
-                "Every clip in your Cloudflare R2 bucket is deleted — including clips your friends uploaded — and the cached share links stop working.".into(),
-            )
-        };
-        let spec = ConfirmSpec::new(title, confirm)
-            .subtitle(format!(
-                "{prefix}: {} · {}",
-                plural(clips, "clip", "clips"),
-                format_bytes(bytes)
-            ))
-            .body(body)
-            .body("The .mp4 files in your clips folder on this PC are not touched.");
-        cx.emit(CloudflareEvent::Confirm {
-            spec,
-            action: R2Action::Purge { scope },
-        });
+        let count = format!("{} · {}", plural(clips, "clip", "clips"), format_bytes(bytes));
+        let spec = match scope {
+            PurgeScope::Mine => {
+                let friends = if stats.role == Role::Owner { " Your friends' clips stay untouched." } else { "" };
+                ConfirmSpec::new("Delete my clips in R2?", "Delete mine").subtitle(format!("You: {count}")).body(format!(
+                    "Your clips are deleted from R2 and their cached share links stop working.{friends}"
+                ))
+            }
+            PurgeScope::All => ConfirmSpec::new("Delete everybody's clips in R2?", "Delete everybody's")
+                .subtitle(format!("Bucket total: {count}"))
+                .body("Every clip in your Cloudflare R2 bucket is deleted — including clips your friends uploaded — and the cached share links stop working."),
+        }
+        .body("The .mp4 files in your clips folder on this PC are not touched.");
+        cx.emit(CloudflareEvent::Confirm { spec, action: R2Action::Purge(scope) });
     }
 
-    // ---- cards ----------------------------------------------------------------------------
+    // ---- cards ------------------------------------------------------------------------------
 
     fn invite_import_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let connect = self.action_button("btn-r2-import", "Connect", Busy::Import, (ButtonVariant::Primary, true), cx, Self::import_invite);
         card_row(
             label("Friend invite"),
             div()
@@ -734,24 +599,18 @@ impl CloudflareView {
                 .items_center()
                 .gap_2()
                 .child(div().flex_1().min_w(px(0.0)).child(self.invite_field.clone()))
-                .child(button(
-                    "btn-r2-import",
-                    if self.import_busy { "Connecting…" } else { "Connect" },
-                    ButtonVariant::Primary,
-                    ButtonSize::Xs,
-                    self.import_busy,
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.import_invite(cx)),
-                )),
+                .child(connect),
         )
     }
 
     fn credentials_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let clear = self.action_button("btn-clear-share-key", "Clear", Busy::None, (ButtonVariant::Secondary, self.cfg.has_share_key()), cx, Self::clear_share_key);
         let url_card = card()
             .flex_col()
             .items_start()
             .gap(px(4.0))
             .child(hint_text("Share URL"))
-            .child(self.share_url_field.clone());
+            .child(self.url_field.clone());
         let key_card = card()
             .flex_col()
             .items_start()
@@ -763,15 +622,8 @@ impl CloudflareView {
                     .items_center()
                     .gap_2()
                     .w_full()
-                    .child(div().flex_1().min_w(px(0.0)).child(self.share_key_field.clone()))
-                    .child(button(
-                        "btn-clear-share-key",
-                        "Clear",
-                        ButtonVariant::Secondary,
-                        ButtonSize::Xs,
-                        !self.cfg.has_share_key,
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.clear_share_key(cx)),
-                    )),
+                    .child(div().flex_1().min_w(px(0.0)).child(self.key_field.clone()))
+                    .child(clear),
             );
         div()
             .flex()
@@ -783,88 +635,45 @@ impl CloudflareView {
     }
 
     fn connection_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        card_row(
-            label("Connection"),
-            flex_row_end()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(FS_SM))
-                        .text_color(rgb(if self.configured() { TEXT } else { MUTED }))
-                        .child(self.connection_label()),
-                )
-                .child(button(
-                    "btn-r2-disconnect",
-                    if self.disconnect_busy {
-                        "Disconnecting…"
-                    } else {
-                        "Disconnect"
-                    },
-                    ButtonVariant::Secondary,
-                    ButtonSize::Xs,
-                    !self.connected_any() || self.disconnect_busy,
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.disconnect(cx)),
-                )),
-        )
+        let color = if self.configured() { TEXT } else { MUTED };
+        let status = text_line(self.connection_label(), FS_SM, color);
+        let disconnect = self.action_button("btn-r2-disconnect", "Disconnect", Busy::Disconnect, (ButtonVariant::Secondary, self.connected_any()), cx, Self::disconnect);
+        card_row(label("Connection"), flex_row_end().child(status).child(disconnect))
     }
 
     fn storage_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let view = self.storage_view();
+        let view = self.storage();
+        let loading = matches!(self.stats, Stats::Loading);
+        let refresh = button(
+            "btn-r2-refresh",
+            if loading { "Refreshing…" } else { "Refresh" },
+            ButtonVariant::Secondary,
+            ButtonSize::Xs,
+            !self.configured() || loading || !self.idle(),
+            cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_stats(cx)),
+        );
         card_stack()
-            .child(
-                inner_row().child(label("R2 storage")).child(
-                    flex_row_end()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_size(px(FS_SM))
-                                .text_color(rgb(view.color))
-                                .child(view.summary),
-                        )
-                        .child(button(
-                            "btn-r2-refresh",
-                            if self.stats_loading { "Refreshing…" } else { "Refresh" },
-                            ButtonVariant::Secondary,
-                            ButtonSize::Xs,
-                            !self.configured() || self.stats_loading,
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_stats(cx)),
-                        )),
-                ),
-            )
+            .child(inner_row().child(label("R2 storage")).child(
+                flex_row_end().child(text_line(view.summary, FS_SM, view.color)).child(refresh),
+            ))
             .child(meter("r2-storage-meter", view.fraction))
             .child(div().text_size(px(FS_CAP)).text_color(rgb(MUTED)).child(view.detail))
             .into_any_element()
     }
 
     fn ttl_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.stats.as_ref().map(|s| s.ttl_seconds);
-        let active = current
-            .and_then(|ttl| TTL_SECONDS.iter().position(|&s| s == ttl))
-            .unwrap_or(usize::MAX);
-        let control = segmented_control(
-            "seg-r2-ttl",
-            TTL_OPTIONS,
-            active,
-            cx.processor(|this: &mut CloudflareView, index: usize, _, cx| {
-                if let Some(&seconds) = TTL_SECONDS.get(index) {
-                    this.set_ttl(seconds, cx);
-                }
-            }),
-        );
-        let base_caption = if self.is_friend() {
-            TTL_CAPTION_FRIEND
-        } else {
-            TTL_CAPTION_OWNER
-        };
-        let hint = match current {
-            Some(ttl) if !TTL_SECONDS.contains(&ttl) => {
-                format!("Custom ({}) · {base_caption}", fmt_ttl(ttl))
+        let current = self.stats.ready().map(|stats| stats.ttl_seconds);
+        let active = current.and_then(|ttl| TTLS.iter().position(|&(_, seconds)| seconds == ttl)).unwrap_or(usize::MAX);
+        let options: Vec<(&str, &str)> = TTLS.iter().map(|&(name, _)| (name, name)).collect();
+        let control = segmented_control("seg-r2-ttl", &options, active, cx.processor(|this: &mut Self, index, _, cx| {
+            if let Some(&(_, seconds)) = TTLS.get(index) {
+                this.set_ttl(seconds, cx);
             }
-            _ => base_caption.to_string(),
+        }));
+        let caption = if self.is_friend() { TTL_CAPTION_FRIEND } else { TTL_CAPTION_OWNER };
+        let hint = match current {
+            Some(ttl) if active == usize::MAX => format!("Custom ({}) · {caption}", fmt_ttl(ttl)),
+            _ => caption.to_string(),
         };
         card_stack()
             .child(inner_row().child(label("Auto-delete")).child(control))
@@ -873,167 +682,94 @@ impl CloudflareView {
     }
 
     fn invites_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let quota_options: Vec<SharedString> = QUOTA_PRESETS
-            .iter()
-            .map(|&(_, label)| SharedString::from(label))
-            .collect();
+        let quota_options: Vec<SharedString> = QUOTA_OPTIONS.iter().map(|&(_, name)| SharedString::from(name)).collect();
+        let quota = select_dropdown(
+            "sel-r2-friend-quota",
+            &self.quota,
+            &quota_options,
+            self.quota_index,
+            false,
+            cx.processor(|this: &mut Self, index, _, cx| {
+                this.quota_index = index;
+                this.quota.close();
+                cx.notify();
+            }),
+        );
+        let create = self.action_button("btn-r2-create-invite", "Create & copy invite", Busy::Invite, (ButtonVariant::Primary, self.configured()), cx, Self::create_invite);
         let form = inner_row().child(label("Friend invites")).child(
             flex_row_end()
-                .child(div().flex_1().min_w(px(0.0)).child(self.friend_label_field.clone()))
-                .child(div().w(px(110.0)).flex_shrink_0().child(select_dropdown(
-                    "sel-r2-friend-quota",
-                    &self.quota,
-                    quota_options,
-                    self.quota_index,
-                    false,
-                    cx.processor(|this: &mut CloudflareView, index: usize, _, cx| {
-                        this.quota_index = index;
-                        this.quota.close();
-                        cx.notify();
-                    }),
-                )))
-                .child(button(
-                    "btn-r2-create-invite",
-                    if self.invite_creating {
-                        "Creating…"
-                    } else {
-                        "Create & copy invite"
-                    },
-                    ButtonVariant::Primary,
-                    ButtonSize::Xs,
-                    !self.configured() || self.invite_creating,
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.create_invite(cx)),
-                )),
+                .child(div().flex_1().min_w(px(0.0)).child(self.friend_field.clone()))
+                .child(div().w(px(110.0)).flex_shrink_0().child(quota))
+                .child(create),
         );
-
-        let friends = self
-            .stats
-            .as_ref()
-            .filter(|s| s.role == "owner")
-            .map(|s| s.friends.as_slice())
-            .unwrap_or(&[]);
-
-        let list: AnyElement = if friends.is_empty() {
-            div()
-                .text_size(px(FS_SM))
-                .text_color(rgb(MUTED))
-                .child("No friend invites yet.")
-                .into_any_element()
-        } else {
-            div()
+        let friends = self.stats.ready().filter(|stats| stats.role == Role::Owner).map(|stats| stats.friends.as_slice());
+        let list: AnyElement = match friends.unwrap_or_default() {
+            [] => div().text_size(px(FS_SM)).text_color(rgb(MUTED)).child("No friend invites yet.").into_any_element(),
+            friends => div()
                 .flex()
                 .flex_col()
                 .gap_2()
-                .children(friends.iter().enumerate().map(|(i, friend)| {
-                    let name: SharedString = if friend.label.trim().is_empty() {
-                        "Friend".into()
-                    } else {
-                        friend.label.clone().into()
-                    };
-                    let friend_id = friend.id.clone();
-                    inner_row()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(FS_SM))
-                                        .text_color(rgb(TEXT))
-                                        .truncate()
-                                        .child(name),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(FS_CAP))
-                                        .text_color(rgb(MUTED))
-                                        .truncate()
-                                        .child(Self::friend_meta(friend)),
-                                ),
-                        )
-                        .child(button(
-                            ElementId::Name(SharedString::from(format!("btn-r2-revoke-{i}"))),
-                            "Revoke",
-                            ButtonVariant::Secondary,
-                            ButtonSize::Xs,
-                            self.revoking,
-                            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                if let Some(found) = this
-                                    .stats
-                                    .as_ref()
-                                    .and_then(|s| s.friends.iter().find(|f| f.id == friend_id))
-                                    .cloned()
-                                {
-                                    this.ask_revoke(&found, cx);
-                                }
-                            }),
-                        ))
-                }))
-                .into_any_element()
+                .children(friends.iter().enumerate().map(|(index, friend)| self.friend_row(index, friend, cx)))
+                .into_any_element(),
         };
-
         card_stack().child(form).child(list).into_any_element()
     }
 
+    /// One friend invite row: name, usage meta and its Revoke button.
+    fn friend_row(&self, index: usize, friend: &R2Friend, cx: &mut Context<Self>) -> AnyElement {
+        let name: SharedString = if friend.label.trim().is_empty() {
+            "Friend".into()
+        } else {
+            friend.label.clone().into()
+        };
+        let id = friend.id.clone();
+        let revoke = button(
+            ElementId::Name(SharedString::from(format!("btn-r2-revoke-{index}"))),
+            "Revoke",
+            ButtonVariant::Secondary,
+            ButtonSize::Xs,
+            !self.idle(),
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let found = this.stats.ready().and_then(|stats| stats.friends.iter().find(|f| f.id == id)).cloned();
+                if let Some(friend) = found {
+                    ask_revoke(&friend, cx);
+                }
+            }),
+        );
+        inner_row()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap_1()
+                    .child(text_line(name, FS_SM, TEXT))
+                    .child(text_line(friend_meta(friend), FS_CAP, MUTED)),
+            )
+            .child(revoke)
+            .into_any_element()
+    }
+
     fn clear_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let owner = self.is_owner();
-        let disabled = !self.configured() || self.purging.is_some();
-        let mut control = flex_row_end()
-            .child(hint_text("Local .mp4 files on this PC stay safe."))
-            .child(button(
-                "btn-r2-delete-mine",
-                if self.purging == Some("mine") {
-                    "Deleting…"
-                } else if owner {
-                    "Delete my clips"
-                } else {
-                    "Delete my clips in R2"
-                },
-                if owner {
-                    ButtonVariant::Danger
-                } else {
-                    ButtonVariant::DangerSolid
-                },
-                ButtonSize::Xs,
-                disabled,
-                cx.listener(|this, _: &ClickEvent, _, cx| this.ask_purge("mine", cx)),
-            ));
+        let (owner, configured) = (self.is_owner(), self.configured());
+        let mine_label = if owner { "Delete my clips" } else { "Delete my clips in R2" };
+        let mine_variant = if owner { ButtonVariant::Danger } else { ButtonVariant::DangerSolid };
+        let mine = self.action_button("btn-r2-delete-mine", mine_label, Busy::Purge(PurgeScope::Mine), (mine_variant, configured), cx, Self::ask_purge_mine);
+        let mut control = flex_row_end().child(hint_text("Local .mp4 files on this PC stay safe.")).child(mine);
         if owner {
-            control = control.child(button(
-                "btn-r2-delete-all",
-                if self.purging == Some("all") {
-                    "Deleting…"
-                } else {
-                    "Delete everybody's clips"
-                },
-                ButtonVariant::DangerSolid,
-                ButtonSize::Xs,
-                disabled,
-                cx.listener(|this, _: &ClickEvent, _, cx| this.ask_purge("all", cx)),
-            ));
+            let all = self.action_button("btn-r2-delete-all", "Delete everybody's clips", Busy::Purge(PurgeScope::All), (ButtonVariant::DangerSolid, configured), cx, Self::ask_purge_all);
+            control = control.child(all);
         }
         card_row(label("Clear R2"), control)
     }
 }
 
-fn key_placeholder(has_key: bool) -> &'static str {
-    if has_key {
-        "Configured (enter a new key to replace)"
-    } else {
-        "Secret upload key"
-    }
-}
-
 impl Render for CloudflareView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.blur_registered {
-            self.blur_registered = true;
-            let handle = self.share_url_field.read(cx).focus_handle().clone();
-            let sub = cx.on_blur(&handle, window, |this, _, cx| this.commit_share_url(cx));
-            self.blur_subscriptions = vec![sub];
+        if self.blur.is_none() {
+            let handle = self.url_field.read(cx).focus_handle().clone();
+            self.blur = Some(cx.on_blur(&handle, window, |this, _, cx| this.commit_share_url(cx)));
         }
 
         let mut cards: Vec<AnyElement> = Vec::with_capacity(7);
@@ -1056,13 +792,12 @@ impl Render for CloudflareView {
             div().flex().flex_col().gap(px(CARD_GAP)).children(cards),
         )
         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-            let focused = |f: &gpui::Entity<TextField>| f.read(cx).focus_handle().is_focused(window);
+            let focused = |field: &gpui::Entity<TextField>| field.read(cx).focus_handle().is_focused(window);
             match event.keystroke.key.as_str() {
-                "enter" if focused(&this.share_url_field) => this.commit_share_url(cx),
-                "enter" if focused(&this.share_key_field) => this.commit_share_key(cx),
+                "enter" if focused(&this.key_field) => this.commit_share_key(cx),
                 "enter" if focused(&this.invite_field) => this.import_invite(cx),
-                "enter" if focused(&this.friend_label_field) => this.create_invite(cx),
-                "escape" if focused(&this.share_url_field) => this.commit_share_url(cx),
+                "enter" if focused(&this.friend_field) => this.create_invite(cx),
+                "enter" | "escape" if focused(&this.url_field) => this.commit_share_url(cx),
                 _ => return,
             }
             cx.stop_propagation();

@@ -15,15 +15,28 @@ pub const SURFACE: u32 = 0x131417;
 pub const SURFACE_DEEP: u32 = 0x060608;
 pub const CONTROL: u32 = 0x1B1D22;
 pub const CONTROL_HOVER: u32 = 0x252830;
+/// Dropdown/popover well that floats above a card.
+pub const POPOVER: u32 = 0x101114;
 pub const TEXT: u32 = 0xF4F4F6;
 pub const MUTED: u32 = 0x8B8E96;
 pub const ACCENT: u32 = 0xE4E4E7;
+/// `ACCENT` under the cursor.
+pub const ACCENT_HOVER: u32 = 0xF6F6F8;
 pub const DANGER: u32 = 0xEF4444;
+/// Text/icons on a `DANGER` fill.
+pub const ON_DANGER: u32 = 0xFFFFFF;
+/// `DANGER` under the cursor when it is used as a fill.
+pub const DANGER_SOLID_HOVER: u32 = 0xF25A5A;
 /// `--danger-hover`: the translucent red wash behind destructive ghost buttons.
 pub const DANGER_HOVER: u32 = 0xEF444424;
 pub const BORDER: u32 = 0xFFFFFF1A;
+/// Border of a focused text input.
+pub const FOCUS_BORDER: u32 = 0xE4E4E7AA;
 pub const LIVE: u32 = 0x34D399;
 pub const CLOSE_HOVER: u32 = 0xE81123;
+
+/// Wash over the trimmed-out ends of the trimmer's timeline.
+pub const TRACK_DIM: u32 = 0x09090BD0;
 
 /// Modal scrim: 62% black, matching `--ui-overlay`.
 pub const OVERLAY: u32 = 0x0000009E;

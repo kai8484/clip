@@ -14,13 +14,13 @@ use gpui::{
 
 use clip::app::clips::ClipEntry;
 use clip::app::install;
-use clip::app::runtime::SharedApp;
+use clip::app::runtime::{InstallRequest, SharedApp};
 
 use crate::theme::{
     BORDER, CONTROL, FS_CAP, FS_MD, FS_SM, FS_TITLE, MUTED, OVERLAY, RADIUS, SURFACE, TEXT,
 };
 use crate::widgets::{
-    button, checkbox, error_text, hint_text, spawn_bg, ButtonSize, ButtonVariant, TextField,
+    button, checkbox, error_text, hint_text, spawn_bg, ButtonSize, ButtonVariant, Check, TextField,
 };
 
 // ---- shared chrome ------------------------------------------------------------------------
@@ -122,8 +122,7 @@ pub enum InstallEvent {
 pub struct InstallModal {
     core: SharedApp,
     dir: gpui::Entity<TextField>,
-    shortcut: bool,
-    autostart: bool,
+    options: install::InstallOptions,
     error: Option<SharedString>,
     busy: bool,
     focus: FocusHandle,
@@ -143,8 +142,7 @@ impl InstallModal {
         Self {
             core: core.clone(),
             dir,
-            shortcut: true,
-            autostart: true,
+            options: install::InstallOptions { create_shortcut: true, start_with_windows: true },
             error: None,
             busy: false,
             focus: cx.focus_handle(),
@@ -171,20 +169,25 @@ impl InstallModal {
         cx.notify();
 
         let core = self.core.clone();
-        let (shortcut, autostart) = (self.shortcut, self.autostart);
+        let options = self.options;
         spawn_bg(
             cx,
             move || {
                 let current_exe = std::env::current_exe()
                     .map_err(|e| format!("Could not locate clip.exe: {e}"))?;
-                core.install_app_core(current_exe, dir, shortcut, autostart)
+                core.install_app_core(
+                    &current_exe,
+                    &InstallRequest {
+                        dir,
+                        shortcut: options.create_shortcut,
+                        start_with_windows: options.start_with_windows,
+                    },
+                )
             },
             |this, result, cx| {
                 this.busy = false;
                 match result {
-                    Ok(step) => cx.emit(InstallEvent::Installed {
-                        handoff: step.handoff,
-                    }),
+                    Ok(handoff) => cx.emit(InstallEvent::Installed { handoff }),
                     Err(e) => {
                         this.error = Some(SharedString::from(e));
                         cx.notify();
@@ -264,21 +267,19 @@ impl Render for InstallModal {
         );
         let shortcut = checkbox(
             "chk-install-shortcut",
-            self.shortcut,
+            Check::enabled(self.options.create_shortcut).with_disabled(busy),
             "Add Start Menu shortcut",
-            busy,
             cx.processor(|this, value: bool, _, cx| {
-                this.shortcut = value;
+                this.options.create_shortcut = value;
                 cx.notify();
             }),
         );
         let autostart = checkbox(
             "chk-install-autostart",
-            self.autostart,
+            Check::enabled(self.options.start_with_windows).with_disabled(busy),
             "Start with Windows",
-            busy,
             cx.processor(|this, value: bool, _, cx| {
-                this.autostart = value;
+                this.options.start_with_windows = value;
                 cx.notify();
             }),
         );
@@ -389,7 +390,7 @@ impl RenameModal {
         let path = self.path.clone();
         spawn_bg(
             cx,
-            move || core.rename_clip(path, name),
+            move || core.rename_clip(&path, &name),
             |this, result, cx| {
                 this.busy = false;
                 match result {
@@ -525,8 +526,7 @@ impl ConfirmModal {
         let checked = spec
             .checkbox
             .as_ref()
-            .map(|(_, checked)| *checked)
-            .unwrap_or(false);
+            .is_some_and(|(_, checked)| *checked);
         Self {
             spec,
             checked,
@@ -580,9 +580,8 @@ impl Render for ConfirmModal {
             let label = label.clone();
             checkbox(
                 "chk-confirm-extra",
-                self.checked,
+                Check::enabled(self.checked),
                 label,
-                false,
                 cx.processor(|this, value: bool, _, cx| {
                     this.checked = value;
                     cx.notify();
