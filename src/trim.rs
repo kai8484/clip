@@ -7,6 +7,7 @@
 //! keeps: hardware H.264 encoders only take part when Media Foundation is allowed to use them.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::Media::Audio::{
@@ -335,16 +336,118 @@ pub struct FilmstripFrame {
     pub bgra: Vec<u8>,
 }
 
+/// Index of the entry nearest `ms` in an ascending `times` list, in O(1) for evenly spaced
+/// entries: the proportional guess lands within a slot or two, and a bounded walk corrects it.
+pub fn nearest_index(times: &[u64], duration_ms: u64, ms: u64) -> Option<usize> {
+    let last = times.len().checked_sub(1)?;
+    let span = duration_ms.max(times[last]).max(1) as u128;
+    let mut i = (((ms as u128) * last as u128) / span) as usize;
+    i = i.min(last);
+    while i < last && times[i + 1] <= ms {
+        i += 1;
+    }
+    while i > 0 && times[i] > ms {
+        i -= 1;
+    }
+    if i < last && ms.saturating_sub(times[i]) > times[i + 1].saturating_sub(ms) {
+        i += 1;
+    }
+    Some(i)
+}
+
+/// Pre-decoded preview frames indexed by presentation time.
+///
+/// The trimmer fills this once in the background when it opens, then every handle drag is a
+/// nearest-frame lookup (a proportional index plus a one-slot correction), never a decode.
+pub struct ScrubFrameCache {
+    times_ms: Vec<u64>,
+    frames: Vec<Arc<DecodedFrame>>,
+    duration_ms: u64,
+}
+
+impl ScrubFrameCache {
+    pub fn empty() -> Self {
+        Self { times_ms: Vec::new(), frames: Vec::new(), duration_ms: 0 }
+    }
+
+    /// Indexes already-decoded frames by their presentation time.
+    pub fn from_frames(duration_ms: u64, mut frames: Vec<DecodedFrame>) -> Self {
+        frames.sort_by_key(|f| f.pts_ms);
+        frames.dedup_by_key(|f| f.pts_ms);
+        let times_ms = frames.iter().map(|f| f.pts_ms).collect();
+        Self { times_ms, frames: frames.into_iter().map(Arc::new).collect(), duration_ms }
+    }
+
+    /// Decodes a bounded set of evenly spaced preview frames in one background pass.
+    pub fn build(path: &Path, max_frames: usize, max_width: u32) -> Result<Self, String> {
+        Ok(extract_previews(path, 0, 0, max_frames, max_width)?.scrub)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn time_ms(&self, index: usize) -> Option<u64> {
+        self.times_ms.get(index).copied()
+    }
+
+    pub fn frame(&self, index: usize) -> Option<Arc<DecodedFrame>> {
+        self.frames.get(index).cloned()
+    }
+
+    /// Index of the frame nearest `ms` in O(1): the proportional guess is at most a few slots
+    /// off because frames are evenly spaced, so a bounded walk corrects it.
+    pub fn lookup_index(&self, ms: u64) -> Option<usize> {
+        nearest_index(&self.times_ms, self.duration_ms, ms)
+    }
+
+    pub fn duration_ms(&self) -> u64 {
+        self.duration_ms
+    }
+
+    /// Nearest pre-decoded frame for `ms`; a shared handle, so serving it copies nothing.
+    pub fn lookup(&self, ms: u64) -> Option<Arc<DecodedFrame>> {
+        self.lookup_index(ms).and_then(|i| self.frame(i))
+    }
+}
+
+/// Filmstrip cells plus the scrub cache decoded in the same pass.
+pub struct TrimPreviews {
+    pub filmstrip: Vec<FilmstripFrame>,
+    pub scrub: ScrubFrameCache,
+}
+
 /// `count` evenly spaced frames across the clip, each at most `max_width` pixels wide.
 pub fn extract_filmstrip(path: &Path, count: usize, max_width: u32) -> Result<Vec<FilmstripFrame>, String> {
-    if count == 0 {
-        return Ok(Vec::new());
-    }
+    Ok(extract_previews(path, count, max_width, 0, max_width)?.filmstrip)
+}
+
+/// One decode pass feeding both the filmstrip and the scrub cache.
+///
+/// Up to `max_scrub_frames` preview frames are sampled (about one every 50 ms, at least 24), at
+/// `scrub_width`; the filmstrip reuses that same pass instead of decoding the clip twice.
+pub fn extract_previews(
+    path: &Path,
+    filmstrip_count: usize,
+    filmstrip_width: u32,
+    max_scrub_frames: usize,
+    scrub_width: u32,
+) -> Result<TrimPreviews, String> {
     let _mf = Mf::init();
-    let (mut v, pr) = open_bgra(path, max_width)?;
+    let (mut v, pr) = open_bgra(path, scrub_width.max(filmstrip_width))?;
     let (w, h) = (v.w, v.h);
     let duration = pr.duration.max(0);
-    let mut out = Vec::with_capacity(count);
+    let duration_ms = ms_of(duration);
+    let wanted = (duration_ms / 50).max(24) as usize;
+    let count = wanted.min(max_scrub_frames.max(filmstrip_count)).max(filmstrip_count);
+    if count == 0 {
+        return Ok(TrimPreviews { filmstrip: Vec::new(), scrub: ScrubFrameCache::empty() });
+    }
+    let mut frames = Vec::with_capacity(count.min(wanted));
     for i in 0..count {
         // Sample the middle of each slice so the strip never opens on a black first frame.
         let t = duration * (2 * i as i64 + 1) / (2 * count as i64);
@@ -353,14 +456,31 @@ pub fn extract_filmstrip(path: &Path, count: usize, max_width: u32) -> Result<Ve
             frame = v.frame_at(0)?;
         }
         let Some((pts, _, bgra)) = frame else { continue };
-        out.push(FilmstripFrame {
-            time_ms: ms_of(if pts > 0 { pts } else { t }),
-            width: w,
-            height: h,
-            bgra,
-        });
+        if frames.len() < wanted {
+            frames.push(DecodedFrame {
+                pts_ms: ms_of(if pts > 0 { pts } else { t }),
+                width: w,
+                height: h,
+                bgra,
+            });
+        }
     }
-    Ok(out)
+    let filmstrip = if filmstrip_count == 0 || frames.is_empty() {
+        Vec::new()
+    } else {
+        (0..filmstrip_count)
+            .map(|j| {
+                let f = &frames[(j * frames.len() / filmstrip_count).min(frames.len() - 1)];
+                FilmstripFrame {
+                    time_ms: f.pts_ms,
+                    width: f.width,
+                    height: f.height,
+                    bgra: f.bgra.clone(),
+                }
+            })
+            .collect()
+    };
+    Ok(TrimPreviews { filmstrip, scrub: ScrubFrameCache::from_frames(duration_ms, frames) })
 }
 
 // --- Playback readers --------------------------------------------------------------------
@@ -406,6 +526,19 @@ impl ClipPlayerReader {
             unsafe { library::seek(a, t) }.map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    /// Jumps only the video stream. Scrubbing shows a still frame, so the audio decoder need not
+    /// be flushed and re-primed on every drag tick; playback resyncs it with `seek`.
+    pub fn seek_video(&mut self, ms: u64) -> Result<(), String> {
+        self.video.seek(ticks_of(ms))
+    }
+
+    /// Fast scrub seek: jump the video stream and decode just the first frame the decoder hands
+    /// back (the keyframe at or before `ms`) instead of walking every frame up to `ms`.
+    pub fn seek_preview(&mut self, ms: u64) -> Result<Option<DecodedFrame>, String> {
+        self.video.seek(ticks_of(ms))?;
+        self.read_video_frame()
     }
 
     pub fn read_video_frame(&mut self) -> Result<Option<DecodedFrame>, String> {
@@ -750,8 +883,9 @@ unsafe fn export_with(
         return Err(format!("invalid video frame size {w}x{h}"));
     }
     let (num, den) = unpack(native.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(pack(30, 1)));
-    let rate = if den == 0 { pack(30, 1) } else { pack(num, den) };
-    let fps = (unpack(rate).0 as f32 / unpack(rate).1.max(1) as f32).clamp(1.0, 1000.0);
+    let (num, den) = if den == 0 { unpack(pack(30, 1)) } else { (num, den) };
+    let rate = pack(num, den);
+    let fps = (num as f32 / den.max(1) as f32).clamp(1.0, 1000.0);
     let frame_dur = (10_000_000.0 / fps) as i64;
 
     let vtype = nv12_type(w, h, rate).map_err(err)?;
@@ -759,7 +893,10 @@ unsafe fn export_with(
     vreader.SetStreamSelection(VIDEO, true).map_err(err)?;
     vreader.SetCurrentMediaType(VIDEO, None, &vtype).map_err(err)?;
 
-    let areader = audio_reader(src).ok();
+    // A silent clip needs no second reader at all: skip opening one when the source has no
+    // audio stream (the video reader already knows).
+    let has_audio = vreader.GetNativeMediaType(AUDIO, 0).is_ok();
+    let areader = if has_audio { audio_reader(src).ok() } else { None };
     if let Some(a) = &areader {
         library::seek(a, start).map_err(|e| e.to_string())?;
     }
@@ -806,7 +943,7 @@ unsafe fn export_with(
             (None, None) => break,
             (Some(_), None) => true,
             (None, Some(_)) => false,
-            (Some((vp, _, _)), Some((ap, _))) => vp - start <= *ap,
+            (Some((vp, _, _)), Some((ap, ..))) => vp - start <= *ap,
         };
         if take_video {
             let (pts, dur, sample) = video.take().unwrap();
@@ -821,13 +958,13 @@ unsafe fn export_with(
             }
             video = next_video(&vreader, start, end, frame_dur)?;
         } else {
-            let (rel, pcm) = audio.take().unwrap();
+            let (rel, sample, first, last) = audio.take().unwrap();
             let Some(sink) = as_ else {
                 audio = None;
                 continue;
             };
-            write_pcm(&writer, sink, rel, &pcm)?;
-            audio_frames += (pcm.len() / 2) as i64;
+            write_audio(&writer, sink, rel, &sample, first, last)?;
+            audio_frames += (last - first) as i64;
             audio = match &areader {
                 Some(a) => next_audio(a, start, end, audio_frames)?,
                 None => None,
@@ -923,50 +1060,82 @@ unsafe fn next_video(
 
 /// Next audio chunk overlapping `[start, end)`, trimmed to the in/out points and re-based on the
 /// frames already emitted.
+///
+/// The chunk is returned as the source reader's own sample plus the sample-index window to write,
+/// so the export loop never copies PCM into an intermediate `Vec` (the decoder's buffer is only
+/// copied once, by the encoder, in `write_audio`).
 unsafe fn next_audio(
     r: &IMFSourceReader,
     start: i64,
     end: i64,
     emitted: i64,
-) -> Result<Option<(i64, Vec<i16>)>, String> {
+) -> Result<Option<(i64, IMFSample, usize, usize)>, String> {
     loop {
-        let Some((pts, dur, mut pcm)) = read_pcm(r)? else { return Ok(None) };
-        let total = (pcm.len() / 2) as i64;
+        let (mut flags, mut ts, mut s) = (0u32, 0i64, None);
+        r.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s))
+            .map_err(err)?;
+        let Some(s) = s else {
+            if flags & EOS != 0 {
+                return Ok(None);
+            }
+            continue;
+        };
+        let total = (s.GetTotalLength().map_err(err)? as usize / mf::FRAME_BYTES) as i64;
         if total == 0 {
             continue;
         }
-        if pts >= end {
+        if ts >= end {
             return Ok(None);
         }
-        if pts + dur <= start {
+        let dur = s.GetSampleDuration().unwrap_or_else(|_| mf::time_of(total));
+        if ts + dur <= start {
             continue;
         }
         let mut first = 0i64;
-        if pts < start {
-            first = mf::frames_at(start - pts).clamp(0, total);
+        if ts < start {
+            first = mf::frames_at(start - ts).clamp(0, total);
         }
         let mut last = total;
-        if pts + dur > end {
-            last = last.min(mf::frames_at(end - pts).max(1));
+        if ts + dur > end {
+            last = last.min(mf::frames_at(end - ts).max(1));
         }
         if last <= first {
             continue;
         }
-        let first_s = first as usize * 2;
-        let last_s = last as usize * 2;
-        if last_s < pcm.len() {
-            pcm.truncate(last_s);
-        }
-        if first_s > 0 {
-            pcm.drain(..first_s);
-        }
         let rel = if emitted == 0 {
-            (pts + mf::time_of(first) - start).max(0)
+            (ts + mf::time_of(first) - start).max(0)
         } else {
             mf::time_of(emitted)
         };
-        return Ok(Some((rel, pcm)));
+        return Ok(Some((rel, s, first as usize, last as usize)));
     }
+}
+
+/// Writes the `[first, last)` sample window of a decoded PCM chunk to the AAC encoder, straight
+/// from the source sample's locked buffer: no intermediate allocation or copy of the PCM.
+unsafe fn write_audio(
+    writer: &IMFSinkWriter,
+    stream: u32,
+    rel: i64,
+    sample: &IMFSample,
+    first: usize,
+    last: usize,
+) -> Result<(), String> {
+    let b = sample.ConvertToContiguousBuffer().map_err(err)?;
+    let mut p = std::ptr::null_mut();
+    let mut len = 0u32;
+    b.Lock(&mut p, None, Some(&mut len)).map_err(err)?;
+    let result = (|| {
+        if p.is_null() {
+            return Ok(());
+        }
+        let total = (len as usize / mf::FRAME_BYTES).min(last);
+        let pcm = std::slice::from_raw_parts(p.cast::<i16>(), total * 2);
+        write_pcm(writer, stream, rel, &pcm[first * 2..])
+    })();
+    let unlock = b.Unlock().map_err(err);
+    result?;
+    unlock
 }
 
 /// Opens an audio-only reader that outputs 48 kHz stereo PCM.
@@ -1067,6 +1236,172 @@ mod tests {
         assert_eq!(downsample_waveform_peaks(&[0.3; 2], 64).len(), 64);
         // More buckets than samples still covers every slot.
         assert_eq!(downsample_waveform_peaks(&[0.0, 0.0, 1.0], 5).iter().filter(|v| **v > 0.0).count(), 1);
+    }
+
+    // Benchmarks ---------------------------------------------------------------------------
+
+    const BENCH_CLIP: &str =
+        r"Z:\other shit\Downloads\clip\clips\clip_2026-12-06_21-41-03.mp4";
+    const BENCH_SCRUBS: usize = 60;
+
+    fn bench_positions(duration_ms: u64) -> Vec<u64> {
+        (0..BENCH_SCRUBS)
+            .map(|i| duration_ms * i as u64 / BENCH_SCRUBS as u64)
+            .collect()
+    }
+
+    fn bench_ms(d: std::time::Duration) -> f64 {
+        d.as_secs_f64() * 1000.0
+    }
+
+    /// Reports total, average and p95 for one benchmark stage.
+    fn bench_report(stage: &str, samples: &mut [std::time::Duration]) -> f64 {
+        samples.sort_unstable();
+        let total: std::time::Duration = samples.iter().sum();
+        let avg_us = total.as_secs_f64() * 1e6 / samples.len() as f64;
+        let p95 = samples[(samples.len() * 95 / 100).min(samples.len() - 1)];
+        println!(
+            "BENCH scrub {stage}: total={:.3}ms avg={:.1}us p95={:.1}us",
+            bench_ms(total),
+            avg_us,
+            p95.as_secs_f64() * 1e6
+        );
+        avg_us
+    }
+
+    /// The scrub delivery the trimmer used before the cache: seek, then decode forward until the
+    /// frame at (or just past) the target arrives, exactly like `Player::seek`.
+    fn scrub_decode(reader: &mut ClipPlayerReader, target: u64) -> Option<DecodedFrame> {
+        reader.seek(target).ok()?;
+        let mut before: Option<DecodedFrame> = None;
+        while let Some(frame) = reader.read_video_frame().ok()? {
+            if frame.pts_ms < target {
+                before = Some(frame);
+            } else {
+                return Some(before.unwrap_or(frame));
+            }
+        }
+        before
+    }
+
+    /// Step 1: same decode, but the audio stream is left alone while scrubbing.
+    fn scrub_decode_video_only(reader: &mut ClipPlayerReader, target: u64) -> Option<DecodedFrame> {
+        reader.seek_video(target).ok()?;
+        let mut before: Option<DecodedFrame> = None;
+        while let Some(frame) = reader.read_video_frame().ok()? {
+            if frame.pts_ms < target {
+                before = Some(frame);
+            } else {
+                return Some(before.unwrap_or(frame));
+            }
+        }
+        before
+    }
+
+    /// Step 1 (final): the preview seek decodes only the keyframe at or before the target.
+    fn scrub_preview(reader: &mut ClipPlayerReader, target: u64) -> Option<DecodedFrame> {
+        reader.seek_preview(target).ok().flatten()
+    }
+
+    #[test]
+    #[ignore = "needs a real clip in the clips folder"]
+    fn bench_trimmer_scrub() {
+        let src = Path::new(BENCH_CLIP);
+        if !src.is_file() {
+            println!("BENCH scrub: skipped (sample clip missing)");
+            return;
+        }
+        let mut reader = ClipPlayerReader::open(src).unwrap();
+        let duration = reader.duration_ms();
+        let positions = bench_positions(duration);
+
+        let mut baseline = Vec::with_capacity(positions.len());
+        for &ms in &positions {
+            let t = std::time::Instant::now();
+            let frame = scrub_decode(&mut reader, ms);
+            baseline.push(t.elapsed());
+            assert!(frame.is_some(), "no frame at {ms}ms");
+        }
+        let base_avg = bench_report("baseline", &mut baseline);
+
+        let mut step1 = Vec::with_capacity(positions.len());
+        for &ms in &positions {
+            let t = std::time::Instant::now();
+            let frame = scrub_decode_video_only(&mut reader, ms);
+            step1.push(t.elapsed());
+            assert!(frame.is_some(), "no frame at {ms}ms");
+        }
+        let step1_avg = bench_report("step1-video-only-seek", &mut step1);
+        println!(
+            "BENCH scrub step1 speedup: {:.2}x (baseline {base_avg:.1}us -> {step1_avg:.1}us)",
+            base_avg / step1_avg
+        );
+
+        let mut preview = Vec::with_capacity(positions.len());
+        for &ms in &positions {
+            let t = std::time::Instant::now();
+            let frame = scrub_preview(&mut reader, ms);
+            preview.push(t.elapsed());
+            assert!(frame.is_some(), "no preview frame at {ms}ms");
+        }
+        let preview_avg = bench_report("step1-preview-seek", &mut preview);
+        println!(
+            "BENCH scrub step1b speedup: {:.2}x (baseline {base_avg:.1}us -> {preview_avg:.1}us)",
+            base_avg / preview_avg
+        );
+
+        let build = std::time::Instant::now();
+        let cache = ScrubFrameCache::build(src, 120, 320).unwrap();
+        let build_ms = bench_ms(build.elapsed());
+        assert!(!cache.is_empty());
+        let mut cached = Vec::with_capacity(positions.len());
+        for &ms in &positions {
+            let t = std::time::Instant::now();
+            let frame = cache.lookup(ms);
+            cached.push(t.elapsed());
+            assert!(frame.is_some(), "no cached frame at {ms}ms");
+            std::hint::black_box(frame);
+        }
+        let cached_avg = bench_report("step2-scrub-cache", &mut cached);
+        println!(
+            "BENCH scrub step2 speedup: {:.1}x (baseline {base_avg:.1}us -> {cached_avg:.2}us), \
+             build={build_ms:.1}ms frames={}",
+            base_avg / cached_avg,
+            cache.len()
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a real clip in the clips folder"]
+    fn bench_trim_export() {
+        // An H.264 clip: HEVC needs the store codec extension, which CI machines rarely have.
+        let src = Path::new(r"Z:\other shit\Downloads\clip\clips\clip_2026-12-04_13-46-40.mp4");
+        if !src.is_file() {
+            println!("BENCH trim_export: skipped (sample clip missing)");
+            return;
+        }
+        let meta = probe_timeline(src, 8).unwrap();
+        if meta.duration_ms < 1_000 {
+            println!("BENCH trim_export: skipped (sample clip too short)");
+            return;
+        }
+        let span = 2_000u64.min(meta.duration_ms - 500).max(MIN_TRIM_MS);
+        let dir = temp_dir("bench-export");
+        let dst = dir.join("bench_trim.mp4");
+        let runs = 3;
+        let mut times = Vec::with_capacity(runs);
+        for i in 0..runs {
+            let t = std::time::Instant::now();
+            let out = trim_clip(src, &dst, 500, 500 + span, false, |_| {}).unwrap();
+            let ms = bench_ms(t.elapsed());
+            times.push(ms);
+            println!("BENCH trim_export run {i}: {ms:.1}ms ({span}ms span)");
+            let _ = std::fs::remove_file(out);
+        }
+        times.sort_by(f64::total_cmp);
+        let avg = times.iter().sum::<f64>() / runs as f64;
+        println!("BENCH trim_export: best={:.1}ms avg={avg:.1}ms", times[0]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

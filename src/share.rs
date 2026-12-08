@@ -19,6 +19,8 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::UI::Shell::DROPFILES;
 
 const CHUNK_BYTES: usize = 64 * 1024;
+/// File uploads stream through one reusable buffer of this size instead of loading the clip.
+const UPLOAD_CHUNK_BYTES: usize = 256 * 1024;
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 /// `DROPEFFECT_COPY` from `oleidl.h`, written to the `Preferred DropEffect` clipboard format.
@@ -328,16 +330,23 @@ fn winhttp_request(
             .map_err(|e| format!("Failed to send request: {e}"))?;
 
         match &body {
-            // Stream files in fixed chunks so a multi-GB clip never sits in memory.
+            // Stream the file from disk in fixed chunks so a multi-GB clip never sits in memory.
             WinHttpBody::File(path) => {
                 let mut f = File::open(path).map_err(|e| format!("Failed to open clip file: {e}"))?;
-                let mut buf = vec![0u8; CHUNK_BYTES];
+                let mut buf = vec![0u8; UPLOAD_CHUNK_BYTES];
                 loop {
-                    let n = f.read(&mut buf).map_err(|e| format!("Failed to read clip file: {e}"))?;
-                    if n == 0 {
+                    let mut filled = 0;
+                    while filled < buf.len() {
+                        match f.read(&mut buf[filled..]) {
+                            Ok(0) => break,
+                            Ok(n) => filled += n,
+                            Err(e) => return Err(format!("Failed to read clip file: {e}")),
+                        }
+                    }
+                    if filled == 0 {
                         break;
                     }
-                    write_all_winhttp(req.0, &buf[..n])?;
+                    write_all_winhttp(req.0, &buf[..filled])?;
                 }
             }
             WinHttpBody::Memory(bytes) => {

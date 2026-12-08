@@ -27,7 +27,8 @@ use clip::app::clips::ClipEntry;
 use clip::app::runtime::SharedApp;
 use clip::mf::RATE;
 use clip::trim::{
-    extract_filmstrip, probe_timeline, ClipPlayerReader, DecodedFrame, TimelineMeta, WasapiAudioOut,
+    extract_previews, nearest_index, probe_timeline, ClipPlayerReader, DecodedFrame,
+    ScrubFrameCache, TimelineMeta, WasapiAudioOut,
 };
 
 use crate::theme::{
@@ -44,6 +45,9 @@ use crate::widgets::{
 const MIN_GAP_MS: u64 = 200;
 const FILMSTRIP_FRAMES: usize = 12;
 const FILMSTRIP_WIDTH: u32 = 160;
+/// Scrub previews decoded in the background when the trimmer opens (at most).
+const SCRUB_FRAMES: usize = 120;
+const SCRUB_WIDTH: u32 = 320;
 const HEADER_HEIGHT: f32 = 46.0;
 const FOOTER_HEIGHT: f32 = 58.0;
 const TRACK_HEIGHT: f32 = 46.0;
@@ -417,6 +421,47 @@ struct ExportState {
 struct Loaded {
     meta: TimelineMeta,
     filmstrip: Vec<Arc<RenderImage>>,
+    scrub: ScrubPreview,
+}
+
+/// Pre-converted scrub frames: dragging a handle is an O(1) nearest-frame lookup and an `Arc`
+/// clone, with no decode, no BGRA→RGBA conversion and no allocation on the UI thread.
+struct ScrubPreview {
+    times_ms: Vec<u64>,
+    images: Vec<Arc<RenderImage>>,
+    duration_ms: u64,
+}
+
+impl ScrubPreview {
+    fn empty() -> Self {
+        Self { times_ms: Vec::new(), images: Vec::new(), duration_ms: 0 }
+    }
+
+    fn from_cache(cache: &ScrubFrameCache) -> Self {
+        let mut times_ms = Vec::with_capacity(cache.len());
+        let mut images = Vec::with_capacity(cache.len());
+        for i in 0..cache.len() {
+            let (Some(time), Some(frame)) = (cache.time_ms(i), cache.frame(i)) else {
+                continue;
+            };
+            let Some(image) = bgra_to_render_image(frame.width, frame.height, frame.bgra.clone())
+            else {
+                continue;
+            };
+            times_ms.push(time);
+            images.push(image);
+        }
+        Self { times_ms, images, duration_ms: cache.duration_ms() }
+    }
+
+    fn lookup(&self, ms: u64) -> Option<Arc<RenderImage>> {
+        let i = nearest_index(&self.times_ms, self.duration_ms, ms)?;
+        self.images.get(i).cloned()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.images.is_empty()
+    }
 }
 
 pub struct TrimmerView {
@@ -426,6 +471,7 @@ pub struct TrimmerView {
     path: PathBuf,
     meta: Option<TimelineMeta>,
     filmstrip: Vec<Arc<RenderImage>>,
+    scrub: Option<ScrubPreview>,
     error: Option<SharedString>,
     preview: Option<Arc<RenderImage>>,
     pending_frame: Option<(Arc<RenderImage>, u64)>,
@@ -455,6 +501,7 @@ impl TrimmerView {
             path,
             meta: None,
             filmstrip: Vec::new(),
+            scrub: None,
             error: None,
             preview: None,
             pending_frame: None,
@@ -533,6 +580,7 @@ impl TrimmerView {
                 self.out_ms = meta.duration_ms;
                 self.playhead_ms = self.playhead_ms.min(meta.duration_ms);
                 self.filmstrip = loaded.filmstrip;
+                self.scrub = Some(loaded.scrub);
                 self.meta = Some(meta);
                 self.send(PlaybackCommand::SetRange(self.in_ms, self.out_ms));
             }
@@ -599,24 +647,67 @@ impl TrimmerView {
         cx.notify();
     }
 
-    fn set_in(&mut self, ms: u64, cx: &mut Context<Self>) {
+    /// Shows the nearest cached preview frame instantly, without touching the decoder.
+    /// Returns false when no cache is ready yet, so the caller can fall back to a decode.
+    fn show_scrub(&mut self, ms: u64) -> bool {
+        let Some(scrub) = self.scrub.as_ref().filter(|s| !s.is_empty()) else { return false };
+        match scrub.lookup(ms) {
+            Some(image) => {
+                self.preview = Some(image);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Live in-point drag: clamp, repaint the range and serve a cached frame. The exact decode
+    /// is deferred to `set_in` on release, so dragging never waits on Media Foundation.
+    fn drag_in(&mut self, ms: u64, cx: &mut Context<Self>) {
         if self.meta.is_none() {
             return;
         }
         self.in_ms = ms
             .min(self.out_ms.saturating_sub(MIN_GAP_MS))
             .min(self.duration_ms);
+        self.playhead_ms = self.in_ms;
         self.send(PlaybackCommand::SetRange(self.in_ms, self.out_ms));
+        if !self.show_scrub(self.in_ms) {
+            self.send(PlaybackCommand::Seek(self.in_ms));
+        }
         cx.notify();
     }
 
-    fn set_out(&mut self, ms: u64, cx: &mut Context<Self>) {
+    fn set_in(&mut self, ms: u64, cx: &mut Context<Self>) {
+        self.drag_in(ms, cx);
+        self.send(PlaybackCommand::Seek(self.in_ms));
+    }
+
+    /// Live out-point drag; see `drag_in`.
+    fn drag_out(&mut self, ms: u64, cx: &mut Context<Self>) {
         if self.meta.is_none() {
             return;
         }
         let floor = (self.in_ms + MIN_GAP_MS).min(self.duration_ms);
         self.out_ms = ms.max(floor).min(self.duration_ms);
+        self.playhead_ms = self.out_ms;
         self.send(PlaybackCommand::SetRange(self.in_ms, self.out_ms));
+        if !self.show_scrub(self.out_ms) {
+            self.send(PlaybackCommand::Seek(self.out_ms));
+        }
+        cx.notify();
+    }
+
+    fn set_out(&mut self, ms: u64, cx: &mut Context<Self>) {
+        self.drag_out(ms, cx);
+        self.send(PlaybackCommand::Seek(self.out_ms));
+    }
+
+    /// Live playhead drag: paint the cached frame, decode only on release.
+    fn drag_playhead(&mut self, ms: u64, cx: &mut Context<Self>) {
+        self.playhead_ms = ms.min(self.duration_ms);
+        if !self.show_scrub(self.playhead_ms) {
+            self.send(PlaybackCommand::Seek(self.playhead_ms));
+        }
         cx.notify();
     }
 
@@ -752,6 +843,14 @@ impl TrimmerView {
         images.extend(self.preview.take());
         images.extend(self.pending_frame.take().map(|(img, _)| img));
         images.append(&mut self.filmstrip);
+        if let Some(scrub) = self.scrub.take() {
+            // The preview may already be one of the cached frames; hand each image over once.
+            for image in scrub.images {
+                if !images.iter().any(|i| Arc::ptr_eq(i, &image)) {
+                    images.push(image);
+                }
+            }
+        }
         images
     }
 
@@ -786,6 +885,10 @@ impl TrimmerView {
         } else {
             DragTarget::Playhead
         });
+        // Dragging is a scrub: stop playback so decoded frames never fight the cached preview.
+        if self.playing {
+            self.set_playing(false, cx);
+        }
         self.apply_drag(ms, cx);
     }
 
@@ -813,20 +916,9 @@ impl TrimmerView {
 
     fn apply_drag(&mut self, ms: u64, cx: &mut Context<Self>) {
         match self.drag {
-            Some(DragTarget::In) => {
-                self.set_in(ms, cx);
-                self.playhead_ms = self.in_ms;
-            }
-            Some(DragTarget::Out) => {
-                self.set_out(ms, cx);
-                self.playhead_ms = self.out_ms.saturating_sub(1);
-            }
-            Some(DragTarget::Playhead) => {
-                if self.playing {
-                    self.set_playing(false, cx);
-                }
-                self.seek_to(ms, cx);
-            }
+            Some(DragTarget::In) => self.drag_in(ms, cx),
+            Some(DragTarget::Out) => self.drag_out(ms, cx),
+            Some(DragTarget::Playhead) => self.drag_playhead(ms, cx),
             None => {}
         }
     }
@@ -1104,11 +1196,15 @@ impl TrimmerView {
 impl Render for TrimmerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some((image, pts_ms)) = self.pending_frame.take() {
-            if let Some(previous) = self.preview.replace(image) {
-                let _ = window.drop_image(previous);
-            }
-            if self.drag != Some(DragTarget::Playhead) {
-                self.playhead_ms = pts_ms;
+            // While a handle is dragged the cached preview is authoritative; late decoder frames
+            // from the previous seek must not snap the preview back.
+            if self.drag.is_none() {
+                if let Some(previous) = self.preview.replace(image) {
+                    let _ = window.drop_image(previous);
+                }
+                if self.drag != Some(DragTarget::Playhead) {
+                    self.playhead_ms = pts_ms;
+                }
             }
         }
 
@@ -1141,19 +1237,32 @@ impl Drop for TrimmerView {
 
 // ---- helpers ------------------------------------------------------------------------------
 
-/// Probes timeline metadata and decodes the filmstrip concurrently on two worker threads.
+/// Probes timeline metadata and decodes the filmstrip plus the scrub cache concurrently on two
+/// worker threads. Both preview sets come from one decode pass (`extract_previews`).
 fn load(path: &Path) -> Result<Loaded, String> {
     std::thread::scope(|scope| {
-        let strip_job = scope.spawn(|| {
-            extract_filmstrip(path, FILMSTRIP_FRAMES, FILMSTRIP_WIDTH)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|f| bgra_to_render_image(f.width, f.height, f.bgra))
-                .collect()
+        let preview_job = scope.spawn(|| {
+            match extract_previews(
+                path,
+                FILMSTRIP_FRAMES,
+                FILMSTRIP_WIDTH,
+                SCRUB_FRAMES,
+                SCRUB_WIDTH,
+            ) {
+                Ok(previews) => {
+                    let filmstrip = previews
+                        .filmstrip
+                        .into_iter()
+                        .filter_map(|f| bgra_to_render_image(f.width, f.height, f.bgra))
+                        .collect();
+                    (filmstrip, ScrubPreview::from_cache(&previews.scrub))
+                }
+                Err(_) => (Vec::new(), ScrubPreview::empty()),
+            }
         });
         let meta = probe_timeline(path, 0)?;
-        let filmstrip = strip_job.join().unwrap_or_default();
-        Ok(Loaded { meta, filmstrip })
+        let (filmstrip, scrub) = preview_job.join().unwrap_or_else(|_| (Vec::new(), ScrubPreview::empty()));
+        Ok(Loaded { meta, filmstrip, scrub })
     })
 }
 

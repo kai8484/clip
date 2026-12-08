@@ -317,7 +317,10 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
     let mut probe_at: Option<i64> = None;
     au.sync(cfg, 0);
     let mut next_frame = 0i64;
-    let mut packets: VecDeque<Packet> = VecDeque::new();
+    let mut packets = PacketRing::default();
+    // Index (from the front) of the next keyframe after the front one; kept across frames so
+    // trimming does not rescan the whole retention ring every frame.
+    let mut next_key: Option<usize> = None;
     let mut out = Vec::new();
 
     loop {
@@ -385,7 +388,11 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
         au.mic.poll(t0);
 
         enc.poll(&mut out)?;
-        packets.extend(out.drain(..));
+        // Copy each frame into a recycled ring buffer: the encoder's per-frame `Arc` is released
+        // right away, and the ring reuses its own payload buffers for the whole session.
+        for p in out.drain(..) {
+            packets.push(&p.data, p.pts, p.key);
+        }
 
         if now >= next_frame {
             let pts = (now / frame_dur) * frame_dur;
@@ -403,23 +410,109 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
             next_frame = pts + frame_dur;
         }
 
-        trim_video(&mut packets, now - keep);
+        trim_video(&mut packets, now - keep, &mut next_key);
         au.masks.retain(|m| m.1 > now - keep - 20_000_000);
 
         timer.sleep(next_frame - (now_100ns() - t0));
     }
 }
 
-/// Drops complete GOPs outside the retention window.
-fn trim_video(p: &mut VecDeque<Packet>, min_pts: i64) {
+/// One video packet in the retention ring, backed by a pooled payload buffer.
+///
+/// `Arc` (not `Vec`) so a save can snapshot the ring with cheap reference clones instead of
+/// copying every frame on the capture thread.
+struct RingPacket {
+    data: Arc<Vec<u8>>,
+    pts: i64,
+    key: bool,
+}
+
+/// Video packet ring with a free list of payload buffers.
+///
+/// Frames arrive from the encoder as fresh `Arc<[u8]>` allocations. Copying them into recycled
+/// buffers and releasing the `Arc` right away means the ring's payload memory (buffer and `Arc`
+/// header alike) is allocated once and reused for the whole session instead of churning every frame.
+#[derive(Default)]
+struct PacketRing {
+    slots: VecDeque<RingPacket>,
+    free: Vec<Arc<Vec<u8>>>,
+}
+
+impl PacketRing {
+    fn push(&mut self, data: &[u8], pts: i64, key: bool) {
+        let mut buf = self.free.pop().unwrap_or_else(|| Arc::new(Vec::new()));
+        match Arc::get_mut(&mut buf) {
+            Some(v) => {
+                v.clear();
+                v.extend_from_slice(data);
+            }
+            // Still referenced by a save snapshot: take a fresh buffer instead of copying.
+            None => buf = Arc::new(data.to_vec()),
+        }
+        self.slots.push_back(RingPacket { data: buf, pts, key });
+    }
+
+    fn recycle(&mut self, buf: Arc<Vec<u8>>) {
+        // Keep the allocation; the next frame clears and overwrites it in place.
+        self.free.push(buf);
+    }
+
+    fn front(&self) -> Option<&RingPacket> {
+        self.slots.front()
+    }
+
+    fn pop_front(&mut self) {
+        if let Some(p) = self.slots.pop_front() {
+            self.recycle(p.data);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn pts(&self, i: usize) -> i64 {
+        self.slots[i].pts
+    }
+
+    fn drain_front(&mut self, n: usize) {
+        // Split the borrows so drained buffers go straight back to the free list.
+        let (slots, free) = (&mut self.slots, &mut self.free);
+        for p in slots.drain(..n) {
+            free.push(p.data);
+        }
+    }
+
+    fn iter(&self) -> std::collections::vec_deque::Iter<'_, RingPacket> {
+        self.slots.iter()
+    }
+}
+
+/// Drops complete GOPs outside the retention window. `next_key` caches the index (from the front)
+/// of the second keyframe, so the common frame only checks one packet instead of walking the ring.
+fn trim_video(p: &mut PacketRing, min_pts: i64, next_key: &mut Option<usize>) {
     while p.front().is_some_and(|f| !f.key) {
         p.pop_front();
-    }
-    while let Some(second) = p.iter().skip(1).position(|x| x.key).map(|i| i + 1) {
-        if p[second].pts > min_pts {
-            break;
+        if let Some(n) = next_key.as_mut() {
+            *n = n.saturating_sub(1);
         }
-        p.drain(..second);
+    }
+    loop {
+        let second = match *next_key {
+            Some(i) if i < p.len() => i,
+            _ => {
+                *next_key = p.iter().skip(1).position(|x| x.key).map(|i| i + 1);
+                match *next_key {
+                    Some(i) => i,
+                    None => return,
+                }
+            }
+        };
+        if p.pts(second) > min_pts {
+            return;
+        }
+        p.drain_front(second);
+        *next_key = None;
     }
 }
 
@@ -634,9 +727,9 @@ fn reject_reparse(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Snapshots the clip job and hands the expensive part (audio mixing, naming, muxing) to the save
-/// thread, so the real-time capture loop only copies packets and PCM windows. Returns `false` if
-/// the buffer holds no clip yet.
-fn save_clip(cfg: &Config, packets: &VecDeque<Packet>, enc: &Encoder, au: &AudioState, now: i64, frame_dur: i64, notify: &Notify) -> bool {
+/// thread, so the real-time capture loop only clones packet handles and PCM windows. Returns
+/// `false` if the buffer holds no clip yet.
+fn save_clip(cfg: &Config, packets: &PacketRing, enc: &Encoder, au: &AudioState, now: i64, frame_dur: i64, notify: &Notify) -> bool {
     let keep = cfg.seconds as i64 * 10_000_000;
     let fail = |m: &str| {
         notify(Event::SaveFailed(m.into()));
@@ -649,10 +742,12 @@ fn save_clip(cfg: &Config, packets: &VecDeque<Packet>, enc: &Encoder, au: &Audio
         .rposition(|p| p.key && p.pts <= min)
         .or_else(|| packets.iter().position(|p| p.key));
     let Some(start) = start else { return fail("There's no video in the buffer yet") };
-    let pk: Vec<Packet> = packets.iter().skip(start).cloned().collect();
-    log(&format!("clip: {} frames, {} keyframes", pk.len(), pk.iter().filter(|p| p.key).count()));
-    let base = pk[0].pts;
-    let end = pk.last().map_or(base, |p| p.pts) + frame_dur;
+    // Snapshot by `Arc` clone only: the payload copies happen on the save thread.
+    let pk: Vec<(Arc<Vec<u8>>, i64, bool)> =
+        packets.iter().skip(start).map(|p| (p.data.clone(), p.pts, p.key)).collect();
+    log(&format!("clip: {} frames, {} keyframes", pk.len(), pk.iter().filter(|p| p.2).count()));
+    let base = pk[0].1;
+    let end = pk.last().map_or(base, |p| p.1) + frame_dur;
     // Cheap snapshots only: packet list, PCM windows, mixer settings, cue masks.
     let audio = cfg.audio_on().then(|| AudioSnapshot::capture(cfg, au, frames_at(base)));
     if au.game.pid().is_none() {
@@ -677,7 +772,11 @@ fn save_clip(cfg: &Config, packets: &VecDeque<Packet>, enc: &Encoder, au: &Audio
             }
         };
         let audio = audio.map(|a| mixed_audio(&a, frames_at(base), frames_at(end)));
-        match mux::write(mux::Job { path, video_type, packets: pk, base, frame_dur, audio }) {
+        let packets: Vec<Packet> = pk
+            .into_iter()
+            .map(|(data, pts, key)| Packet { data: Arc::from(&data[..]), pts, key })
+            .collect();
+        match mux::write(mux::Job { path, video_type, packets, base, frame_dur, audio }) {
             Ok(p) => {
                 log(&format!("clip saved: {}", p.display()));
                 notify(Event::Saved(p));
@@ -796,5 +895,227 @@ mod tests {
         // A window starting after the buffer's end is empty, not a panic.
         let snap = AudioWindow::snapshot(&buf, 999_999);
         assert!(snap.blocks.is_empty());
+    }
+
+    #[test]
+    fn trim_video_drops_only_whole_gops_before_the_window() {
+        let pk = |ring: &mut PacketRing, i: i64| ring.push(&[i as u8], i * 10, i % 4 == 0);
+        let mut q = PacketRing::default();
+        (0..12).for_each(|i| pk(&mut q, i));
+        let mut next = None;
+
+        // The second keyframe (40) is still inside the window: nothing is dropped.
+        trim_video(&mut q, 35, &mut next);
+        assert_eq!(q.front().unwrap().pts, 0);
+        assert_eq!(q.len(), 12);
+
+        // Keyframe 40 falls out: drop the GOP before it, keep the cached cursor meaningful.
+        trim_video(&mut q, 45, &mut next);
+        assert_eq!(q.front().unwrap().pts, 40);
+        assert_eq!(q.len(), 8);
+
+        // Pushing more keyframes must not invalidate the cursor.
+        pk(&mut q, 12);
+        trim_video(&mut q, 85, &mut next);
+        assert_eq!(q.front().unwrap().pts, 80);
+        assert_eq!(q.len(), 5);
+
+        // A non-key front is dropped first, and the cursor follows the shift.
+        let mut q2 = PacketRing::default();
+        (1..8).for_each(|i| pk(&mut q2, i));
+        let mut next = None;
+        trim_video(&mut q2, 0, &mut next);
+        assert_eq!(q2.front().unwrap().pts, 40);
+        assert_eq!(q2.len(), 4);
+    }
+
+    // --- record hot-path benchmark ------------------------------------------------
+
+    /// Allocation accounting for the benchmark (`#[global_allocator]` is test-only).
+    mod alloc {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        pub static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+        pub static BYTES: AtomicUsize = AtomicUsize::new(0);
+
+        struct Counting;
+
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                ALLOCS.fetch_add(1, Ordering::Relaxed);
+                BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+                System.alloc(layout)
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                System.dealloc(ptr, layout)
+            }
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                ALLOCS.fetch_add(1, Ordering::Relaxed);
+                BYTES.fetch_add(new_size.saturating_sub(layout.size()), Ordering::Relaxed);
+                System.realloc(ptr, layout, new_size)
+            }
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                ALLOCS.fetch_add(1, Ordering::Relaxed);
+                BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+                System.alloc_zeroed(layout)
+            }
+        }
+
+        #[global_allocator]
+        static GLOBAL: Counting = Counting;
+    }
+
+    /// One measured component, normalized to a single second of 60 fps recording.
+    #[derive(Clone, Copy, Default)]
+    struct Cost {
+        ns: f64,
+        allocs: f64,
+        bytes: f64,
+    }
+
+    fn measure(iters: usize, mut f: impl FnMut()) -> Cost {
+        let counters = || (alloc::ALLOCS.load(Ordering::Relaxed), alloc::BYTES.load(Ordering::Relaxed));
+        let mut run = || {
+            f(); // warm up caches and one-time lazy state
+            let (a0, b0) = counters();
+            let t = std::time::Instant::now();
+            for _ in 0..iters {
+                f();
+            }
+            let ns = t.elapsed().as_nanos() as f64 / iters as f64;
+            let (a1, b1) = counters();
+            Cost {
+                ns,
+                allocs: (a1 - a0) as f64 / iters as f64,
+                bytes: (b1 - b0) as f64 / iters as f64,
+            }
+        };
+        // Best-of-three keeps scheduler noise out of sub-microsecond rows.
+        let mut best = run();
+        for _ in 0..2 {
+            let c = run();
+            if c.ns < best.ns {
+                best.ns = c.ns;
+            }
+            best.allocs = best.allocs.max(c.allocs);
+            best.bytes = best.bytes.max(c.bytes);
+        }
+        best
+    }
+
+    /// Production ring trimming, kept behind one call site so the benchmark body does not change
+    /// when the implementation does.
+    fn trim_once(ring: &mut PacketRing, min_pts: i64, next_key: &mut Option<usize>) {
+        trim_video(ring, min_pts, next_key);
+    }
+
+    fn annex_b_key_frame(payload: usize) -> Vec<u8> {
+        let mut f = vec![0, 0, 0, 1, 0x67, 0x11, 0, 0, 1, 0x68, 0x22, 0, 0, 1, 0x65, 0x33];
+        f.resize(f.len() + payload, 0x5A);
+        f
+    }
+
+    /// CPU cost of the recording thread for one second of 60 fps recording: packet ring upkeep,
+    /// encoder packet intake, audio ring/downmix work and clock reads. GPU/DXGI and encoder
+    /// hardware work is not included (it needs a real device), nor are Win32 window queries.
+    #[test]
+    #[ignore = "hot-path benchmark"]
+    fn bench_record_hotpath() {
+        use crate::record::audio::downmix_to_stereo;
+        use crate::record::encoder::scan_frame;
+
+        const FRAME: i64 = 10_000_000 / 60;
+        const KEY_EVERY: i64 = 20_000_000; // 2 s GOP, as the encoder is configured
+        const KEEP: i64 = 30 * 10_000_000; // 30 s retention
+        const RING: usize = 30 * 60;
+
+        // --- video packet ring: 60 trims/s over a full 30 s buffer -------------------
+        let packet = [0u8; 64];
+        let mut ring = PacketRing::default();
+        for i in 0..RING as i64 {
+            ring.push(&packet, i * FRAME, i % 120 == 0);
+        }
+        let mut now = RING as i64 * FRAME;
+        let mut cursor = None;
+        let ring_trim = measure(300, || {
+            for _ in 0..60 {
+                now += FRAME;
+                ring.push(&packet, now, now % KEY_EVERY < FRAME);
+                trim_once(&mut ring, now - KEEP, &mut cursor);
+            }
+        });
+
+        // --- encoder packet intake: pooled ring copy + Annex-B key/param-set scan ----
+        let frame = annex_b_key_frame(48 * 1024);
+        let mut seq = Vec::with_capacity(64);
+        // 5 s is plenty to reach the steady state where every push reuses an evicted buffer.
+        const INTAKE_RING: usize = 5 * 60;
+        let mut intake = PacketRing::default();
+        for _ in 0..INTAKE_RING {
+            intake.push(&frame, now, true);
+        }
+        let packet_intake = measure(40, || {
+            for _ in 0..60 {
+                seq.clear();
+                let key = scan_frame(&frame, false, &mut seq);
+                intake.push(&frame, now, key);
+                if intake.len() > INTAKE_RING {
+                    intake.pop_front();
+                }
+            }
+        });
+
+        // --- audio: 100 WASAPI packets/s pushed into the ring, trimmed every frame ---
+        let pcm: Vec<i16> = (0..480 * 2).map(|i| (i as i16).wrapping_mul(37)).collect();
+        let mut abuf = AudioBuf::default();
+        let mut at = 0i64;
+        let audio_buf = measure(300, || {
+            for _ in 0..100 {
+                abuf.push_at(at, Some(&pcm), 480);
+                at += 480;
+            }
+            for _ in 0..60 {
+                abuf.trim_before(at - 30 * 48_000);
+            }
+        });
+
+        // --- audio reader thread: 100 x 10 ms downmix to stereo ----------------------
+        let src: Vec<f32> = (0..480 * 2).map(|i| ((i as f32) * 0.01).sin() * 0.5).collect();
+        let weights = [(1.0f32, 0.0f32), (0.0, 1.0)];
+        let mut out = Vec::new();
+        let audio_downmix = measure(40, || {
+            for _ in 0..100 {
+                out.clear();
+                downmix_to_stereo(&src, &weights, &mut out);
+            }
+        });
+
+        // --- clock: two QPC reads per frame ------------------------------------------
+        let clock = measure(500, || {
+            for _ in 0..120 {
+                std::hint::black_box(now_100ns());
+            }
+        });
+
+        let rows = [
+            ("ring_trim", ring_trim),
+            ("packet_intake", packet_intake),
+            ("audio_buf", audio_buf),
+            ("audio_downmix", audio_downmix),
+            ("clock", clock),
+        ];
+        let total = rows.iter().fold(Cost::default(), |t, (_, c)| Cost {
+            ns: t.ns + c.ns,
+            allocs: t.allocs + c.allocs,
+            bytes: t.bytes + c.bytes,
+        });
+        println!("BENCH record_hotpath (per second of 60 fps recording)");
+        println!("  {:<16} {:>12} {:>10} {:>12}", "component", "ns", "allocs", "bytes");
+        for (name, c) in rows {
+            println!("  {name:<16} {:>12.0} {:>10.0} {:>12.0}", c.ns, c.allocs, c.bytes);
+        }
+        println!("  {:<16} {:>12.0} {:>10.0} {:>12.0}", "TOTAL", total.ns, total.allocs, total.bytes);
+        println!("  CPU share of one core: {:.4}%", total.ns / 10_000_000.0);
     }
 }

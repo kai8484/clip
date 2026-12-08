@@ -223,7 +223,21 @@ impl ThumbStore {
 
 /// Tracker key: verbatim prefixes stripped and case folded, matching `ShareStore`'s own keys.
 pub fn upload_key(path: &Path) -> String {
-    strip_verbatim(path.to_path_buf()).to_string_lossy().to_lowercase()
+    // Strip on the string form instead of cloning into a PathBuf first, and keep the ASCII fast
+    // path: Windows paths are ASCII in practice and `to_lowercase` walks Unicode tables.
+    let raw = path.to_string_lossy();
+    let plain = match raw.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => std::borrow::Cow::Owned(format!(r"\\{rest}")),
+        None => match raw.strip_prefix(r"\\?\") {
+            Some(rest) => std::borrow::Cow::Borrowed(rest),
+            None => raw,
+        },
+    };
+    if plain.is_ascii() {
+        plain.to_ascii_lowercase()
+    } else {
+        plain.to_lowercase()
+    }
 }
 
 pub type UploadSlots = Arc<Mutex<HashMap<String, Arc<UploadSlot>>>>;
@@ -581,7 +595,7 @@ impl ShareSnapshot {
         let uploading = self.uploading(path);
         Some(make_clip_entry(
             path,
-            file_name,
+            file_name.to_owned(),
             size_bytes,
             modified_ms,
             cached,
@@ -657,18 +671,26 @@ impl ShareSnapshot {
             }
         }
 
-        // Batch share-URL and in-flight upload lookups with a single lock each.
+        // Batch share-URL and in-flight upload lookups with a single lock each. The tracker key
+        // is computed once per clip and reused by both lookups.
         let active_uploads = self.uploads.active_keys();
+        let upload_keys: Vec<String> = if self.configured || !active_uploads.is_empty() {
+            raw.iter().map(|(path, ..)| upload_key(path)).collect()
+        } else {
+            Vec::new()
+        };
         let wanted_base = self.base_url.trim().trim_end_matches('/');
         let uploaded_urls: Vec<Option<String>> = if self.configured {
             self.shares.with_records(|records| {
                 if records.is_empty() {
                     vec![None; raw.len()]
                 } else {
-                    raw.iter()
-                        .map(|(path, _, size, modified_ms)| {
+                    upload_keys
+                        .iter()
+                        .zip(&raw)
+                        .map(|(key, (_, _, size, modified_ms))| {
                             records
-                                .get(&upload_key(path))
+                                .get(key)
                                 .filter(|rec| {
                                     rec.size_bytes == *size
                                         && rec.modified_ms == *modified_ms
@@ -687,11 +709,14 @@ impl ShareSnapshot {
             .into_iter()
             .zip(thumb_hits)
             .zip(uploaded_urls)
-            .map(|(((path, file_name, size_bytes, modified_ms), cached), uploaded_url)| {
-                let uploading = !active_uploads.is_empty() && active_uploads.contains(&upload_key(&path));
+            .enumerate()
+            .map(|(idx, (((path, file_name, size_bytes, modified_ms), cached), uploaded_url))| {
+                let uploading = upload_keys
+                    .get(idx)
+                    .is_some_and(|key| active_uploads.contains(key));
                 make_clip_entry(
                     &path,
-                    &file_name,
+                    file_name,
                     size_bytes,
                     modified_ms,
                     cached,
@@ -700,7 +725,9 @@ impl ShareSnapshot {
                 )
             })
             .collect();
-        clips.sort_by(|a, b| {
+        // Newest first, file name as the tie-breaker: a total order, so the unstable sort is
+        // equivalent and skips the temporary buffer a stable merge sort allocates.
+        clips.sort_unstable_by(|a, b| {
             b.modified_ms
                 .cmp(&a.modified_ms)
                 .then_with(|| b.file_name.cmp(&a.file_name))
@@ -711,7 +738,7 @@ impl ShareSnapshot {
 
 fn make_clip_entry(
     path: &Path,
-    file_name: &str,
+    file_name: String,
     size_bytes: u64,
     modified_ms: u64,
     cached: Option<ThumbMeta>,
@@ -720,12 +747,12 @@ fn make_clip_entry(
 ) -> ClipEntry {
     let (stem, ext) = match file_name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), e.to_string()),
-        _ => (file_name.to_string(), String::new()),
+        _ => (file_name.clone(), String::new()),
     };
     let display_name = library::pretty_stem(&stem);
     ClipEntry {
         path: path.display().to_string(),
-        file_name: file_name.to_string(),
+        file_name,
         stem,
         ext,
         display_name,
@@ -736,5 +763,176 @@ fn make_clip_entry(
         height: cached.as_ref().map(|c| c.height),
         uploaded_url,
         uploading,
+    }
+}
+
+/// Reproducible idle/library benchmark: folder scan, thumbnail metadata refresh and the
+/// per-clip entry build, with wall time and the heap footprint each result retains.
+///
+/// Allocation events cannot be counted here: this crate's test binary already installs the
+/// counting `#[global_allocator]` in `src/record/recorder.rs`, and only one may exist. The
+/// reported `allocs`/`bytes` are therefore the allocations still reachable from a scan result
+/// (outer buffer capacity plus every non-empty string), which is deterministic and directly
+/// reflects per-clip string churn.
+///
+/// `cargo test --release --lib bench_idle_and_library -- --ignored --nocapture`
+#[cfg(test)]
+mod benches {
+    use super::*;
+    use std::time::Instant;
+
+    const CLIPS: usize = 200;
+    const SCAN_ITERS: usize = 40;
+    const COUNT_ITERS: usize = 200;
+    const META_ITERS: usize = 8;
+
+    fn measure(iters: usize, mut f: impl FnMut()) -> f64 {
+        f(); // warm-up, not measured
+        // Best of three keeps scheduler noise out of sub-millisecond rows.
+        let mut best = f64::INFINITY;
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                f();
+            }
+            best = best.min(t0.elapsed().as_secs_f64() * 1000.0 / iters as f64);
+        }
+        best
+    }
+
+    /// Heap an entries vector keeps alive: its buffer plus every non-empty string.
+    fn footprint(entries: &[ClipEntry], capacity: usize) -> (usize, usize) {
+        let mut allocs = usize::from(capacity > 0);
+        let mut bytes = capacity * std::mem::size_of::<ClipEntry>();
+        let mut one = |s: &String| {
+            if s.capacity() > 0 {
+                allocs += 1;
+                bytes += s.capacity();
+            }
+        };
+        for e in entries {
+            one(&e.path);
+            one(&e.file_name);
+            one(&e.stem);
+            one(&e.ext);
+            one(&e.display_name);
+            if let Some(url) = &e.uploaded_url {
+                one(url);
+            }
+        }
+        (allocs, bytes)
+    }
+
+    /// A clips folder with [`CLIPS`] files, a warm thumbnail store and a share store holding a
+    /// record for every fourth clip: the shape of a real library at rest.
+    fn fixture(dir: &Path) -> ShareSnapshot {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let thumbs = ThumbStore::default();
+        let mut records = HashMap::new();
+        for i in 0..CLIPS {
+            let path = dir.join(format!("clip_2026-11-15_23-38-{i:02}.mp4"));
+            std::fs::write(&path, vec![0u8; 4096]).unwrap();
+            let meta = std::fs::metadata(&path).unwrap();
+            let (size, modified) = (meta.len(), modified_ms_of(&meta));
+            thumbs.remember(
+                &path,
+                &ThumbMeta {
+                    v: THUMB_CACHE_VERSION,
+                    size,
+                    modified_ms: modified,
+                    duration_ms: 12_000,
+                    width: 1920,
+                    height: 1080,
+                    has_thumb: true,
+                },
+            );
+            if i % 4 == 0 {
+                records.insert(
+                    upload_key(&path),
+                    ShareRecord {
+                        url: format!("https://bench.test/v/{i}"),
+                        video_url: format!("https://bench.test/v/{i}.mp4"),
+                        slug: format!("v{i}"),
+                        base_url: "https://bench.test".into(),
+                        size_bytes: size,
+                        modified_ms: modified,
+                    },
+                );
+            }
+        }
+        let shares_path = dir.join("shares.json");
+        std::fs::write(&shares_path, serde_json::to_vec(&records).unwrap()).unwrap();
+        ShareSnapshot {
+            configured: true,
+            base_url: "https://bench.test".into(),
+            share_url: "https://bench.test".into(),
+            share_key: "bench".into(),
+            thumbs,
+            shares: ShareStore::load(shares_path),
+            uploads: UploadTracker::default(),
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark: cargo test --release --lib bench_idle_and_library -- --ignored --nocapture"]
+    fn bench_idle_and_library() {
+        // A fixed name keeps the reported byte footprint comparable between runs.
+        let dir = std::env::temp_dir().join("clip-bench-idle-library");
+        let snap = fixture(&dir);
+        // One in-flight upload so the scan takes the uploading path too.
+        let uploading = match snap.uploads.begin(upload_key(&dir.join("clip_2026-11-15_23-38-00.mp4"))) {
+            UploadRole::Leader(guard) => guard,
+            UploadRole::Follower(_) => unreachable!(),
+        };
+
+        let cold = {
+            let t0 = Instant::now();
+            let clips = snap.scan_clips(&dir);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let fp = footprint(&clips, clips.capacity());
+            (ms, fp)
+        };
+        let scan_ms = measure(SCAN_ITERS, || {
+            std::hint::black_box(snap.scan_clips(&dir));
+        });
+        let scanned = snap.scan_clips(&dir);
+        let scan_fp = footprint(&scanned, scanned.capacity());
+        let count_ms = measure(COUNT_ITERS, || {
+            std::hint::black_box(count_clips(&dir));
+        });
+        // Stat once, then time only the in-memory entry build (thumb + share + upload lookups
+        // and the per-clip string allocations) with no file I/O in the loop.
+        let metas: Vec<(PathBuf, String, std::fs::Metadata)> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                is_clip_name(&name)
+                    .then(|| (entry.path(), name, entry.metadata().unwrap()))
+            })
+            .collect();
+        let meta_ms = measure(META_ITERS, || {
+            let mut n = 0usize;
+            for (path, name, meta) in &metas {
+                n += snap.build_clip_entry(path, name, meta).is_some() as usize;
+            }
+            std::hint::black_box(n);
+        });
+
+        println!("BENCH idle_library: clips={CLIPS} scan_iters={SCAN_ITERS}");
+        println!(
+            "BENCH   scan_cold   = {:.3} ms, {} allocs, {} bytes",
+            cold.0, cold.1 .0, cold.1 .1
+        );
+        println!(
+            "BENCH   scan_warm   = {scan_ms:.3} ms, {} allocs, {} bytes",
+            scan_fp.0, scan_fp.1
+        );
+        println!("BENCH   count_clips = {count_ms:.3} ms");
+        println!("BENCH   metadata    = {meta_ms:.3} ms");
+
+        drop(uploading);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

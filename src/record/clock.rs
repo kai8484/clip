@@ -24,7 +24,16 @@ pub fn now_100ns() -> i64 {
     unsafe {
         let _ = QueryPerformanceCounter(&mut c);
     }
-    ((c as i128 * 10_000_000) / f as i128) as i64
+    // Exact 64-bit split of `c * 10^7 / f`: the quotient is exact and the remainder stays below
+    // `f`, so this matches the 128-bit result bit for bit. The 128-bit divide is a libcall and
+    // this runs several times per captured frame. Fall back for absurd frequencies where
+    // `r * 10^7` could overflow.
+    if f <= i64::MAX / 10_000_000 {
+        let (q, r) = (c / f, c % f);
+        q * 10_000_000 + r * 10_000_000 / f
+    } else {
+        ((c as i128 * 10_000_000) / f as i128) as i64
+    }
 }
 
 /// High-resolution waitable timer that sleeps without spinning the CPU.

@@ -505,7 +505,7 @@ fn is_keyframe(d: &[u8], is_hevc: bool) -> bool {
 ///
 /// Unlike `Nals`, the VCL check happens right after the start code instead of after locating the next
 /// one: a slice payload is megabytes long and only its header byte decides the return value.
-fn scan_frame(d: &[u8], is_hevc: bool, ps: &mut Vec<u8>) -> bool {
+pub(super) fn scan_frame(d: &[u8], is_hevc: bool, ps: &mut Vec<u8>) -> bool {
     let mut at = 0usize;
     while at < d.len() {
         let Some(code) = (at..d.len().saturating_sub(2)).find(|&i| d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1)

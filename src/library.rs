@@ -262,6 +262,15 @@ fn forget_d3d_manager() {
     *d3d_slot().lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
+/// Drops the cached decode device, e.g. while the gallery is hidden in the tray, so an idle app
+/// holds no VRAM. Decoders still running keep their own reference and the next decode recreates
+/// the device (~10 ms, once).
+pub fn release_d3d_manager() {
+    if let Some(slot) = D3D_MANAGER.get() {
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
 /// GPU device for Media Foundation: decode and scale without going through the CPU.
 unsafe fn create_d3d_manager() -> Result<IMFDXGIDeviceManager> {
     let mut device = None;

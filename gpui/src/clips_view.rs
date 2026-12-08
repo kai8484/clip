@@ -14,7 +14,7 @@ use gpui::prelude::*;
 use gpui::{
     canvas, div, px, rgb, rgba, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context,
     Corners, ElementId, EventEmitter, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, Render, RenderImage, Rgba,
+    MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, Render, RenderImage, Rgba, ScrollHandle,
     SharedString, Window,
 };
 
@@ -48,7 +48,8 @@ const CONTROL_HOVER_BORDER: u32 = 0xFFFFFF2E;
 const DANGER_HOVER_BORDER: u32 = 0xEF444447;
 const MENU_WIDTH: f32 = 184.0;
 const MENU_ESTIMATED_HEIGHT: f32 = 168.0;
-const PREVIEW_CACHE_LIMIT: usize = 200;
+/// Decoded covers kept in memory, LRU: ~230 KB each, so this bounds the gallery's idle RAM.
+const PREVIEW_CACHE_LIMIT: usize = 64;
 const PREVIEW_WORKERS: usize = 4;
 const COPIED_FEEDBACK: Duration = Duration::from_millis(1800);
 
@@ -179,6 +180,12 @@ pub struct ClipsView {
     icon_hover: Option<(SharedString, ClipIcon)>,
     bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     content_height: Rc<Cell<f32>>,
+    /// Scroll position of the gallery, used to bound which previews are decoded eagerly.
+    scroll: ScrollHandle,
+    /// `false` while the window sits hidden in the tray: previews are not fetched or kept.
+    active: bool,
+    /// Live hotkey label for the empty state, pushed by the shell instead of locking the runtime.
+    hotkey_label: SharedString,
 }
 
 impl ClipsView {
@@ -204,6 +211,9 @@ impl ClipsView {
             icon_hover: None,
             bounds: Rc::new(RefCell::new(None)),
             content_height: Rc::new(Cell::new(0.0)),
+            scroll: ScrollHandle::new(),
+            active: true,
+            hotkey_label: SharedString::default(),
         }
     }
 
@@ -227,7 +237,11 @@ impl ClipsView {
         selected: &[String],
         select_mode: bool,
         share_configured: bool,
+        hotkey_label: &str,
     ) {
+        if self.hotkey_label.as_ref() != hotkey_label {
+            self.hotkey_label = SharedString::from(hotkey_label.to_owned());
+        }
         let stale = self.clips.len() != clips.len()
             || self.clips.iter().zip(clips).any(|(a, b)| {
                 a.path != b.path
@@ -300,9 +314,12 @@ impl ClipsView {
         }
     }
 
-    /// Keeps [`PREVIEW_WORKERS`] background fetches in flight, capped at [`PREVIEW_CACHE_LIMIT`]
-    /// so galleries larger than the cache never thrash in an eviction loop.
+    /// Keeps [`PREVIEW_WORKERS`] background fetches in flight for the clips around the viewport.
+    /// Decoding every clip in the folder would burn GPU and RAM for thumbnails nobody can see.
     fn pump_previews(&mut self, cx: &mut Context<Self>) {
+        if !self.active {
+            return;
+        }
         while self.inflight < PREVIEW_WORKERS {
             let Some((key, path)) = self.next_missing() else {
                 return;
@@ -318,11 +335,35 @@ impl ClipsView {
         }
     }
 
+    /// Clip indexes worth decoding: the rows on screen plus one row of margin on each side.
+    fn visible_range(&self) -> std::ops::Range<usize> {
+        let count = self.clips.len();
+        let rows = count.div_ceil(COLUMNS);
+        let measured = self.content_height.get();
+        if rows <= MAX_ROWS || measured <= 0.0 {
+            // Everything fits (or nothing is measured yet): start from the top.
+            return 0..count.min(MAX_ROWS * COLUMNS);
+        }
+        let pitch = ((measured + GRID_GAP) / rows as f32).max(1.0);
+        let offset = f32::from(self.scroll.offset().y).max(0.0);
+        let viewport = self
+            .bounds
+            .borrow()
+            .map(|b| f32::from(b.size.height))
+            .unwrap_or(f32::from(THUMB_HEIGHT) * MAX_ROWS as f32);
+        let first = (offset / pitch) as usize;
+        let span = (viewport / pitch).ceil() as usize + 1;
+        let start = first.saturating_sub(1) * COLUMNS;
+        let end = (first + span + 1) * COLUMNS;
+        start..end.min(count)
+    }
+
     fn next_missing(&self) -> Option<(String, String)> {
-        self.clips
+        let range = self.visible_range();
+        let (start, end) = (range.start.min(self.clips.len()), range.end.min(self.clips.len()));
+        self.clips[start..end]
             .iter()
-            .zip(&self.clip_keys)
-            .take(PREVIEW_CACHE_LIMIT)
+            .zip(&self.clip_keys[start..end])
             .find_map(|(clip, key)| {
                 (!self.thumbs.contains_key(key)).then(|| (key.clone(), clip.path.clone()))
             })
@@ -340,8 +381,46 @@ impl ClipsView {
             },
             Fetched::Failed => ThumbState::Failed,
         };
+        if !self.active {
+            // The window went to the tray while this fetch was in flight: free the decoded
+            // image instead of caching it for a gallery nobody is looking at.
+            if let ThumbState::Ready {
+                render_image: Some(image),
+                ..
+            } = state
+            {
+                cx.drop_image(image, None);
+            }
+            return;
+        }
         self.remember(key, state);
         cx.notify();
+    }
+
+    /// Tray hide/show: a hidden gallery keeps no decoded covers and fetches no new ones.
+    pub fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        if !active {
+            for image in std::mem::take(&mut self.stale_images) {
+                let _ = window.drop_image(image);
+            }
+            for (_, state) in self.thumbs.drain() {
+                if let ThumbState::Ready {
+                    render_image: Some(image),
+                    ..
+                } = state
+                {
+                    let _ = window.drop_image(image);
+                }
+            }
+            self.thumb_order.clear();
+            self.menu = None;
+        } else {
+            cx.notify();
+        }
     }
 
     // ---- clip actions ---------------------------------------------------------------------
@@ -721,7 +800,7 @@ impl ClipsView {
                     .text_color(rgb(MUTED))
                     .child(format!(
                         "Press {} while playing to save a clip.",
-                        self.core.hotkey_label()
+                        self.hotkey_label
                     )),
             )
             .child(button(
@@ -1271,6 +1350,7 @@ impl Render for ClipsView {
             .flex_1()
             .min_h(px(0.0))
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .p(px(PAGE_PADDING))
             .when(self.clips.is_empty(), |el| {
                 el.flex().items_center().justify_center()

@@ -82,21 +82,21 @@ fn write_inner(job: &Job) -> Result<()> {
         let audio = job.audio.as_ref().unwrap_or(&empty);
         let total_af = audio.len() / 2;
         let n = job.packets.len();
+        let has_audio = a_stream.is_some();
         let (mut vi, mut ai) = (0usize, 0usize);
         loop {
-            let vt = (vi < n).then(|| job.packets[vi].pts - job.base);
-            let at = (a_stream.is_some() && ai < total_af).then(|| time_of(ai as i64));
-            let write_audio = match (vt, at) {
-                (None, None) => break,
-                (Some(v), Some(a)) => a < v,
-                (None, Some(_)) => true,
-                (Some(_), None) => false,
-            };
+            let vleft = vi < n;
+            let aleft = has_audio && ai < total_af;
+            if !vleft && !aleft {
+                break;
+            }
+            // Interleave by timestamp; on a tie the video sample goes first, matching playback.
+            let write_audio = aleft && (!vleft || time_of(ai as i64) < job.packets[vi].pts - job.base);
             if write_audio {
                 let frames = CHUNK.min(total_af - ai);
-                let bytes = std::slice::from_raw_parts(audio[ai * 2..].as_ptr() as *const u8, frames * FRAME_BYTES);
                 let t = time_of(ai as i64);
                 let d = time_of((ai + frames) as i64) - t;
+                let bytes = std::slice::from_raw_parts(audio[ai * 2..].as_ptr() as *const u8, frames * FRAME_BYTES);
                 writer.WriteSample(a_stream.unwrap(), &mf::sample(bytes, t, d)?)?;
                 ai += frames;
             } else {
@@ -121,6 +121,10 @@ fn write_inner(job: &Job) -> Result<()> {
 /// Largest `moov` payload we are willing to hold in memory while relocating it. Clips have a tiny
 /// `moov`; anything larger means the file isn't what we expect, so leave it alone.
 const MAX_MOOV: u64 = 64 << 20;
+
+/// Staging buffer for the faststart rewrite. A clip is then a handful of read/write syscalls
+/// instead of the thousands `io::copy`'s 8 KB default would issue.
+const COPY_BUF: usize = 1 << 20;
 
 /// One top-level MP4 box and where it starts in the file.
 #[derive(Clone, Copy, Debug)]
@@ -190,8 +194,11 @@ pub(crate) fn faststart(path: &Path) -> Result<bool> {
 
     let (tmp, mut out) = temp_sibling(path)?;
     // One reused staging buffer: io::copy's 8 KB default costs thousands of syscall pairs per clip.
-    let mut buf = vec![0u8; 512 * 1024];
+    let mut buf = vec![0u8; COPY_BUF];
     let rewrite = (|| -> Result<()> {
+        // Reserve the final size up front so the file system allocates once instead of extending
+        // (and fragmenting) the file on every chunk. Best effort: writing still works without it.
+        let _ = out.set_len(len);
         for &i in &order {
             let b = &boxes[i];
             if i == mi {
@@ -285,13 +292,17 @@ fn copy_exact(src: &mut File, out: &mut File, rem: u64, buf: &mut [u8]) -> io::R
 
 fn write_box_header(out: &mut File, kind: &[u8; 4], size: u64, header: u64) -> io::Result<()> {
     if header == 16 {
-        out.write_all(&1u32.to_be_bytes())?;
-        out.write_all(kind)?;
-        out.write_all(&size.to_be_bytes())
+        let mut h = [0u8; 16];
+        h[..4].copy_from_slice(&1u32.to_be_bytes());
+        h[4..8].copy_from_slice(kind);
+        h[8..].copy_from_slice(&size.to_be_bytes());
+        out.write_all(&h)
     } else {
         let size = u32::try_from(size).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "box too large"))?;
-        out.write_all(&size.to_be_bytes())?;
-        out.write_all(kind)
+        let mut h = [0u8; 8];
+        h[..4].copy_from_slice(&size.to_be_bytes());
+        h[4..].copy_from_slice(kind);
+        out.write_all(&h)
     }
 }
 
@@ -603,5 +614,62 @@ mod tests {
         assert!(moved);
         let _ = std::fs::remove_dir_all(&dir);
         println!("BENCH mux_faststart: 32MB={ms:.3}ms");
+    }
+
+    /// Ignored micro-benchmark of the save-hotkey path: muxes a synthetic 30 s, 60 fps clip
+    /// (1800 video packets plus 30 s of PCM audio) through the MP4 sink writer, then rewrites it
+    /// for faststart. Prints the mux, rewrite and total timings.
+    /// Run with `cargo test --release bench_mux_flush -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "micro-benchmark"]
+    fn bench_mux_flush() {
+        const FPS: i64 = 60;
+        const SECS: i64 = 30;
+        const FRAME_DUR: i64 = 10_000_000 / FPS;
+
+        let dir = temp_dir("bench_mux");
+        let path = dir.join("bench_30s.mp4");
+        drop(OpenOptions::new().write(true).create_new(true).open(&path).unwrap());
+
+        // Real HEVC parameter sets (see the recorder log) so the sink writer accepts the stream.
+        let seq = hex("0000000140010c01ffff016000000300b0000003000003005d2c0900000001420101016000000300b0000003000003005da00280802d172e490a564b8ffc00040005a808080820000003002000000303d880000000014401e0f7c04c90");
+        let frames = (FPS * SECS) as usize;
+        let mut packets = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let key = i % (FPS as usize * 2) == 0;
+            let mut d = seq.clone();
+            d.extend_from_slice(&[0, 0, 0, 1, if key { 0x26 } else { 0x02 }, 0x01, 0xaf, 0x09, 0x40]);
+            // Trailing zero bytes are legal Annex B stuffing; they give the packets a realistic
+            // size so the benchmark moves a clip-sized amount of data.
+            d.resize(seq.len() + if key { 16 << 10 } else { 4 << 10 }, 0);
+            packets.push(Packet { data: d.into(), pts: i as i64 * FRAME_DUR, key });
+        }
+        let audio = vec![0i16; (mf::RATE * SECS) as usize * 2];
+
+        let job = Job {
+            path: path.clone(),
+            video_type: unsafe { hevc_blob(&seq) },
+            packets,
+            base: 0,
+            frame_dur: FRAME_DUR,
+            audio: Some(audio),
+        };
+
+        let _mf = Mf::init();
+        let t0 = std::time::Instant::now();
+        write_inner(&job).expect("mux the synthetic clip");
+        let mux_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        assert!(faststart(&path).expect("faststart the muxed clip"));
+        let fast_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(size > 1_000_000, "benchmark clip must hold real data");
+        println!(
+            "BENCH mux_flush: 30s@60fps={size}B mux={mux_ms:.3}ms faststart={fast_ms:.3}ms total={:.3}ms",
+            mux_ms + fast_ms
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

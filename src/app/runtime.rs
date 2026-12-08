@@ -271,6 +271,12 @@ impl SharedApp {
         self.state_snapshot()
     }
 
+    /// Frees the shared thumbnail-decoding GPU device while the gallery is hidden; the next
+    /// cover decode recreates it.
+    pub fn release_idle_gpu(&self) {
+        library::release_d3d_manager();
+    }
+
     /// Marks the process as exiting and wakes the shell's show thread. `ExitRequested` prevents
     /// the default exit while this flag is clear (tray mode), so every exit path goes through here
     /// first.

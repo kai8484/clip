@@ -294,14 +294,20 @@ fn to_i16(x: f32) -> i16 {
 
 /// Downmixes interleaved `src` (native channel layout, `downmix.len()` channels per frame)
 /// to stereo, appending interleaved `i16` pairs to `out`.
-fn downmix_to_stereo(src: &[f32], downmix: &[(f32, f32)], out: &mut Vec<i16>) {
+pub(super) fn downmix_to_stereo(src: &[f32], downmix: &[(f32, f32)], out: &mut Vec<i16>) {
     // Studio stereo and mono are the common cases; skip the per-sample gain loop for them.
     if downmix == [(1.0f32, 0.0f32), (0.0, 1.0)] {
         out.reserve(src.len());
+        // Write into the reserved capacity directly: `push` re-checks the length against the
+        // capacity twice per frame, and this runs for every captured audio packet.
+        let dst = out.spare_capacity_mut();
+        let mut n = 0;
         for &[l, r] in src.as_chunks::<2>().0 {
-            out.push(to_i16(l));
-            out.push(to_i16(r));
+            dst[n].write(to_i16(l));
+            dst[n + 1].write(to_i16(r));
+            n += 2;
         }
+        unsafe { out.set_len(out.len() + n) };
         return;
     }
     if downmix == [(1.0f32, 1.0f32)] {
@@ -511,12 +517,16 @@ impl AudioBuf {
                 }
                 if self.tail.is_empty() {
                     self.tail_start = at;
+                    // One block's worth of room: the tail then reuses it instead of regrowing
+                    // (and recopying) from zero every 0.5 s.
+                    self.tail.reserve_exact(BLOCK_FRAMES * 2);
                 }
                 self.tail.extend_from_slice(slice);
                 while self.tail.len() >= BLOCK_FRAMES * 2 {
-                    let rest = self.tail.split_off(BLOCK_FRAMES * 2);
-                    let sealed = std::mem::replace(&mut self.tail, rest);
-                    self.blocks.push_back(AudioBlock { start: self.tail_start, samples: Arc::from(sealed) });
+                    // Drain into the block directly: `split_off` + `Arc::from` would allocate and
+                    // copy the block twice. `drain` keeps the tail's capacity for the next block.
+                    let sealed: Arc<[i16]> = self.tail.drain(..BLOCK_FRAMES * 2).collect();
+                    self.blocks.push_back(AudioBlock { start: self.tail_start, samples: sealed });
                     self.tail_start += BLOCK_FRAMES as i64;
                 }
             }
@@ -530,8 +540,9 @@ impl AudioBuf {
         if self.tail.is_empty() {
             return;
         }
-        let sealed = std::mem::take(&mut self.tail);
-        self.blocks.push_back(AudioBlock { start: self.tail_start, samples: Arc::from(sealed) });
+        // Keep the tail's allocation for the next run of audio instead of dropping it.
+        let sealed: Arc<[i16]> = self.tail.drain(..).collect();
+        self.blocks.push_back(AudioBlock { start: self.tail_start, samples: sealed });
     }
 
     pub fn trim_before(&mut self, frame: i64) {

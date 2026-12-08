@@ -137,6 +137,14 @@ pub struct ShellView {
     /// Gallery cache, refreshed asynchronously on `clips-changed`.
     clips: Vec<ClipEntry>,
     clips_scan_gen: u64,
+    /// One folder scan at a time: requests arriving meanwhile collapse into one follow-up scan
+    /// instead of piling up a full disk walk each.
+    clips_scan_running: bool,
+    clips_scan_dirty: bool,
+    /// The first folder scan waits for the first painted frame so window creation stays instant.
+    initial_scan_pending: bool,
+    /// `false` while the window is hidden in the tray: no folder walks for nobody to see.
+    active: bool,
     /// Monotonic versions so child views only re-sync when state actually changed.
     clips_gen: u64,
     clips_synced: u64,
@@ -168,7 +176,7 @@ impl ShellView {
             cx.subscribe(&cloudflare_view, |this, _, ev: &CloudflareEvent, cx| {
                 this.on_cloudflare_event(ev, cx)
             });
-        let mut this = Self {
+        Self {
             core,
             tab: Tab::Clips,
             cfg,
@@ -193,6 +201,10 @@ impl ShellView {
             pending_trimmer_close: false,
             clips: Vec::new(),
             clips_scan_gen: 0,
+            clips_scan_running: false,
+            clips_scan_dirty: false,
+            initial_scan_pending: true,
+            active: true,
             clips_gen: 1,
             clips_synced: 0,
             pages_gen: 1,
@@ -200,9 +212,7 @@ impl ShellView {
             window_height: None,
             measured_page: None,
             awaiting_measure: false,
-        };
-        this.refresh_clips_async(cx);
-        this
+        }
     }
 
     fn share_configured(&self) -> bool {
@@ -211,8 +221,13 @@ impl ShellView {
 
     fn apply_state_inner(&mut self, state: RecorderState, cx: &mut Context<Self>) {
         let saved = state.clips_count > self.state.clips_count;
+        let hotkey_changed = state.hotkey_label != self.state.hotkey_label;
         self.state = state;
         self.pages_gen += 1;
+        if hotkey_changed {
+            // The gallery's empty state renders the hotkey from the snapshot it was synced with.
+            self.clips_gen += 1;
+        }
         if saved {
             self.refresh_clips_async(cx);
         }
@@ -250,6 +265,9 @@ impl ShellView {
             return;
         }
         self.tab = tab;
+        // Re-sync the newly visible page on the next render (the Cloud page's sync is
+        // skipped while it is hidden).
+        self.pages_gen += 1;
         self.settings_view
             .update(cx, |view, cx| view.cancel_capture(cx));
         if tab != Tab::Clips {
@@ -268,6 +286,28 @@ impl ShellView {
     pub fn suspend_trimmer(&mut self, cx: &mut Context<Self>) {
         if let Some(trimmer) = &self.trimmer {
             trimmer.update(cx, |view, cx| view.suspend(cx));
+        }
+    }
+
+    /// Window closed to the tray: stop preview playback and free the gallery's decoded covers
+    /// along with the shared decode device they were rendered with.
+    pub fn suspend_for_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = false;
+        self.suspend_trimmer(cx);
+        self.clips_view
+            .update(cx, |view, cx| view.set_active(false, window, cx));
+        self.core.release_idle_gpu();
+    }
+
+    /// Window shown again: lets the gallery decode previews for what is on screen and catches up
+    /// on any folder change that arrived while hidden.
+    pub fn resume_from_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = true;
+        self.clips_view
+            .update(cx, |view, cx| view.set_active(true, window, cx));
+        if self.clips_scan_dirty {
+            self.clips_scan_dirty = false;
+            self.refresh_clips_async(cx);
         }
     }
 
@@ -294,7 +334,20 @@ impl ShellView {
     }
 
     /// Re-reads the clip folder off the UI thread and drops stale selection entries.
+    ///
+    /// A scan already in flight is not duplicated: the request is remembered and served by one
+    /// follow-up scan when it finishes, so a burst of clip events costs at most two folder walks.
     fn refresh_clips_async(&mut self, cx: &mut Context<Self>) {
+        if !self.active {
+            // Hidden in the tray: remember that the list is stale and scan once on the next show.
+            self.clips_scan_dirty = true;
+            return;
+        }
+        if self.clips_scan_running {
+            self.clips_scan_dirty = true;
+            return;
+        }
+        self.clips_scan_running = true;
         self.clips_scan_gen += 1;
         let gen = self.clips_scan_gen;
         let core = self.core.clone();
@@ -302,15 +355,20 @@ impl ShellView {
             cx,
             move || (core.list_clips(), core.state_snapshot()),
             move |this, (clips, state), cx| {
-                if this.clips_scan_gen != gen {
-                    return;
+                this.clips_scan_running = false;
+                if this.clips_scan_gen == gen {
+                    this.clips = clips;
+                    this.selected
+                        .retain(|path| this.clips.iter().any(|clip| &clip.path == path));
+                    this.state = state;
+                    this.clips_gen += 1;
+                    this.pages_gen += 1;
                 }
-                this.clips = clips;
-                this.selected
-                    .retain(|path| this.clips.iter().any(|clip| &clip.path == path));
-                this.state = state;
-                this.clips_gen += 1;
-                this.pages_gen += 1;
+                // Serve whatever arrived while this scan ran with one more scan.
+                if this.clips_scan_dirty {
+                    this.clips_scan_dirty = false;
+                    this.refresh_clips_async(cx);
+                }
                 cx.notify();
             },
         );
@@ -407,8 +465,9 @@ impl ShellView {
         self.clips_synced = self.clips_gen;
         let share_configured = self.share_configured();
         let (clips, selected, select_mode) = (&self.clips, &self.selected, self.select_mode);
+        let hotkey_label = &self.state.hotkey_label;
         self.clips_view.update(cx, |view, _| {
-            view.sync(clips, selected, select_mode, share_configured)
+            view.sync(clips, selected, select_mode, share_configured, hotkey_label)
         });
     }
 
@@ -1061,8 +1120,12 @@ impl ShellView {
         let (cfg, state, update) = (&self.cfg, &self.state, &self.update);
         self.settings_view
             .update(cx, |view, _| view.sync(cfg, state, update));
-        self.cloudflare_view
-            .update(cx, |view, cx| view.sync(cfg, window, cx));
+        // Syncing the Cloud page kicks its R2 stats query: keep that off the startup path and
+        // only do it while the page is actually on screen.
+        if self.tab == Tab::Cloudflare {
+            self.cloudflare_view
+                .update(cx, |view, cx| view.sync(cfg, window, cx));
+        }
     }
 
     fn body(&self) -> AnyElement {
@@ -1168,6 +1231,12 @@ fn window_button(
 
 impl Render for ShellView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Walk the clip folder only after this frame is on screen: the gallery starts empty
+        // either way, and the scan must not compete with window creation.
+        if self.initial_scan_pending {
+            self.initial_scan_pending = false;
+            cx.on_next_frame(window, |this, _, cx| this.refresh_clips_async(cx));
+        }
         self.flush_pending_modal(window, cx);
         self.flush_clips_action(window, cx);
         if self.pending_trimmer_close {

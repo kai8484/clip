@@ -30,9 +30,7 @@ use windows::Win32::Foundation::{HANDLE, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
 
-use clip::app::clips::{
-    count_clips, prune_thumb_cache, ClipUploadStateEvent, ThumbStore, UploadTracker,
-};
+use clip::app::clips::{prune_thumb_cache, ClipUploadStateEvent, ThumbStore, UploadTracker};
 use clip::app::instance;
 use clip::app::runtime::{AppCore, AppSink, SharedApp};
 use clip::app::state::{
@@ -185,6 +183,8 @@ impl Ui {
                 if handle
                     .update(app, |view, window, cx| {
                         view.apply_state_and_notify(state, cx);
+                        // The gallery was suspended while hidden: let it decode again.
+                        view.resume_from_tray(window, cx);
                         window.activate_window();
                         cx.notify();
                     })
@@ -222,8 +222,9 @@ impl Ui {
                 *geo.borrow_mut() = geometry_of(window.bounds());
                 // A key capture suspends the global hotkeys: never hide the window holding it.
                 let _ = weak.update(cx, |view, cx| view.cancel_hotkey_capture(cx));
-                // Trim preview audio has no business playing behind a hidden window.
-                let _ = weak.update(cx, |view, cx| view.suspend_trimmer(cx));
+                // Nothing behind a hidden window should keep playing or stay decoded in RAM:
+                // stop trim preview audio and drop the gallery's cached cover images.
+                let _ = weak.update(cx, |view, cx| view.suspend_for_tray(window, cx));
                 shell::hide_main_window();
                 false
             });
@@ -449,28 +450,26 @@ fn main() {
     };
 
     // Only this process owns clip now, so leftovers from an interrupted update are stale.
+    // Deleting them touches the disk (and may wait on an image lock): do it off the startup path.
     if let Ok(current_exe) = std::env::current_exe() {
-        update::cleanup_old_exe(&current_exe);
-        if launched_updated {
-            // The previous copy sleeps ~150 ms before shutting down, so retry removing its
-            // renamed `clip.exe.old` once it releases the image lock.
-            std::thread::spawn(move || {
+        std::thread::spawn(move || {
+            update::cleanup_old_exe(&current_exe);
+            if launched_updated {
+                // The previous copy sleeps ~150 ms before shutting down, so retry removing its
+                // renamed `clip.exe.old` once it releases the image lock.
                 for _ in 0..10 {
                     if update::cleanup_backup_exe(&current_exe) {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(250));
                 }
-            });
-        }
+            }
+        });
     }
 
     // No `data\config.json` next to the executable yet: nothing is recorded until the installer
     // writes one, so the shell opens straight onto its empty state.
     let needs_setup = !config::exists();
-    if !needs_setup {
-        autostart::repair();
-    }
     let cfg = config::load();
     let background = std::env::args().any(|a| a == "--background");
 
@@ -485,11 +484,9 @@ fn main() {
         error: None,
         game: None,
         encoder: None,
-        clips_count: if needs_setup {
-            0
-        } else {
-            count_clips(&cfg.output_dir)
-        },
+        // Counted after the first frame: the gallery scan (or the tray-only count thread)
+        // refreshes this cached value without walking the folder before the window exists.
+        clips_count: 0,
         autostart: autostart::enabled(),
         thumbs: ThumbStore::default(),
         shares: ShareStore::load(app_dir().join("shares.json")),
@@ -524,17 +521,11 @@ fn main() {
                 let _ = tx.unbounded_send(UiEvent::Tray(action));
             }
         };
-        let tray = match TrayUi::new(&run_cfg, !needs_setup, needs_setup, tray_notify) {
-            Ok(tray) => Some(tray),
-            Err(e) => {
-                log(&format!("tray icon error: {e}"));
-                None
-            }
-        };
 
         let ui = Rc::new(RefCell::new(Ui {
             core: run_core.clone(),
-            tray,
+            // Built after the window so its icon/menu setup never delays the first frame.
+            tray: None,
             window: None,
             geo: Rc::new(RefCell::new(geo)),
         }));
@@ -573,25 +564,73 @@ fn main() {
 
         // A tray-only launch builds no window at all, so nothing is painted until the tray or a
         // second instance asks for it.
-        if needs_setup || !background {
-            let _ = ui.borrow_mut().open_window(cx);
+        let window_opened = if needs_setup || !background {
+            ui.borrow_mut().open_window(cx)
+        } else {
+            false
+        };
+
+        // Tray after the window: creating the icon, menu and hidden window is Win32 work that
+        // used to sit in front of the first paint.
+        let tray = match TrayUi::new(&run_cfg, !needs_setup, needs_setup, tray_notify) {
+            Ok(tray) => Some(tray),
+            Err(e) => {
+                log(&format!("tray icon error: {e}"));
+                None
+            }
+        };
+        ui.borrow_mut().tray = tray;
+
+        // No window means no gallery scan to refresh the cached count the tray renders from.
+        if !window_opened && !needs_setup {
+            let count_core = run_core.clone();
+            std::thread::spawn(move || {
+                count_core.refresh_clips_count();
+                count_core.emit_state();
+            });
         }
 
         run_core.spawn_event_thread(ev_rx);
-        if !needs_setup {
-            let tid = run_core.spawn_hotkey_thread();
+
+        // Hotkeys, the recorder and maintenance cost real milliseconds that belong after the
+        // window is on screen: run them once the first frame has painted (at once when a
+        // tray-only launch has no frame to wait for).
+        let start_core = run_core.clone();
+        let start_cfg = run_cfg.clone();
+        let start_after_first_frame = move || {
+            if needs_setup {
+                return;
+            }
+            let exiting = start_core.0.lock().unwrap().exiting.clone();
+            if exiting.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            autostart::repair();
+            let tid = start_core.spawn_hotkey_thread();
             {
-                let mut st = run_core.0.lock().unwrap();
+                let mut st = start_core.0.lock().unwrap();
                 st.hotkey_tid = tid;
             }
-            if run_cfg.enabled {
-                let notify_tx = run_core.0.lock().unwrap().ev_tx.clone();
-                let rec = Recorder::start(run_cfg.clone(), make_notify(notify_tx));
-                run_core.0.lock().unwrap().rec = Some(rec);
+            if start_cfg.enabled {
+                let notify_tx = start_core.0.lock().unwrap().ev_tx.clone();
+                let rec = Recorder::start(start_cfg.clone(), make_notify(notify_tx));
+                start_core.0.lock().unwrap().rec = Some(rec);
             }
             std::thread::spawn(prune_thumb_cache);
             // First check ~15 s after launch, then every 6 hours until shutdown.
-            run_core.spawn_update_checker();
+            start_core.spawn_update_checker();
+        };
+        let window = ui.borrow().window;
+        match window {
+            Some(handle) => {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.on_next_frame(move |_, _| start_after_first_frame());
+                    // Guarantee the frame that runs the callback, even if nothing else asks
+                    // for one (the window has already drawn its first frame here).
+                    cx.notify();
+                });
+            }
+            None => start_after_first_frame(),
         }
         log("clip (GPUI) started");
     });
