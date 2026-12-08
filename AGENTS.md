@@ -12,8 +12,8 @@ This file defines the UI/UX and visual design principles for `clip` across its G
 - **Monochrome dark-neutral system**: Keep the desktop app calm, utilitarian, and distraction-free. Do not introduce saturated brand accents into settings or gallery chrome.
 - **Core tokens** (`gpui/src/theme.rs`):
   - Canvas / window background: `0x09090B` (`BG`)
-  - Cards, bars, modals, toasts, context menus: `0x131417` (`SURFACE`), page wells `0x060608` (`SURFACE_DEEP`)
-  - Interactive controls (buttons, keycaps, segmented options, selects): `0x1B1D22` (`CONTROL`), hover `0x252830` (`CONTROL_HOVER`), slider rail `0x22242A` (`RAIL_BG`)
+  - Cards, bars, modals, context menus: `0x131417` (`SURFACE`), page wells `0x060608` (`SURFACE_DEEP`)
+  - Interactive controls (buttons, keycaps, segmented options, selects): `0x1B1D22` (`CONTROL`), hover `0x252830` (`CONTROL_HOVER`)
   - Primary text & active accent: `0xF4F4F6` (`TEXT`, `ACCENT`). Active/selected surfaces invert text to `BG`; `SELECTION` (`0xE4E4E733`) is the input selection wash.
   - Secondary / muted text: `0x8B8E96` (`MUTED`)
   - Danger / error / high-usage threshold: `0xEF4444` (`DANGER`), translucent hover `0xEF444424` (`DANGER_HOVER`)
@@ -35,8 +35,7 @@ This file defines the UI/UX and visual design principles for `clip` across its G
 
 - **Font stack**: Self-hosted `'Google Sans'` variable WOFF2 (`assets/fonts/GoogleSans-Variable-latin.woff2`), registered at startup by `theme::register_fonts`, falling back to `FALLBACK_FONT_FAMILY` (`'Segoe UI'`). Always read the family from `theme::font_family()`; never fetch fonts from external sources.
 - **Type scale** (`gpui/src/theme.rs`):
-  - `FS_HEAD: 17.0` — modal titles
-  - `FS_TITLE: 15.0` — empty-state headings, keycaps
+  - `FS_TITLE: 15.0` — empty-state headings, modal titles, keycaps
   - `FS_MD: 13.5` — primary labels, body text, buttons, inputs
   - `FS_SM: 12.0` — hints, captions, clip metadata, status bar, toolbar
   - `FS_CAP: 11.0` — clip duration badges
@@ -83,12 +82,39 @@ This file defines the UI/UX and visual design principles for `clip` across its G
   - Any animation must honor `clip::ui_kit::theme::reduced_motion()` (`SPI_GETCLIENTAREAANIMATION`) and shorten to no transition when it is disabled.
   - HTML/CSS prototypes and the web view must honor `@media (prefers-reduced-motion: reduce)`.
 - **Keyboard & accessibility**:
-  - Preserve keyboard access to tabs, dialogs, toasts and hotkey capture: `Tab`/arrow navigation within a group, `Esc` dismissal for modals, context menus, and hotkey capture.
-  - Announce transient status (toasts, recorded/uploaded state) in the status bar or toast host rather than relying on color alone.
+  - Preserve keyboard access to tabs, dialogs and hotkey capture: `Tab`/arrow navigation within a group, `Esc` dismissal for modals, context menus, and hotkey capture.
+  - Announce transient status (recorded/uploaded state) in the status bar rather than relying on color alone.
 - **Strict self-containment & secret hygiene**:
   - The desktop UI ships no remote scripts, styles, or fonts; everything it renders is local and compiled in.
   - Never surface secrets (such as `share_key`) in the UI (`FrontendConfig` only exposes `has_share_key: bool`).
 
-## 6. Post-Change Workflow
+## 6. Agent Workflow & Gotchas
 
-- **After finishing changes, close the app, rebuild, and reopen**: Stop any running `clip.exe`, run `cargo build --release --workspace`, copy `target/release/clip.exe` to `../clip.exe`, and reopen `../clip.exe`.
+### Process & Binary
+- `cargo build --release -p clip-gpui` outputs `target/release/clip.exe` (**not** `clip-gpui.exe`).
+- The user may run either `../clip-gpui.exe` or `../clip.exe`.
+- **Always stop both processes** before building or launching (a stale process blocks single-instance startup and locks the binary):
+  ```powershell
+  Stop-Process -Name clip, clip-gpui -Force -ErrorAction SilentlyContinue
+  ```
+- Then copy `target/release/clip.exe` to **both** `../clip-gpui.exe` and `../clip.exe`.
+
+### Live Screenshots (Locked Desktop / Mobile)
+- `CopyFromScreen` fails with `The handle is invalid` when the desktop is locked.
+- `Process.MainWindowHandle` returns the hidden tray window (`0x0`), not the visible app window.
+- Instead, enumerate visible top-level windows for the PID via `EnumWindows` + `IsWindowVisible` + `GetWindowThreadProcessId` (keep width > 200), then capture with `PrintWindow(hwnd, hdc, 2)` (`PW_RENDERFULLCONTENT`).
+
+### Local Data & Clips
+- Config lives at `../data/config.json` (not `%APPDATA%`).
+- App clips live in `../clips/clip_*.mp4`.
+- Avoid `C:\Users\<user>\Videos`: it contains HEVC clips that fail without an HEVC decoder.
+
+### Cloudflare Worker (`worker/`)
+- Upload endpoint is `PUT /upload/{slug}.mp4` (not `PUT /{slug}.mp4`).
+- Cloudflare Cache API ignores `Vary: User-Agent`.
+- Discordbot `GET /{slug}` redirects `302` to `/{slug}.mp4` for a bare title-less video player.
+- Test with `node --test src/index.test.mjs`; deploy with `npx wrangler deploy`.
+
+### Tests & Parallel Agents
+- Do **not** run `cargo build` / `cargo test` concurrently across parallel agents.
+- `src/record/recorder.rs` already defines `#[global_allocator]` under `#[cfg(test)]`; never define a second `#[global_allocator]` in other test modules.
