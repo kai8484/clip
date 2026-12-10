@@ -15,14 +15,14 @@ use windows::core::{Interface, GUID, HSTRING, PROPVARIANT};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Multithread, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11CreateDevice, ID3D11Device, ID3D11Multithread, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMF2DBuffer2, IMFDXGIDeviceManager, IMFMediaBuffer, IMFSample,
     IMFSourceReader, MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType,
-    MFCreateSourceReaderFromURL, MF2DBuffer_LockFlags_Read, MFMediaType_Video, MFVideoFormat_H264,
-    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_RGB32, MF_LOW_LATENCY,
+    MFCreateSourceReaderFromURL, MF2DBuffer_LockFlags_Read, MFMediaType_Video, MFVideoFormat_NV12,
+    MFVideoFormat_RGB32, MF_LOW_LATENCY,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION,
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READER_D3D_MANAGER,
@@ -202,19 +202,6 @@ pub(crate) struct Probe {
     pub(crate) duration: i64,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    subtype: GUID,
-}
-
-impl Probe {
-    fn codec(&self) -> &'static str {
-        if self.subtype == MFVideoFormat_H264 {
-            "H.264"
-        } else if self.subtype == MFVideoFormat_HEVC {
-            "HEVC"
-        } else {
-            "other"
-        }
-    }
 }
 
 pub(crate) fn unpack(v: u64) -> (u32, u32) {
@@ -273,7 +260,11 @@ pub(crate) unsafe fn reader(
 
 /// A device manager that is safe to move between threads: the D3D11 device behind it has
 /// `ID3D11Multithread::SetMultithreadProtected` set, so decoders on any thread can share it.
-struct SharedMgr(IMFDXGIDeviceManager);
+struct SharedMgr {
+    mgr: IMFDXGIDeviceManager,
+    /// The device behind `mgr`, kept so callers can copy decoded textures into a staging texture.
+    device: ID3D11Device,
+}
 unsafe impl Send for SharedMgr {}
 
 /// One D3D11 device for every clip decode: creating one per clip costs ~10 ms and keeps a device
@@ -286,13 +277,22 @@ fn d3d_slot() -> &'static Mutex<Option<SharedMgr>> {
 
 /// Shared GPU device manager, created on first use.
 pub(crate) fn d3d_manager() -> Result<IMFDXGIDeviceManager> {
+    with_d3d(|shared| shared.mgr.clone())
+}
+
+/// The D3D11 device behind `d3d_manager`, for callers that read decoded textures back themselves.
+pub(crate) fn d3d_device() -> Result<ID3D11Device> {
+    with_d3d(|shared| shared.device.clone())
+}
+
+/// Runs `f` on the shared device and manager, creating them on first use.
+fn with_d3d<T>(f: impl FnOnce(&SharedMgr) -> T) -> Result<T> {
     let mut slot = d3d_slot().lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(m) = slot.as_ref() {
-        return Ok(m.0.clone());
+    if slot.is_none() {
+        let (mgr, device) = unsafe { create_d3d_manager() }?;
+        *slot = Some(SharedMgr { mgr, device });
     }
-    let mgr = unsafe { create_d3d_manager() }?;
-    *slot = Some(SharedMgr(mgr.clone()));
-    Ok(mgr)
+    Ok(f(slot.as_ref().expect("slot filled just above")))
 }
 
 /// Drops the cached device after a failed decode so a reset device or a driver restart recovers
@@ -311,7 +311,7 @@ pub fn release_d3d_manager() {
 }
 
 /// GPU device for Media Foundation: decode and scale without going through the CPU.
-unsafe fn create_d3d_manager() -> Result<IMFDXGIDeviceManager> {
+unsafe fn create_d3d_manager() -> Result<(IMFDXGIDeviceManager, ID3D11Device)> {
     let mut device = None;
     unsafe {
         D3D11CreateDevice(
@@ -334,7 +334,7 @@ unsafe fn create_d3d_manager() -> Result<IMFDXGIDeviceManager> {
     unsafe { MFCreateDXGIDeviceManager(&raw mut token, &raw mut mgr) }?;
     let mgr = mgr.ok_or_else(|| anyhow!("no DXGI device manager"))?;
     unsafe { mgr.ResetDevice(&device, token) }?;
-    Ok(mgr)
+    Ok((mgr, device))
 }
 
 pub(crate) unsafe fn seek(r: &IMFSourceReader, t: i64) -> Result<()> {
@@ -355,8 +355,7 @@ pub(crate) fn probe(path: &Path) -> Result<(Probe, IMFSourceReader)> {
         .map_err(|_| anyhow!("the file has no video"))?;
     let size = unsafe { vt.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(0);
     let (width, height) = unpack(size);
-    let subtype = unsafe { vt.GetGUID(&MF_MT_SUBTYPE) }.unwrap_or_default();
-    Ok((Probe { duration, width, height, subtype }, r))
+    Ok((Probe { duration, width, height }, r))
 }
 
 /// Basic metadata and decoded cover thumbnail for the clips gallery.
@@ -364,11 +363,10 @@ pub struct ClipMedia {
     pub duration_ms: u64,
     pub width: u32,
     pub height: u32,
-    pub codec: &'static str,
     pub cover_rgb: Option<Cover>,
 }
 
-/// Reads duration, dimensions, codec, and extracts an RGB8 cover thumbnail up to `max_w` px wide.
+/// Reads duration, dimensions, and extracts an RGB8 cover thumbnail up to `max_w` px wide.
 ///
 /// # Errors
 /// Fails when the file cannot be opened or no decoder understands it.
@@ -379,7 +377,6 @@ pub fn probe_and_cover(p: &Path, max_w: u32) -> Result<ClipMedia, String> {
         duration_ms: (pr.duration.max(0) / 10_000) as u64,
         width: pr.width,
         height: pr.height,
-        codec: pr.codec(),
         cover_rgb: decode_cover(p, &pr, max_w, r),
     })
 }

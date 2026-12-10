@@ -552,7 +552,7 @@ impl TrimmerView {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let meta = match probe_timeline(&path, 0) {
+                let meta = match probe_timeline(&path) {
                     Ok(meta) => meta,
                     Err(e) => {
                         let _ = tx.unbounded_send(PreviewUpdate::Failed(e.into()));

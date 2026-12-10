@@ -37,8 +37,9 @@ use clip::ui_kit::window::find_current_process_window;
 use crate::clips_view::{ClipsEvent, ClipsSync, ClipsView};
 use crate::cloudflare_view::{CloudflareEvent, CloudflareView, R2Action};
 use crate::modals::{
-    ConfirmEvent, ConfirmModal, ConfirmSpec, InstallEvent, InstallModal, RenameEvent, RenameModal,
+    ConfirmEvent, ConfirmModal, ConfirmSpec, RenameEvent, RenameModal,
 };
+use crate::player_view::{PlayerEvent, PlayerView};
 use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::theme::{
     self, BG, BORDER, CLOSE_HOVER, CONTROL_HOVER, DANGER, FS_MD, FS_SM, LIVE, MUTED, RADIUS,
@@ -89,8 +90,7 @@ struct Dialog {
 /// Which dialog is up. A confirm always carries the action it runs, so a confirm can never be
 /// accepted without one, or run an action belonging to a dialog that already closed.
 enum DialogBody {
-    Install(Entity<InstallModal>),
-    Rename(Entity<RenameModal>),
+    Rename { modal: Entity<RenameModal>, path: String },
     Confirm { modal: Entity<ConfirmModal>, action: ConfirmAction },
 }
 
@@ -107,13 +107,21 @@ enum Pending {
     RenameClip(String),
     DeleteClips(Vec<String>),
     OpenTrimmer(ClipEntry),
+    OpenPlayer(ClipEntry),
     Confirm(ConfirmSpec, ConfirmAction),
     CloseTrimmer,
+    ClosePlayer,
 }
 
 /// The trimmer page, with the subscription that keeps its events flowing.
 struct Trimmer {
     view: Entity<TrimmerView>,
+    _subscription: Subscription,
+}
+
+/// The playback overlay, with the subscription that keeps its events flowing.
+struct Player {
+    view: Entity<PlayerView>,
     _subscription: Subscription,
 }
 
@@ -158,6 +166,7 @@ pub struct ShellView {
     cloudflare_view: Entity<CloudflareView>,
     _cloudflare_subscription: Subscription,
     trimmer: Option<Trimmer>,
+    player: Option<Player>,
     /// Gallery cache, refreshed asynchronously on `clips-changed`.
     clips: Vec<ClipEntry>,
     scan: Scan,
@@ -207,6 +216,7 @@ impl ShellView {
             cloudflare_view,
             _cloudflare_subscription: cloudflare_subscription,
             trimmer: None,
+            player: None,
             clips: Vec::new(),
             scan: Scan::Deferred,
             clips_scan_gen: 0,
@@ -233,7 +243,7 @@ impl ShellView {
     }
 
     fn installing(&self) -> bool {
-        matches!(self.dialog.as_ref().map(|d| &d.body), Some(DialogBody::Install(_)))
+        false
     }
 
     fn apply_state_inner(&mut self, state: RecorderState, cx: &mut Context<Self>) {
@@ -286,6 +296,7 @@ impl ShellView {
         self.settings_view.update(cx, SettingsView::cancel_capture);
         if tab != Tab::Clips {
             self.close_trimmer(cx);
+            self.close_player(cx);
         }
         cx.notify();
     }
@@ -301,6 +312,9 @@ impl ShellView {
         self.active = false;
         if let Some(trimmer) = &self.trimmer {
             trimmer.view.update(cx, TrimmerView::suspend);
+        }
+        if let Some(player) = &self.player {
+            player.view.update(cx, PlayerView::suspend);
         }
         self.clips_view
             .update(cx, |view, cx| view.set_active(false, window, cx));
@@ -373,6 +387,11 @@ impl ShellView {
                 // Serve whatever arrived while this scan ran with one more scan.
                 let owed = this.scan == Scan::Stale;
                 this.scan = Scan::Idle;
+                // A deleted clip must not keep its player open on a missing file. While another
+                // scan is owed the list may predate a rename, so let that scan decide instead.
+                if !owed {
+                    this.close_player_if_missing(cx);
+                }
                 if owed {
                     this.refresh_clips_async(cx);
                 }
@@ -397,6 +416,9 @@ impl ShellView {
             ClipsEvent::OpenTrimmer(clip) => {
                 self.pending = Some(Pending::OpenTrimmer(clip.clone()));
             }
+            ClipsEvent::OpenPlayer(clip) => {
+                self.pending = Some(Pending::OpenPlayer(clip.clone()));
+            }
         }
         cx.notify();
     }
@@ -418,6 +440,26 @@ impl ShellView {
                 self.pending = Some(Pending::Confirm(spec.clone(), ConfirmAction::Cloud(action.clone())));
             }
             CloudflareEvent::ClipsChanged => self.apply_clips_changed(cx),
+        }
+        cx.notify();
+    }
+
+    /// Player requested an action that belongs to the shell: trimming swaps the overlay for the
+    /// trimmer, rename and delete go through their modals.
+    fn on_player_event(&mut self, event: &PlayerEvent, cx: &mut Context<Self>) {
+        match event {
+            PlayerEvent::Close => self.pending = Some(Pending::ClosePlayer),
+            PlayerEvent::Trim(clip) => {
+                let clip = clip.clone();
+                self.close_player(cx);
+                self.open_trimmer(&clip, cx);
+            }
+            PlayerEvent::Rename(path) => self.pending = Some(Pending::RenameClip(path.clone())),
+            PlayerEvent::Delete(path) => {
+                // Release the file before the confirmation so the delete (or recycle) can win.
+                self.close_player(cx);
+                self.pending = Some(Pending::DeleteClips(vec![path.clone()]));
+            }
         }
         cx.notify();
     }
@@ -448,8 +490,10 @@ impl ShellView {
                 self.confirm_delete_selected(window, cx);
             }
             Some(Pending::OpenTrimmer(clip)) => self.open_trimmer(&clip, cx),
+            Some(Pending::OpenPlayer(clip)) => self.open_player(&clip, cx),
             Some(Pending::Confirm(spec, action)) => self.open_confirm_modal(spec, action, window, cx),
             Some(Pending::CloseTrimmer) => self.close_trimmer(cx),
+            Some(Pending::ClosePlayer) => self.close_player(cx),
             None => {}
         }
     }
@@ -479,6 +523,44 @@ impl ShellView {
         cx.notify();
     }
 
+    // ---- playback overlay ----------------------------------------------------------------
+
+    fn open_player(&mut self, clip: &ClipEntry, cx: &mut Context<Self>) {
+        self.close_player(cx);
+        let core = self.core.clone();
+        let clip = clip.clone();
+        let share_configured = self.share_configured();
+        let view = cx.new(|cx| PlayerView::new(core, clip, share_configured, cx));
+        let subscription = cx.subscribe(&view, |this, _, event: &PlayerEvent, cx| {
+            this.on_player_event(event, cx);
+        });
+        self.player = Some(Player { view, _subscription: subscription });
+        cx.notify();
+    }
+
+    /// Drops the playback overlay, stopping its player thread and freeing the displayed frame.
+    fn close_player(&mut self, cx: &mut Context<Self>) {
+        let Some(player) = self.player.take() else {
+            return;
+        };
+        let images = player.view.update(cx, |view, _| view.shutdown());
+        for image in images {
+            cx.drop_image(image, None);
+        }
+        cx.notify();
+    }
+
+    /// The player's clip left the folder (deleted, moved or renamed elsewhere): close it.
+    fn close_player_if_missing(&mut self, cx: &mut Context<Self>) {
+        let missing = self.player.as_ref().is_some_and(|player| {
+            let view = player.view.read(cx);
+            view.has_file() && !self.clips.iter().any(|clip| clip.path == view.clip_path())
+        });
+        if missing {
+            self.close_player(cx);
+        }
+    }
+
     // ---- snapshots into child views ------------------------------------------------------
 
     /// Hands the gallery the snapshot it renders from, only when state actually changed.
@@ -493,6 +575,15 @@ impl ShellView {
         self.clips_view.update(cx, |view, _| {
             view.sync(ClipsSync { clips, selected, select_mode, share_configured, hotkey_label });
         });
+        // An upload started elsewhere moves the open player's button too, not just the card's.
+        if let Some(player) = self.player.as_ref() {
+            let path = player.view.read(cx).clip_path().to_string();
+            if let Some(clip) = self.clips.iter().find(|clip| clip.path == path) {
+                player
+                    .view
+                    .update(cx, |view, cx| view.sync_share(clip, share_configured, cx));
+            }
+        }
     }
 
     /// Pushes the shell's snapshot into non-gallery pages only when state actually changed.
@@ -562,6 +653,16 @@ impl ShellView {
         trimmer.view.update(cx, |view, cx| view.on_key(event, cx))
     }
 
+    fn on_player_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        if self.dialog_open() {
+            return false;
+        }
+        let Some(player) = &self.player else {
+            return false;
+        };
+        player.view.update(cx, |view, cx| view.on_key(event, cx))
+    }
+
     pub fn apply_update_status(&mut self, status: UpdateStatus, cx: &mut Context<Self>) {
         self.update = status;
         self.pages_gen += 1;
@@ -581,22 +682,13 @@ impl ShellView {
         cx.notify();
     }
 
-    /// Shows the first-run wizard; `main.rs` calls this right after the window exists.
-    pub fn open_install_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_open() {
-            return;
-        }
-        let core = self.core.clone();
-        let modal = cx.new(|cx| InstallModal::new(&core, cx));
-        let sub = cx.subscribe(&modal, |this, _, ev: &InstallEvent, cx| {
-            this.on_install_event(ev, cx);
-        });
-        self.mount_dialog(DialogBody::Install(modal), sub, window, cx);
-    }
-
     pub fn open_rename_modal(&mut self, clip: &ClipEntry, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog_open() {
             return;
+        }
+        // The player keeps the clip file open; release it so the rename on disk can succeed.
+        if let Some(player) = &self.player {
+            player.view.update(cx, |view, _| view.release_file());
         }
         let core = self.core.clone();
         let clip = clip.clone();
@@ -604,7 +696,12 @@ impl ShellView {
         let sub = cx.subscribe(&modal, |this, _, ev: &RenameEvent, cx| {
             this.on_rename_event(ev, cx);
         });
-        self.mount_dialog(DialogBody::Rename(modal), sub, window, cx);
+        self.mount_dialog(
+            DialogBody::Rename { modal, path: clip.path.clone() },
+            sub,
+            window,
+            cx,
+        );
     }
 
     fn open_confirm_modal(
@@ -643,30 +740,34 @@ impl ShellView {
         }
     }
 
-    fn on_install_event(&mut self, event: &InstallEvent, cx: &mut Context<Self>) {
-        match event {
-            InstallEvent::Exit => {
-                self.core.begin_exit();
-                self.core.shutdown_core();
-            }
-            InstallEvent::Installed { handoff } => {
-                self.dialog = None;
-                if let Some((exe, dir)) = handoff {
-                    self.handoff_to(exe, dir, "--installed", "clip was installed, but launching it failed");
-                } else {
-                    self.state = self.core.state_snapshot();
-                    self.pages_gen += 1;
-                    self.refresh_clips_async(cx);
-                }
-                cx.notify();
-            }
-        }
-    }
-
     fn on_rename_event(&mut self, event: &RenameEvent, cx: &mut Context<Self>) {
         match event {
-            RenameEvent::Cancelled => self.close_dialog(cx),
-            RenameEvent::Saved(_) => {
+            RenameEvent::Cancelled => {
+                if let Some(player) = &self.player {
+                    player.view.update(cx, |view, cx| view.resume(cx));
+                }
+                self.close_dialog(cx);
+            }
+            RenameEvent::Saved(entry) => {
+                // A player showing this clip follows the rename to the new path instead of
+                // closing when the folder scan no longer finds the old one.
+                let renamed = match self.dialog.as_ref().map(|d| &d.body) {
+                    Some(DialogBody::Rename { path, .. }) => Some(path.clone()),
+                    _ => None,
+                };
+                if let Some(old_path) = renamed {
+                    if let Some(player) = self.player.as_ref() {
+                        if player.view.read(cx).clip_path() == old_path {
+                            let images = player
+                                .view
+                                .update(cx, |view, cx| view.set_clip((**entry).clone(), cx));
+                            for image in images {
+                                cx.drop_image(image, None);
+                            }
+                            player.view.update(cx, |view, cx| view.resume(cx));
+                        }
+                    }
+                }
                 self.close_dialog(cx);
                 self.refresh_clips_async(cx);
             }
@@ -715,8 +816,9 @@ impl ShellView {
             return;
         };
         let handle = match &dialog.body {
-            DialogBody::Install(modal) => modal.read(cx).field().read(cx).focus_handle().clone(),
-            DialogBody::Rename(modal) => modal.read(cx).field().read(cx).focus_handle().clone(),
+            DialogBody::Rename { modal, .. } => {
+                modal.read(cx).field().read(cx).focus_handle().clone()
+            }
             DialogBody::Confirm { modal, .. } => modal.read(cx).focus_handle().clone(),
         };
         window.focus(&handle);
@@ -724,8 +826,7 @@ impl ShellView {
 
     fn dialog_element(&self) -> Option<AnyElement> {
         match &self.dialog.as_ref()?.body {
-            DialogBody::Install(modal) => Some(modal.clone().into_any_element()),
-            DialogBody::Rename(modal) => Some(modal.clone().into_any_element()),
+            DialogBody::Rename { modal, .. } => Some(modal.clone().into_any_element()),
             DialogBody::Confirm { modal, .. } => Some(modal.clone().into_any_element()),
         }
     }
@@ -1220,6 +1321,12 @@ impl Render for ShellView {
             .font_family(theme::font_family())
             .text_color(rgb(TEXT))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.player.is_some() {
+                    if this.on_player_key(event, cx) {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 if this.trimmer.is_some() {
                     if this.on_trimmer_key(event, cx) {
                         cx.stop_propagation();
@@ -1233,6 +1340,13 @@ impl Render for ShellView {
                 el.child(self.clips_toolbar(cx))
             })
             .child(self.body())
+            .children(self.player.as_ref().map(|player| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(player.view.clone())
+                    .into_any_element()
+            }))
             .children(self.dialog_element())
     }
 }

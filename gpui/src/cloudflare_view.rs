@@ -744,8 +744,8 @@ impl CloudflareView {
                     .flex_1()
                     .min_w(px(0.0))
                     .gap_1()
-                    .child(text_line(name, FS_SM, TEXT))
-                    .child(text_line(friend_meta(friend), FS_CAP, MUTED)),
+                    .child(div().w_full().truncate().text_size(px(FS_SM)).text_color(rgb(TEXT)).child(name))
+                    .child(div().w_full().truncate().text_size(px(FS_CAP)).text_color(rgb(MUTED)).child(friend_meta(friend))),
             )
             .child(revoke)
             .into_any_element()

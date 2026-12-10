@@ -11,7 +11,7 @@ pub fn find_own_window(title: &str) -> Option<HWND> {
 /// Top-level window with `title` owned by this exact process.
 ///
 /// Unlike [`find_own_window`], which matches any `clip.exe`-named binary, this can never latch
-/// onto the window of a separate `clip.exe` while running as `clip-gpui.exe`.
+/// onto the window of a separate `clip.exe` instance.
 pub fn find_current_process_window(title: &str) -> Option<HWND> {
     let me = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
     find_window(title, Owner::Process(me))

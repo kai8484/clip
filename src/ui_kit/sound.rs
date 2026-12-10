@@ -26,17 +26,13 @@ pub fn play_saved(volume: u32) {
     if vol == 0 {
         return;
     }
-    if vol >= 100 {
-        play(SAVED_WAV);
-        return;
-    }
     let mut guard = SAVED_SCALED.lock().unwrap_or_else(|poison| poison.into_inner());
-    // Stop any async playback before replacing the in-memory buffer.
-    unsafe {
-        let _ = PlaySoundW(PCWSTR::null(), HMODULE::default(), SND_ASYNC);
-    }
     let needs_rebuild = guard.as_ref().is_none_or(|(cached_vol, _)| *cached_vol != vol);
     if needs_rebuild {
+        // Stop any async playback before replacing the in-memory buffer.
+        unsafe {
+            let _ = PlaySoundW(PCWSTR::null(), HMODULE::default(), SND_ASYNC);
+        }
         *guard = Some((vol, scale_wav(SAVED_WAV, vol as f32 / 100.0)));
     }
     if let Some((_, buf)) = guard.as_ref() {
@@ -50,34 +46,59 @@ fn scale_wav(src: &[u8], gain: f32) -> Vec<u8> {
         return out;
     }
     let mut bps = 16u16;
+    let mut channels = 1u16;
+    let mut sample_rate = 44_100u32;
     let mut pos = 12usize;
-    while pos + 8 <= out.len() {
+    let mut data: Option<(usize, usize, usize)> = None; // (size offset, payload start, payload end)
+    while pos + 8 <= src.len() {
         let id = &src[pos..pos + 4];
         let size = u32::from_le_bytes([src[pos + 4], src[pos + 5], src[pos + 6], src[pos + 7]]) as usize;
         let payload_start = pos + 8;
-        let payload_end = payload_start.saturating_add(size).min(out.len());
+        let payload_end = payload_start.saturating_add(size).min(src.len());
         if id == b"fmt " && payload_end >= payload_start + 16 {
+            channels = u16::from_le_bytes([src[payload_start + 2], src[payload_start + 3]]);
+            sample_rate = u32::from_le_bytes([
+                src[payload_start + 4],
+                src[payload_start + 5],
+                src[payload_start + 6],
+                src[payload_start + 7],
+            ]);
             bps = u16::from_le_bytes([src[payload_start + 14], src[payload_start + 15]]);
         } else if id == b"data" {
-            let data = &mut out[payload_start..payload_end];
-            if bps == 16 {
-                for s in data.as_chunks_mut::<2>().0 {
-                    let v = i16::from_le_bytes(*s) as f32 * gain;
-                    *s = (v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16).to_le_bytes();
-                }
-            } else if bps == 24 {
-                for s in data.as_chunks_mut::<3>().0 {
-                    let raw = (s[0] as i32) | ((s[1] as i32) << 8) | (((s[2] as i8) as i32) << 16);
-                    let scaled = (raw as f32 * gain).round().clamp(-8_388_608.0, 8_388_607.0) as i32;
-                    s[0] = (scaled & 0xFF) as u8;
-                    s[1] = ((scaled >> 8) & 0xFF) as u8;
-                    s[2] = ((scaled >> 16) & 0xFF) as u8;
-                }
-            }
+            data = Some((pos + 4, payload_start, payload_end));
             break;
         }
         pos = payload_start.saturating_add(size + (size & 1));
     }
+    let Some((size_off, payload_start, payload_end)) = data else {
+        return out;
+    };
+    // Leading silence: lets the async sink ramp up before audible samples arrive.
+    let pad_bytes = (sample_rate as usize / 50) * channels as usize * (bps as usize / 8);
+    out.splice(payload_start..payload_start, std::iter::repeat_n(0u8, pad_bytes));
+    let data_end = payload_end + pad_bytes;
+    let samples = &mut out[payload_start + pad_bytes..data_end];
+    if bps == 16 {
+        for s in samples.as_chunks_mut::<2>().0 {
+            let v = i16::from_le_bytes(*s) as f32 * gain;
+            *s = (v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16).to_le_bytes();
+        }
+    } else if bps == 24 {
+        for s in samples.as_chunks_mut::<3>().0 {
+            let raw = (s[0] as i32) | ((s[1] as i32) << 8) | (((s[2] as i8) as i32) << 16);
+            let scaled = (raw as f32 * gain).round().clamp(-8_388_608.0, 8_388_607.0) as i32;
+            s[0] = (scaled & 0xFF) as u8;
+            s[1] = ((scaled >> 8) & 0xFF) as u8;
+            s[2] = ((scaled >> 16) & 0xFF) as u8;
+        }
+    }
+    let new_size = (payload_end - payload_start) + pad_bytes;
+    out[size_off..size_off + 4].copy_from_slice(&(new_size as u32).to_le_bytes());
+    if new_size & 1 == 1 {
+        out.insert(data_end, 0);
+    }
+    let riff_size = (out.len() - 8) as u32;
+    out[4..8].copy_from_slice(&riff_size.to_le_bytes());
     out
 }
 

@@ -1,29 +1,40 @@
-//! Clip trimmer: timeline probing (duration, size, fps, audio presence, waveform), filmstrip
-//! frames, a decoded video/audio reader for the in-app player, WASAPI playback output, and a
-//! frame-accurate H.264 + AAC export.
+//! Clip trimmer: timeline probing (duration, size, fps, audio presence), filmstrip frames, a
+//! decoded video/audio reader for the in-app player, WASAPI playback output, and a frame-accurate
+//! H.264 + AAC export.
 //!
-//! Everything decodes through `IMFSourceReader` (CPU RGB32 for previews, NV12 for export) and
+//! Everything decodes through `IMFSourceReader`: playback asks the shared D3D11 device for
+//! hardware decode and reads each frame back through one reusable staging texture (falling back to
+//! CPU RGB32 whenever the driver refuses), previews decode CPU RGB32, and export decodes NV12 and
 //! encodes through `IMFSinkWriter`, reusing the D3D11 device manager the clip library already
 //! keeps: hardware H.264 encoders only take part when Media Foundation is allowed to use them.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
 use windows::Win32::Media::MediaFoundation::{
-    eAVEncH264VProfile_High, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFSinkWriter,
-    IMFSourceReader, MFCreateAttributes, MFCreateMediaType, MFCreateSinkWriterFromURL,
-    MFMediaType_Video, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoFormat_RGB32, MFVideoInterlace_Progressive, MF_E_TOPO_CODEC_NOT_FOUND,
-    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER,
+    eAVEncH264VProfile_High, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType,
+    IMFSample, IMFSinkWriter, IMFSourceReader, MFCreateAttributes, MFCreateMediaType,
+    MFCreateSinkWriterFromURL, MFMediaType_Video, MFTranscodeContainerType_MPEG4,
+    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
+    MF_E_TOPO_CODEC_NOT_FOUND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SA_D3D11_AWARE, MF_SA_D3D11_BINDFLAGS, MF_SINK_WRITER_D3D_MANAGER,
     MF_SINK_WRITER_DISABLE_THROTTLING, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_TRANSCODE_CONTAINERTYPE,
@@ -48,8 +59,6 @@ const MAX_DIM: u32 = 16_384;
 pub const MIN_TRIM_MS: u64 = 200;
 /// Playback is decoded at most this wide: the player window never needs more.
 pub const PLAYER_MAX_WIDTH: u32 = 1280;
-/// A decode of the whole waveform is bounded to this much of the clip.
-const WAVEFORM_MAX_MS: u64 = 30 * 60 * 1000;
 
 fn ms_of(ticks: i64) -> u64 {
     (ticks.max(0) / TICKS) as u64
@@ -81,15 +90,13 @@ pub struct TimelineMeta {
     pub height: u32,
     pub fps: f32,
     pub has_audio: bool,
-    /// Peak magnitude per bucket, normalized to `0.0..=1.0`; empty when the clip has no audio.
-    pub waveform: Vec<f32>,
 }
 
-/// Duration, dimensions, frame rate, audio presence and a normalized waveform.
+/// Duration, dimensions, frame rate and audio presence.
 ///
 /// # Errors
 /// Fails when the file cannot be opened or no decoder understands it.
-pub fn probe_timeline(path: &Path, waveform_buckets: usize) -> Result<TimelineMeta, String> {
+pub fn probe_timeline(path: &Path) -> Result<TimelineMeta, String> {
     let _mf = Mf::init();
     let (pr, r) = library::probe(path).map_err(|e| e.to_string())?;
     let duration_ms = ms_of(pr.duration);
@@ -100,7 +107,6 @@ pub fn probe_timeline(path: &Path, waveform_buckets: usize) -> Result<TimelineMe
         height: pr.height,
         fps: video_fps(&r),
         has_audio,
-        waveform: waveform(&r, path, duration_ms, has_audio, waveform_buckets),
     })
 }
 
@@ -121,60 +127,6 @@ fn fps_of(rate: u64) -> f32 {
     } else {
         30.0
     }
-}
-
-/// Peak magnitude per bucket; silence buckets when a clip has no audio or its decode fails.
-fn waveform(
-    r: &IMFSourceReader,
-    path: &Path,
-    duration_ms: u64,
-    has_audio: bool,
-    buckets: usize,
-) -> Vec<f32> {
-    if !has_audio {
-        return Vec::new();
-    }
-    unsafe { decode_waveform(r, duration_ms, buckets) }.unwrap_or_else(|e| {
-        log(&format!("waveform decode failed for {}: {e}", path.display()));
-        vec![0.0; buckets]
-    })
-}
-
-/// Normalized peak magnitude (`0.0..=1.0`) per waveform bucket straight from the decoded PCM.
-///
-/// # Errors
-/// Fails when the audio decoder cannot be switched to 48 kHz stereo PCM or stops with an error.
-unsafe fn decode_waveform(
-    r: &IMFSourceReader,
-    duration_ms: u64,
-    buckets: usize,
-) -> Result<Vec<f32>, String> {
-    if duration_ms == 0 || buckets == 0 {
-        return Ok(vec![0.0; buckets]);
-    }
-    let pcm_type = unsafe { mf::pcm_type() }.map_err(|e| e.to_string())?;
-    unsafe { r.SetStreamSelection(ANY, false) }.map_err(err)?;
-    unsafe { r.SetStreamSelection(AUDIO, true) }.map_err(err)?;
-    unsafe { r.SetCurrentMediaType(AUDIO, None, &pcm_type) }.map_err(err)?;
-    let span = duration_ms.min(WAVEFORM_MAX_MS) + 1;
-    let last = buckets - 1;
-    let mut peaks = vec![0u16; buckets];
-    while let Some(chunk) = read_pcm(r)? {
-        let start_ms = (chunk.pts / TICKS).max(0) as u64;
-        for (i, frame) in chunk.samples.as_chunks::<2>().0.iter().enumerate() {
-            let ms = start_ms + (i as u64 * 1000) / RATE as u64;
-            let slot = ((ms * buckets as u64) / span) as usize;
-            let amp = frame[0].unsigned_abs().max(frame[1].unsigned_abs());
-            let cell = &mut peaks[slot.min(last)];
-            *cell = (*cell).max(amp);
-        }
-    }
-    let loudest = peaks.iter().copied().max().unwrap_or(0);
-    if loudest == 0 {
-        return Ok(vec![0.0; buckets]);
-    }
-    let inv = 1.0 / loudest as f32;
-    Ok(peaks.into_iter().map(|v| (v as f32 * inv).clamp(0.0, 1.0)).collect())
 }
 
 // --- Time index --------------------------------------------------------------------------
@@ -207,11 +159,6 @@ impl<T> Timeline<T> {
     #[must_use]
     pub fn len(&self) -> usize {
         self.items.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
     }
 
     #[must_use]
@@ -253,43 +200,9 @@ impl<T> Timeline<T> {
         Some(i)
     }
 
-    /// Nearest entry to `ms`; `None` when there is nothing cached yet.
-    #[must_use]
-    pub fn lookup(&self, ms: u64) -> Option<T>
-    where
-        T: Clone,
-    {
-        self.nearest_index(ms).and_then(|i| self.get(i)).cloned()
-    }
-
     #[must_use]
     pub fn into_items(self) -> Vec<T> {
         self.items
-    }
-}
-
-/// The scrub cache a decoded preview pass fills: frames indexed by presentation time.
-pub type ScrubFrameCache = Timeline<Arc<DecodedFrame>>;
-
-impl Timeline<Arc<DecodedFrame>> {
-    /// Indexes already-decoded frames by their presentation time.
-    #[must_use]
-    pub fn from_frames(duration_ms: u64, mut frames: Vec<DecodedFrame>) -> Self {
-        frames.sort_by_key(|f| f.pts_ms);
-        frames.dedup_by_key(|f| f.pts_ms);
-        let mut timeline = Self::new(duration_ms);
-        for frame in frames {
-            timeline.push(frame.pts_ms, Arc::new(frame));
-        }
-        timeline
-    }
-
-    /// Decodes a bounded set of evenly spaced preview frames in one background pass.
-    ///
-    /// # Errors
-    /// Fails when the clip cannot be decoded.
-    pub fn build(path: &Path, max_frames: usize, max_width: u32) -> Result<Self, String> {
-        Ok(collect_previews(path, PreviewSpec::scrub(max_frames, max_width))?.scrub)
     }
 }
 
@@ -344,11 +257,26 @@ struct BgraReader {
     w: u32,
     h: u32,
     stride: i32,
+    /// Whether the decoder already writes opaque alpha, resolved on the first frame so no later
+    /// frame pays for a per-pixel alpha fix (`None` until then).
+    opaque: Option<bool>,
+    /// Set while the decoder hands back D3D11 textures; `None` means samples arrive in system
+    /// memory (a CPU decoder, or a driver that refused D3D11 output).
+    staging: Option<Staging>,
 }
 
 impl BgraReader {
     /// Switches an open reader to RGB32 output at `w`x`h`.
     fn new(r: IMFSourceReader, w: u32, h: u32) -> Result<Self, String> {
+        Self::with_output(r, w, h, false)
+    }
+
+    /// Switches an open hardware reader to RGB32 output at `w`x`h`, asking for D3D11 textures.
+    fn new_hw(r: IMFSourceReader, w: u32, h: u32) -> Result<Self, String> {
+        Self::with_output(r, w, h, true)
+    }
+
+    fn with_output(r: IMFSourceReader, w: u32, h: u32, d3d: bool) -> Result<Self, String> {
         if w == 0 || h == 0 {
             return Err("The file has no decodable video.".into());
         }
@@ -359,10 +287,27 @@ impl BgraReader {
             t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(err)?;
             t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).map_err(err)?;
             t.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h)).map_err(err)?;
+            if d3d {
+                // Ask the reader for D3D11 textures instead of system-memory samples, so each
+                // frame is one `CopyResource` into a reusable staging texture rather than a fresh
+                // readback buffer the decoder has to allocate.
+                t.SetUINT32(&MF_SA_D3D11_AWARE, 1).map_err(err)?;
+                t.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_SHADER_RESOURCE.0 as u32).map_err(err)?;
+            }
             r.SetCurrentMediaType(VIDEO, None, &t).map_err(err)?;
         }
-        let mut reader = Self { r, w, h, stride: w.saturating_mul(4).cast_signed() };
+        let mut reader = Self {
+            r,
+            w,
+            h,
+            stride: w.saturating_mul(4).cast_signed(),
+            opaque: None,
+            staging: None,
+        };
         reader.refresh()?;
+        if d3d && (reader.w, reader.h) == (w, h) {
+            reader.staging = Staging::new();
+        }
         Ok(reader)
     }
 
@@ -402,7 +347,14 @@ impl BgraReader {
                 }
                 continue;
             };
-            let bgra = sample_bgra(&sample, self.w, self.h, self.stride)
+            let (w, h) = (self.w, self.h);
+            let frame = self.staging.as_mut().and_then(|st| st.read(w, h, &sample, &mut self.opaque));
+            if frame.is_none() && self.staging.is_some() {
+                // System-memory samples after all: stop paying for the texture hand-off.
+                self.staging = None;
+            }
+            let bgra = frame
+                .or_else(|| sample_bgra(&sample, self.w, self.h, self.stride, &mut self.opaque))
                 .ok_or_else(|| "decoded frame is shorter than its dimensions".to_string())?;
             return Ok(Some(Frame { pts, bgra }));
         }
@@ -419,27 +371,167 @@ impl BgraReader {
 }
 
 /// One decoded `MFVideoFormat_RGB32` sample as top-down BGRA, alpha set to opaque.
-fn sample_bgra(s: &IMFSample, w: u32, h: u32, stride: i32) -> Option<Vec<u8>> {
+///
+/// The frame goes straight into an exactly sized buffer (no zeroing pass) and rows are copied with
+/// `memcpy`, so the only per-pixel work left is the alpha fix — and `opaque` caches whether the
+/// decoder already writes `0xFF` alpha, which current video processors do, so most frames skip it.
+fn sample_bgra(s: &IMFSample, w: u32, h: u32, stride: i32, opaque: &mut Option<bool>) -> Option<Vec<u8>> {
     if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
         return None;
     }
     let row = w as usize * 4;
     with_sample_bytes(s, |bytes| {
         let base = library::check_contiguous(bytes.as_ptr(), stride, bytes.len(), row, h as usize).ok()?;
-        let pitch = stride.unsigned_abs() as usize;
-        let mut bgra = vec![0u8; row * h as usize];
-        for (y, dst) in bgra.chunks_exact_mut(row).enumerate() {
-            // SAFETY: `check_contiguous` verified every row fits in the locked buffer.
-            let src = unsafe { std::slice::from_raw_parts(base.add(y * pitch), row) };
-            dst.copy_from_slice(src);
-            for px in dst.as_chunks_mut::<4>().0 {
-                px[3] = 0xFF;
-            }
-        }
-        Some(bgra)
+        // SAFETY: `check_contiguous` verified every row fits in the locked buffer.
+        let bgra = unsafe { copy_rows(base, stride.unsigned_abs() as usize, row, h as usize) };
+        Some(finish_frame(bgra, opaque))
     })
     .ok()?
     .flatten()
+}
+
+/// The single system-memory texture every GPU-decoded frame is copied into.
+///
+/// Media Foundation would otherwise hand back a fresh readback buffer per frame; copying into one
+/// staging texture this side owns keeps the per-frame work to a subresource copy and a map.
+struct Staging {
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    /// The reusable staging texture, with the `(width, height, format)` it was created for.
+    /// Decoders hand back `B8G8R8X8` for RGB32, which cannot be copied into a `B8G8R8A8` staging
+    /// texture, so the format follows whatever the first frame reports.
+    owned: Option<(ID3D11Resource, u32, u32, DXGI_FORMAT)>,
+}
+
+impl Staging {
+    fn new() -> Option<Self> {
+        let device = library::d3d_device().ok()?;
+        let ctx = unsafe { device.GetImmediateContext() }.ok()?;
+        Some(Self { device, ctx, owned: None })
+    }
+
+    /// Copies one decoded texture into the staging texture and reads it back as top-down BGRA.
+    /// `None` when the sample is not a D3D11 texture this can read, so the caller falls back to
+    /// system memory.
+    fn read(&mut self, w: u32, h: u32, sample: &IMFSample, opaque: &mut Option<bool>) -> Option<Vec<u8>> {
+        let buffer = unsafe { sample.GetBufferByIndex(0) }.ok()?;
+        let (texture, sub, desc) = dxgi_texture(&buffer)?;
+        if (desc.Width, desc.Height) != (w, h) {
+            // The texture disagrees with the negotiated type: leave it to the system-memory path.
+            return None;
+        }
+        let format = desc.Format;
+        let staging = self.staging(w, h, format)?;
+        unsafe { self.ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, &texture, sub, None) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        let map = unsafe { self.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped)) };
+        let row = w as usize * 4;
+        let pitch = mapped.RowPitch as usize;
+        let frame = (map.is_ok() && !mapped.pData.is_null() && pitch >= row).then(|| {
+            // SAFETY: `h` rows of at least `row` bytes are mapped for reading at `pData`.
+            let bgra = unsafe { copy_rows(mapped.pData.cast::<u8>(), pitch, row, h as usize) };
+            finish_frame(bgra, opaque)
+        });
+        unsafe { self.ctx.Unmap(&staging, 0) };
+        frame
+    }
+
+    /// The staging texture for these frame dimensions, created once and reused.
+    fn staging(&mut self, w: u32, h: u32, format: DXGI_FORMAT) -> Option<ID3D11Resource> {
+        if let Some((texture, ow, oh, oformat)) = &self.owned {
+            if (*ow, *oh, *oformat) == (w, h, format) {
+                return Some(texture.clone());
+            }
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        unsafe { self.device.CreateTexture2D(&desc, None, Some(&raw mut texture)) }.ok()?;
+        let texture: ID3D11Resource = texture?.cast().ok()?;
+        self.owned = Some((texture.clone(), w, h, format));
+        Some(texture)
+    }
+}
+
+/// The D3D11 texture behind a Media Foundation buffer, the subresource holding the frame, and the
+/// texture's description (only `B8G8R8X8`/`B8G8R8A8` 4-byte formats can be read back as BGRA).
+fn dxgi_texture(buffer: &IMFMediaBuffer) -> Option<(ID3D11Resource, u32, D3D11_TEXTURE2D_DESC)> {
+    let dxgi = buffer.cast::<IMFDXGIBuffer>().ok()?;
+    let sub = unsafe { dxgi.GetSubresourceIndex() }.ok()?;
+    let mut raw = std::ptr::null_mut();
+    unsafe { dxgi.GetResource(&ID3D11Texture2D::IID, &raw mut raw) }.ok()?;
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: `GetResource` returned an owned reference to the decoder's texture.
+    let texture = unsafe { ID3D11Texture2D::from_raw(raw) };
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { texture.GetDesc(&raw mut desc) };
+    // Only the four-byte BGRA layouts `RGB32` decodes to can be read back as pixels.
+    match desc.Format {
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8X8_UNORM => {}
+        _ => return None,
+    }
+    Some((texture.cast().ok()?, sub, desc))
+}
+
+/// Forces opaque alpha on a frame, learning once whether the decoder already does it.
+fn finish_frame(mut bgra: Vec<u8>, opaque: &mut Option<bool>) -> Vec<u8> {
+    match *opaque {
+        Some(true) => {}
+        Some(false) => force_opaque(&mut bgra),
+        None => {
+            let already = alpha_opaque(&bgra);
+            if !already {
+                force_opaque(&mut bgra);
+            }
+            *opaque = Some(already);
+        }
+    }
+    bgra
+}
+
+/// Copies `h` rows of `row` bytes, `pitch` apart at `base`, into a tight, uninitialised buffer.
+///
+/// # Safety
+/// `base` must point at a readable region that holds all of those rows.
+unsafe fn copy_rows(base: *const u8, pitch: usize, row: usize, h: usize) -> Vec<u8> {
+    let len = row * h;
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    // Raw writes into the spare capacity, then `set_len` only once every byte is initialised.
+    let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    if pitch == row {
+        unsafe { std::ptr::copy_nonoverlapping(base, dst, len) };
+    } else {
+        for y in 0..h {
+            unsafe { std::ptr::copy_nonoverlapping(base.add(y * pitch), dst.add(y * row), row) };
+        }
+    }
+    // SAFETY: the rows above covered all `len` bytes of the spare capacity.
+    unsafe { out.set_len(len) };
+    out
+}
+
+/// Whether every pixel already carries `0xFF` alpha.
+fn alpha_opaque(bgra: &[u8]) -> bool {
+    bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF)
+}
+
+/// Sets the alpha byte of every pixel to `0xFF`, in whole-word writes so it vectorizes.
+fn force_opaque(bgra: &mut [u8]) {
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px[3] = 0xFF;
+    }
 }
 
 /// Opens a decoder producing BGRA frames at most `max_w` wide.
@@ -461,6 +553,35 @@ fn gpu_bgra(path: &Path, w: u32, h: u32) -> Option<BgraReader> {
     let mgr = library::d3d_manager().ok()?;
     let r = unsafe { library::reader(path, library::Decode::Still, Some(&mgr)) }.ok()?;
     BgraReader::new(r, w, h).ok()
+}
+
+/// Opens a decoder for playback with hardware decode first.
+///
+/// The hardware path (`MF_SOURCE_READER_D3D_MANAGER` + `MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS`,
+/// both set by `library::reader`) runs the video decoder and the RGB32 conversion/scaling on the
+/// GPU instead of the CPU, which is what keeps a software H.264 decode from pinning two cores
+/// during playback. Any refusal — no D3D11 device, a driver that rejects the codec, or RGB32 output
+/// it will not produce — falls back to the CPU reader the preview passes use.
+fn open_bgra_hw(path: &Path, max_w: u32) -> Result<(BgraReader, Probe), String> {
+    let (pr, r) = library::probe(path).map_err(|e| e.to_string())?;
+    let (w, h) = fit(pr.width, pr.height, max_w.max(2));
+    if w == 0 || h == 0 {
+        return Err("The file has no decodable video.".into());
+    }
+    if let Some(v) = gpu_bgra_hw(path, w, h) {
+        return Ok((v, pr));
+    }
+    Ok((BgraReader::new(r, w, h)?, pr))
+}
+
+/// Hardware playback decode on the shared D3D11 device manager, `None` when it is unavailable.
+///
+/// `Decode::Scaled` asks for advanced video processing without the low-latency hint, which is the
+/// combination hardware decoders accept for frame-by-frame playback.
+fn gpu_bgra_hw(path: &Path, w: u32, h: u32) -> Option<BgraReader> {
+    let mgr = library::d3d_manager().ok()?;
+    let r = unsafe { library::reader(path, library::Decode::Scaled, Some(&mgr)) }.ok()?;
+    BgraReader::new_hw(r, w, h).ok()
 }
 
 // --- Filmstrip & scrub previews ----------------------------------------------------------
@@ -501,12 +622,6 @@ pub struct StreamedPreviews {
     pub duration_ms: u64,
 }
 
-/// Filmstrip cells plus the scrub frames decoded in the same pass.
-pub struct Previews {
-    pub filmstrip: Vec<FilmstripFrame>,
-    pub scrub: ScrubFrameCache,
-}
-
 /// Scrub frames are queued in batches of this many so the UI can start scrubbing before the
 /// whole pass finishes without paying a channel round-trip per frame.
 const SCRUB_BATCH: usize = 12;
@@ -543,30 +658,6 @@ fn downscale_bgra(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
         }
     }
     out
-}
-
-/// `count` evenly spaced frames across the clip, each at most `max_width` pixels wide.
-///
-/// # Errors
-/// Fails when the clip cannot be decoded.
-pub fn extract_filmstrip(path: &Path, count: usize, max_width: u32) -> Result<Vec<FilmstripFrame>, String> {
-    Ok(collect_previews(path, PreviewSpec { filmstrip_count: count, filmstrip_width: max_width, scrub_count: 0, scrub_width: max_width })?.filmstrip)
-}
-
-/// One decode pass feeding both the filmstrip and the scrub cache.
-///
-/// # Errors
-/// Fails when the clip cannot be decoded.
-pub fn collect_previews(path: &Path, spec: PreviewSpec) -> Result<Previews, String> {
-    let mut frames = Vec::new();
-    let streamed = stream_previews(path, spec, |batch| {
-        frames.extend(batch);
-        true
-    })?;
-    Ok(Previews {
-        filmstrip: streamed.filmstrip,
-        scrub: Timeline::from_frames(streamed.duration_ms, frames),
-    })
 }
 
 /// One sequential decode pass over the clip, feeding the filmstrip and streaming dense scrub
@@ -700,8 +791,21 @@ impl ClipPlayerReader {
     /// # Errors
     /// Fails when the clip has no decodable video.
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_scaled(path, PLAYER_MAX_WIDTH)
+    }
+
+    /// Opens playback decoded at most `max_width` pixels wide, keeping the aspect ratio.
+    ///
+    /// The size is applied to the reader's RGB32 output type, so the video processor scales
+    /// NV12 -> BGRA straight into a staging texture of that size: a caller showing the clip in a
+    /// narrow surface (the player modal) pays only for the pixels it can display in the per-frame
+    /// readback, the CPU row copy and the texture upload.
+    ///
+    /// # Errors
+    /// Fails when the clip has no decodable video.
+    pub fn open_scaled(path: &Path, max_width: u32) -> Result<Self, String> {
         let mf = Mf::init();
-        let (video, probe) = open_bgra(path, PLAYER_MAX_WIDTH)?;
+        let (video, probe) = open_bgra_hw(path, max_width.clamp(2, PLAYER_MAX_WIDTH))?;
         Ok(Self { video, audio: audio_reader(path), duration_ms: ms_of(probe.duration), _mf: mf })
     }
 
@@ -726,15 +830,6 @@ impl ClipPlayerReader {
             unsafe { library::seek(a, t) }.map_err(|e| e.to_string())?;
         }
         Ok(())
-    }
-
-    /// Jumps only the video stream. Scrubbing shows a still frame, so the audio decoder need not
-    /// be flushed and re-primed on every drag tick; playback resyncs it with `seek`.
-    ///
-    /// # Errors
-    /// Fails when the decoder rejects the position.
-    pub fn seek_video(&mut self, ms: u64) -> Result<(), String> {
-        self.video.seek(ticks_of(ms))
     }
 
     /// Fast scrub seek: jump the video stream and decode just the first frame the decoder hands
@@ -797,6 +892,10 @@ pub struct WasapiAudioOut {
     render: IAudioRenderClient,
     buffer_frames: u32,
     muted: bool,
+    /// Linear gain applied to every sample written, `0.0..=1.0`.
+    volume: f32,
+    /// Scaled copy of the frames being queued when `volume` is not 1.0.
+    scratch: Vec<i16>,
     started: bool,
     /// Keeps COM alive while the interfaces above are in use (dropped last).
     _mf: Mf,
@@ -810,7 +909,16 @@ impl WasapiAudioOut {
         let client = Self::client()?;
         let buffer_frames = unsafe { client.GetBufferSize() }.map_err(no_output)?;
         let render = unsafe { client.GetService() }.map_err(no_output)?;
-        Ok(Self { client, render, buffer_frames, muted: false, started: false, _mf: mf })
+        Ok(Self {
+            client,
+            render,
+            buffer_frames,
+            muted: false,
+            volume: 1.0,
+            scratch: Vec::new(),
+            started: false,
+            _mf: mf,
+        })
     }
 
     /// Shared-mode client for the default render endpoint, converted to the preview format.
@@ -908,8 +1016,16 @@ impl WasapiAudioOut {
             }
             if self.muted || src.is_empty() {
                 std::ptr::write_bytes(p, 0, bytes);
-            } else {
+            } else if (self.volume - 1.0).abs() < f32::EPSILON {
                 std::ptr::copy_nonoverlapping(src.as_ptr().cast(), p, bytes);
+            } else {
+                let gain = self.volume.clamp(0.0, 1.0);
+                self.scratch.clear();
+                self.scratch.extend(
+                    src.iter()
+                        .map(|&s| (f32::from(s) * gain).round().clamp(-32768.0, 32767.0) as i16),
+                );
+                std::ptr::copy_nonoverlapping(self.scratch.as_ptr().cast(), p, bytes);
             }
             self.render.ReleaseBuffer(n, 0).map_err(err)
         }
@@ -918,6 +1034,11 @@ impl WasapiAudioOut {
     /// Silences the preview without touching the system volume.
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
+    }
+
+    /// Linear output gain, `0.0..=1.0`; applies to every frame queued afterwards.
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume.clamp(0.0, 1.0);
     }
 }
 

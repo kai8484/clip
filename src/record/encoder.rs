@@ -435,17 +435,20 @@ unsafe fn activate_name(act: &IMFActivate) -> String {
 
 /// Single-pass, allocation-free Annex-B NAL iterator. Accepts 3- and 4-byte start codes and trims
 /// the zero padding that belongs to the next start code.
+#[cfg(test)]
 struct Nals<'a> {
     d: &'a [u8],
     at: usize,
 }
 
+#[cfg(test)]
 impl<'a> Nals<'a> {
     fn new(d: &'a [u8]) -> Self {
         Self { d, at: 0 }
     }
 }
 
+#[cfg(test)]
 impl<'a> Iterator for Nals<'a> {
     type Item = &'a [u8];
 

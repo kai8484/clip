@@ -40,10 +40,17 @@ pub enum Window {
 impl Window {
     pub fn title(self) -> &'static str {
         match self {
+            #[cfg(feature = "dev")]
+            Window::Settings => "clip [DEV]",
+            #[cfg(not(feature = "dev"))]
             Window::Settings => "clip",
         }
     }
 }
 
-/// Single-instance mutex for the tray recorder.
+/// Single-instance mutex for the tray recorder. A dev build takes its own name so it can run
+/// next to the released copy.
+#[cfg(feature = "dev")]
+pub const TRAY_MUTEX: PCWSTR = w!("Local\\clip-dev.Main");
+#[cfg(not(feature = "dev"))]
 pub const TRAY_MUTEX: PCWSTR = w!("Local\\clip.Main");

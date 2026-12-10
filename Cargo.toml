@@ -1,5 +1,6 @@
 [workspace]
 members = [".", "gpui"]
+default-members = [".", "gpui"]
 
 [workspace.lints.rust]
 dead_code = "allow"
@@ -12,7 +13,7 @@ type_complexity = "allow"
 
 [package]
 name = "clip"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Lightweight Windows instant-replay recorder (GPU capture and encoding)"
@@ -23,6 +24,11 @@ workspace = true
 [lib]
 name = "clip"
 path = "src/lib.rs"
+
+# Playback pipeline benchmark, kept out of `examples/` so it sits next to the library source.
+[[example]]
+name = "bench_playback"
+path = "src/examples/bench_playback.rs"
 
 [dependencies]
 anyhow = "1"
@@ -55,6 +61,7 @@ features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
     "Win32_System_Variant",
     "Win32_System_Threading",
     "Win32_System_Performance",
@@ -74,13 +81,8 @@ lto = "thin"
 panic = "abort"
 strip = true
 
-# Fast dev profile: optimized without LTO, with incremental builds.
-[profile.fast]
-inherits = "release"
-lto = false
-codegen-units = 16
-incremental = true
-
 [features]
 # Windowless test modes (--test, --test-audio, ...), excluded from release builds.
 devtools = []
+# Dev build: runs next to an installed copy (own mutex/event/window title) and looks distinct.
+dev = []

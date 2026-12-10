@@ -14,6 +14,9 @@ use crate::app::mode::{Window, TRAY_MUTEX};
 use crate::ui_kit::window::find_own_window;
 
 /// Signalled by a second instance so this one reopens its on-demand window.
+#[cfg(feature = "dev")]
+pub const SHOW_EVENT: PCWSTR = windows::core::w!("Local\\clip-dev.Show");
+#[cfg(not(feature = "dev"))]
 pub const SHOW_EVENT: PCWSTR = windows::core::w!("Local\\clip.Show");
 
 /// Closes a raw mutex handle stored as `usize` (never a real pointer, so it can live in state).

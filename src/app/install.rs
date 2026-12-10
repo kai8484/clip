@@ -107,6 +107,51 @@ pub struct InstallOptions {
     pub start_with_windows: bool,
 }
 
+/// Target folder for automatic first-run relocation: stays in place if the exe already lives
+/// inside a folder named `clip`, otherwise creates a `clip` subfolder next to the exe.
+pub fn self_install_target(current_exe: &Path) -> PathBuf {
+    let source_dir = current_exe.parent().unwrap_or(Path::new(""));
+    let named_clip = source_dir
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("clip"));
+    if named_clip {
+        source_dir.to_path_buf()
+    } else {
+        source_dir.join("clip")
+    }
+}
+
+/// First-run auto-install: relocates `current_exe` into a sibling `clip` folder if needed,
+/// creates `data\config.json` and `clips\`, enables Start with Windows, and creates a Start Menu
+/// shortcut.
+pub fn auto_install(current_exe: &Path) -> Result<InstallOutcome, String> {
+    let target = self_install_target(current_exe);
+    install_into(
+        current_exe,
+        &target,
+        InstallOptions { create_shortcut: true, start_with_windows: true },
+    )
+}
+
+/// Deletes the original executable after a self-relocation handoff, retrying briefly while the
+/// previous process releases its image lock.
+pub fn cleanup_source_exe(old_exe: &Path) {
+    if let Ok(current) = std::env::current_exe() {
+        if is_same_dir(&current, old_exe) {
+            return;
+        }
+    }
+    for _ in 0..20 {
+        if !old_exe.is_file() {
+            return;
+        }
+        if std::fs::remove_file(old_exe).is_ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 /// Copies (or reuses) clip into `target_dir` and prepares `data\config.json` and `clips\`.
 pub fn install_into(
     current_exe: &Path,

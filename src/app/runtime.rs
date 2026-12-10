@@ -50,7 +50,6 @@ pub trait AppSink: Send + Sync + 'static {
     fn emit_clip_upload_state(&self, ev: ClipUploadStateEvent);
     fn emit_update_status(&self, status: update::UpdateStatus);
     fn sync_tray(&self, state: &RecorderState, cfg: &Config);
-    fn show_window(&self);
     fn request_exit(&self);
 }
 
@@ -232,14 +231,6 @@ impl SharedApp {
     #[must_use]
     pub fn share_snapshot(&self) -> ShareSnapshot {
         self.lock().share_snapshot()
-    }
-
-    /// Live hotkey label (`"Ctrl+Shift+F10"`), for shells that render the hint without taking a
-    /// whole recorder state snapshot.
-    #[must_use]
-    pub fn hotkey_label(&self) -> String {
-        let st = self.lock();
-        hotkey_name(st.cfg.hotkey_vk, st.cfg.hotkey_mods)
     }
 
     #[must_use]
@@ -715,6 +706,23 @@ impl SharedApp {
     pub fn test_sound(&self, volume: Option<u32>) {
         let vol = volume.unwrap_or_else(|| self.lock().cfg.sound_volume);
         sound::play_saved(vol);
+    }
+
+    #[must_use]
+    pub fn player_audio(&self) -> (f32, bool) {
+        let st = self.lock();
+        (st.cfg.player_volume as f32 / 100.0, st.cfg.player_muted)
+    }
+
+    pub fn set_player_audio(&self, volume: f32, muted: bool) {
+        let vol = (volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let mut st = self.lock();
+        if st.cfg.player_volume == vol && st.cfg.player_muted == muted {
+            return;
+        }
+        st.cfg.player_volume = vol;
+        st.cfg.player_muted = muted;
+        let _ = crate::config::save(&st.cfg);
     }
 
     #[must_use]

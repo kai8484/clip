@@ -5,8 +5,11 @@
 
 mod clips_view;
 mod cloudflare_view;
+mod icons;
 mod modals;
+mod player_view;
 mod settings_view;
+mod share;
 mod shell;
 mod theme;
 mod tray;
@@ -36,7 +39,7 @@ use clip::app::runtime::{AppCore, AppSink, Cached, Hotkeys, SharedApp};
 use clip::app::state::{
     make_notify, FrontendConfig, RecorderState, UpdateManagerState, WindowGeometry,
 };
-use clip::app::{autostart, update};
+use clip::app::{autostart, install, update};
 use clip::config::{self, AudioChannel, Config};
 use clip::log::{app_dir, log};
 use clip::record::recorder::Recorder;
@@ -98,10 +101,6 @@ impl AppSink for GpuiSink {
 
     fn sync_tray(&self, state: &RecorderState, cfg: &Config) {
         self.send(UiEvent::SyncTray(state.clone(), cfg.clone()));
-    }
-
-    fn show_window(&self) {
-        self.send(UiEvent::ShowWindow);
     }
 
     fn request_exit(&self) {
@@ -234,12 +233,6 @@ impl Ui {
                 self.window = Some(handle);
                 // The exe carries the icon resource; the window needs it pointed at explicitly.
                 shell::apply_window_icons();
-                // A first run has no config yet: the wizard owns the window from the first frame.
-                if self.core.setup_pending() {
-                    let _ = handle.update(app, |view, window, cx| {
-                        view.open_install_modal(window, cx);
-                    });
-                }
                 app.activate(true);
                 true
             }
@@ -259,11 +252,16 @@ impl Ui {
 }
 
 fn window_options(bounds: WindowBounds) -> WindowOptions {
+    // The window title is also how a second instance finds a running copy, so it must match
+    // `Window::title` in `clip::app::mode`.
+    #[cfg(feature = "dev")]
+    let title = "clip [DEV]";
+    #[cfg(not(feature = "dev"))]
+    let title = "clip";
     WindowOptions {
         window_bounds: Some(bounds),
         titlebar: Some(TitlebarOptions {
-            // The window title is also how a second instance finds a running copy.
-            title: Some("clip".into()),
+            title: Some(title.into()),
             appears_transparent: true,
             traffic_light_position: None,
         }),
@@ -430,6 +428,17 @@ fn main() {
 
     let launched_installed = std::env::args().any(|a| a == "--installed");
     let launched_updated = std::env::args().any(|a| a == "--updated");
+    let cleanup_source = {
+        let mut args = std::env::args_os().skip(1);
+        let mut found = None;
+        while let Some(arg) = args.next() {
+            if arg == "--cleanup-source" {
+                found = args.next().map(std::path::PathBuf::from);
+                break;
+            }
+        }
+        found
+    };
     // A handoff from the installer or from an in-app update: the previous copy releases the mutex
     // a moment after spawning this one.
     let handoff = launched_installed || launched_updated;
@@ -437,6 +446,34 @@ fn main() {
         instance::focus_running_instance();
         return;
     };
+
+    // First run with no config yet: automatically relocate into a sibling `clip\` folder (unless
+    // already inside one), create `data\config.json` and `clips\`, enable Start with Windows, and
+    // create the Start Menu shortcut.
+    if !config::exists() {
+        if let Ok(current_exe) = std::env::current_exe() {
+            match install::auto_install(&current_exe) {
+                Ok(outcome) if outcome.mode == install::InstallMode::Copied => {
+                    if let Err(e) = std::process::Command::new(&outcome.installed_exe)
+                        .arg("--installed")
+                        .arg("--cleanup-source")
+                        .arg(&current_exe)
+                        .current_dir(&outcome.installed_dir)
+                        .spawn()
+                    {
+                        log(&format!("gpui: auto-install handoff failed: {e}"));
+                    } else {
+                        // Exit immediately so Windows releases the instance mutex and image lock
+                        // on `current_exe`, allowing the relocated copy to take over and delete it.
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => log(&format!("gpui: auto-install failed: {e}")),
+            }
+        }
+    }
+
     let instance_mutex = instance_mutex.0 as usize;
 
     // Create the show event as early as possible: a second instance launched while this one is
@@ -449,10 +486,14 @@ fn main() {
         }
     };
 
-    // Only this process owns clip now, so leftovers from an interrupted update are stale.
-    // Deleting them touches the disk (and may wait on an image lock): do it off the startup path.
+    // Only this process owns clip now, so leftovers from an interrupted update or self-relocation
+    // are stale. Deleting them touches the disk (and may wait on an image lock): do it off the
+    // startup path.
     if let Ok(current_exe) = std::env::current_exe() {
         std::thread::spawn(move || {
+            if let Some(old_exe) = cleanup_source {
+                install::cleanup_source_exe(&old_exe);
+            }
             update::cleanup_old_exe(&current_exe);
             if launched_updated {
                 // The previous copy sleeps ~150 ms before shutting down, so retry removing its
@@ -467,9 +508,7 @@ fn main() {
         });
     }
 
-    // No `data\config.json` next to the executable yet: nothing is recorded until the installer
-    // writes one, so the shell opens straight onto its empty state.
-    let needs_setup = !config::exists();
+    let needs_setup = false;
     let cfg = config::load();
     let background = std::env::args().any(|a| a == "--background");
 

@@ -8,13 +8,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
     canvas, div, px, rgb, rgba, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context,
     Corners, ElementId, EventEmitter, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, Render, RenderImage, Rgba, ScrollHandle,
+    MouseButton, MouseDownEvent, Pixels, Point, Render, RenderImage, Rgba, ScrollHandle,
     SharedString, Window,
 };
 
@@ -22,9 +22,12 @@ use clip::app::clips::{ClipEntry, ClipPreview};
 use clip::app::runtime::SharedApp;
 use clip::log::log;
 
+use crate::icons::{IconPath, IconTooltip};
+use crate::share::{share_spec, ShareAction, COPIED_FEEDBACK};
+
 use crate::theme::{
-    ACCENT, BORDER, CONTROL, CONTROL_HOVER, DANGER, DANGER_HOVER, FS_CAP, FS_MD, FS_SM, MUTED,
-    RADIUS, SURFACE, SURFACE_DEEP, TEXT, WINDOW_WIDTH,
+    ACCENT, BORDER, CONTROL, CONTROL_HOVER, DANGER, DANGER_HOVER, FS_CAP, FS_MD, FS_SM, FS_TITLE,
+    MUTED, RADIUS, SURFACE, SURFACE_DEEP, TEXT, WINDOW_WIDTH,
 };
 use crate::widgets::{
     bgra_to_render_image, button, fitted_image, fmt_secs, format_bytes, measure_height, spawn_bg,
@@ -42,8 +45,6 @@ const CARD_WIDTH: f32 =
 const THUMB_HEIGHT: f32 = CARD_WIDTH * 9.0 / 16.0;
 const ICON_BUTTON: f32 = 24.0;
 const ICON_BOX: f32 = 14.0;
-const ICON_UNITS: f32 = 16.0;
-const ICON_STROKE: f32 = 1.4;
 const CONTROL_HOVER_BORDER: u32 = 0xFFFFFF2E;
 const DANGER_HOVER_BORDER: u32 = 0xEF444447;
 const MENU_WIDTH: f32 = 184.0;
@@ -51,7 +52,6 @@ const MENU_ESTIMATED_HEIGHT: f32 = 168.0;
 /// Decoded covers kept in memory, LRU: ~230 KB each, so this bounds the gallery's idle RAM.
 const PREVIEW_CACHE_LIMIT: usize = 64;
 const PREVIEW_WORKERS: usize = 4;
-const COPIED_FEEDBACK: Duration = Duration::from_millis(1800);
 
 const THUMB_CORNERS: Corners<Pixels> = Corners {
     top_left: px(RADIUS),
@@ -67,6 +67,7 @@ pub enum ClipsEvent {
     Rename(String),
     Delete(Vec<String>),
     OpenTrimmer(ClipEntry),
+    OpenPlayer(ClipEntry),
 }
 
 impl EventEmitter<ClipsEvent> for ClipsView {}
@@ -150,14 +151,6 @@ impl ClipIcon {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ShareAction {
-    Busy,
-    CopyFile,
-    CopyLink,
-    ShareLink,
-}
-
 /// Snapshot pushed into the gallery by the shell whenever the clip list changes.
 pub struct ClipsSync<'a> {
     pub clips: &'a [ClipEntry],
@@ -200,6 +193,8 @@ pub struct ClipsView {
     copied: Option<(String, Instant)>,
     busy: Vec<String>,
     icon_hover: Option<(SharedString, ClipIcon)>,
+    /// Clip whose thumbnail is under the cursor, so it can show its play badge.
+    thumb_hover: Option<SharedString>,
     bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     content_height: Rc<Cell<f32>>,
     /// Scroll position of the gallery, used to bound which previews are decoded eagerly.
@@ -231,6 +226,7 @@ impl ClipsView {
             copied: None,
             busy: Vec::new(),
             icon_hover: None,
+            thumb_hover: None,
             bounds: Rc::new(RefCell::new(None)),
             content_height: Rc::new(Cell::new(0.0)),
             scroll: ScrollHandle::new(),
@@ -457,19 +453,12 @@ impl ClipsView {
     }
 
     fn share_spec(&self, clip: &ClipEntry) -> (SharedString, ShareAction, bool) {
-        if self.is_uploading(clip) {
-            return ("Uploading…".into(), ShareAction::Busy, true);
-        }
-        if !self.share_configured {
-            return ("Copy file".into(), ShareAction::CopyFile, false);
-        }
-        if self.copied_recently(&clip.path) {
-            return ("Link copied".into(), ShareAction::CopyLink, false);
-        }
-        if clip.uploaded_url.is_some() {
-            return ("Copy link".into(), ShareAction::CopyLink, false);
-        }
-        ("Share link".into(), ShareAction::ShareLink, false)
+        share_spec(
+            self.is_uploading(clip),
+            self.share_configured,
+            self.copied_recently(&clip.path),
+            clip.uploaded_url.is_some(),
+        )
     }
 
     fn run_share_action(&mut self, action: ShareAction, path: String, cx: &mut Context<Self>) {
@@ -565,6 +554,28 @@ impl ClipsView {
         };
         if self.icon_hover != next {
             self.icon_hover = next;
+            cx.notify();
+        }
+    }
+
+    fn thumb_hovered(&self, path: &SharedString) -> bool {
+        self.thumb_hover.as_ref() == Some(path)
+    }
+
+    fn set_thumb_hover(&mut self, index: usize, over: bool, cx: &mut Context<Self>) {
+        let path = self
+            .clips
+            .get(index)
+            .map(|clip| SharedString::from(clip.path.clone()));
+        let next = if over {
+            path
+        } else {
+            self.thumb_hover
+                .clone()
+                .filter(|p| Some(p) != path.as_ref())
+        };
+        if self.thumb_hover != next {
+            self.thumb_hover = next;
             cx.notify();
         }
     }
@@ -984,6 +995,60 @@ impl ClipsView {
             )
             .child(actions);
 
+        // The thumbnail is the player's entry point: a click opens the overlay instead of
+        // selecting the card, while selection mode still gets the plain card click.
+        let hovered = !self.select_mode && self.thumb_hovered(path);
+        let thumb = div()
+            .id(ElementId::Name(SharedString::from(format!(
+                "clips-thumb-{index}"
+            ))))
+            .relative()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(THUMB_HEIGHT))
+            .cursor_pointer()
+            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                this.set_thumb_hover(index, *over, cx);
+            }))
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                let modifiers = event.modifiers();
+                if this.select_mode
+                    || modifiers.control
+                    || modifiers.platform
+                    || modifiers.shift
+                {
+                    return;
+                }
+                cx.stop_propagation();
+                if let Some(entry) = this.clips.get(index).cloned() {
+                    cx.emit(ClipsEvent::OpenPlayer(entry));
+                }
+            }))
+            .child(self.thumb(clip, thumb_state))
+            .children(hovered.then(|| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgba(0x09090B4D))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(40.0))
+                            .rounded_full()
+                            .bg(rgba(0x09090BC0))
+                            .border_1()
+                            .border_color(rgba(BORDER))
+                            .text_size(px(FS_TITLE))
+                            .text_color(rgb(TEXT))
+                            .child("▶"),
+                    )
+            }));
+
         div()
             .id(ElementId::Name(SharedString::from(format!(
                 "clips-card-{index}"
@@ -1008,7 +1073,7 @@ impl ClipsView {
                     this.open_menu(index, event.position, window, cx);
                 }),
             )
-            .child(self.thumb(clip, thumb_state))
+            .child(thumb)
             .child(body)
             .into_any_element()
     }
@@ -1065,7 +1130,7 @@ fn decode_cover(bytes: &[u8]) -> Option<Arc<RenderImage>> {
 }
 
 /// `clip_2026-11-15_23-38-30` keeps the recording date in its name; renamed clips omit it.
-fn short_date(stem: &str) -> Option<String> {
+pub(crate) fn short_date(stem: &str) -> Option<String> {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
@@ -1153,91 +1218,18 @@ fn icon_button(
             })
         })
         .child(icon_element(icon, rgb(color)))
-        .tooltip(move |_, cx| cx.new(|_| IconTooltip { label: tip.into() }).into())
+        .tooltip(move |_, cx| cx.new(|_| IconTooltip::new(tip)).into())
         .on_hover(on_hover)
         .cursor_pointer()
         .on_click(on_click)
         .into_any_element()
 }
 
-struct IconTooltip {
-    label: SharedString,
-}
-
-impl Render for IconTooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(7.0))
-            .py(px(3.0))
-            .rounded(px(3.0))
-            .bg(rgb(CONTROL))
-            .border_1()
-            .border_color(rgba(BORDER))
-            .text_size(px(FS_CAP))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(TEXT))
-            .child(self.label.clone())
-    }
-}
-
-struct IconPath {
-    path: PathBuilder,
-    origin: Point<Pixels>,
-    scale: f32,
-}
-
-impl IconPath {
-    fn new(origin: Point<Pixels>) -> Self {
-        let scale = ICON_BOX / ICON_UNITS;
-        Self {
-            path: PathBuilder::stroke(px(ICON_STROKE * scale)),
-            origin,
-            scale,
-        }
-    }
-
-    fn at(&self, x: f32, y: f32) -> Point<Pixels> {
-        Point {
-            x: self.origin.x + px(x * self.scale),
-            y: self.origin.y + px(y * self.scale),
-        }
-    }
-
-    fn mv(&mut self, x: f32, y: f32) {
-        self.path.move_to(self.at(x, y));
-    }
-
-    fn ln(&mut self, x: f32, y: f32) {
-        self.path.line_to(self.at(x, y));
-    }
-
-    fn quad(&mut self, x: f32, y: f32, cx: f32, cy: f32) {
-        self.path.curve_to(self.at(x, y), self.at(cx, cy));
-    }
-
-    fn circle(&mut self, cx: f32, cy: f32, r: f32) {
-        let radii = Point {
-            x: px(r * self.scale),
-            y: px(r * self.scale),
-        };
-        let (start, end) = (self.at(cx - r, cy), self.at(cx + r, cy));
-        self.path.move_to(start);
-        self.path.arc_to(radii, px(0.0), false, true, end);
-        self.path.arc_to(radii, px(0.0), false, true, start);
-    }
-
-    fn paint(self, window: &mut Window, color: Rgba) {
-        if let Ok(path) = self.path.build() {
-            window.paint_path(path, color);
-        }
-    }
-}
-
 fn icon_element(icon: ClipIcon, color: Rgba) -> AnyElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let mut p = IconPath::new(bounds.origin);
+            let mut p = IconPath::new(bounds.origin, ICON_BOX);
             match icon {
                 ClipIcon::Trim => {
                     p.circle(3.6, 12.4, 1.6);
@@ -1259,7 +1251,7 @@ fn icon_element(icon: ClipIcon, color: Rgba) -> AnyElement {
                     p.quad(12.6, 13.5, 13.5, 13.5);
                     p.ln(2.7, 13.5);
                     p.quad(1.8, 12.6, 1.8, 13.5);
-                    p.path.close();
+                    p.close();
                 }
                 ClipIcon::Rename => {
                     p.mv(11.1, 2.6);
@@ -1267,7 +1259,7 @@ fn icon_element(icon: ClipIcon, color: Rgba) -> AnyElement {
                     p.ln(5.4, 12.9);
                     p.ln(3.1, 12.9);
                     p.ln(3.1, 10.6);
-                    p.path.close();
+                    p.close();
                     p.mv(9.4, 4.3);
                     p.ln(11.7, 6.6);
                 }

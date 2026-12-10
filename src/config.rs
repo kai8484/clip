@@ -38,7 +38,10 @@ impl From<CaptureMode> for &'static str {
     }
 }
 
-pub const MAX_SECONDS: u32 = 300;
+pub const MAX_SECONDS: u32 = 3600;
+/// Shortest clip length the UI can pick, in seconds.
+const MIN_BUFFER_SECS: u32 = 5;
+
 /// Manual video bitrate range (Mbps) for custom quality.
 pub const MIN_MBPS: u32 = 2;
 pub const MAX_MBPS: u32 = 150;
@@ -113,11 +116,6 @@ impl AudioChannels {
     pub fn is_empty(self) -> bool {
         self.0 == 0
     }
-
-    #[must_use]
-    pub fn count(self) -> u32 {
-        self.0.count_ones()
-    }
 }
 
 impl Serialize for AudioChannels {
@@ -144,12 +142,15 @@ impl<'de> Deserialize<'de> for AudioChannels {
             fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut channels = AudioChannels::default();
                 while let Some(key) = map.next_key::<&str>()? {
-                    let on = map.next_value::<bool>()?;
+                    // Unknown keys (fields dropped from older configs) are skipped whatever their
+                    // type, so an old `config.json` still loads.
                     match key {
-                        "game_audio" => channels.set(AudioChannel::Game, on),
-                        "desktop_audio" => channels.set(AudioChannel::Desktop, on),
-                        "mic_audio" => channels.set(AudioChannel::Mic, on),
-                        _ => {}
+                        "game_audio" => channels.set(AudioChannel::Game, map.next_value::<bool>()?),
+                        "desktop_audio" => channels.set(AudioChannel::Desktop, map.next_value::<bool>()?),
+                        "mic_audio" => channels.set(AudioChannel::Mic, map.next_value::<bool>()?),
+                        _ => {
+                            map.next_value::<de::IgnoredAny>()?;
+                        }
                     }
                 }
                 Ok(channels)
@@ -165,6 +166,7 @@ impl<'de> Deserialize<'de> for AudioChannels {
 pub struct Config {
     pub enabled: bool,
     pub output_dir: PathBuf,
+    /// Length of a saved clip (seconds).
     pub seconds: u32,
     pub hotkey_vk: u32,
     /// MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4
@@ -185,6 +187,9 @@ pub struct Config {
     pub capture_mode: CaptureMode,
     pub sound_on_save: bool,
     pub sound_volume: u32,
+    /// In-app clip player playback volume (`0..=100`) and mute state, persisted across clips.
+    pub player_volume: u32,
+    pub player_muted: bool,
     /// Global hotkey to pause/resume recording (vk 0 = unassigned).
     pub toggle_vk: u32,
     pub toggle_mods: u32,
@@ -247,6 +252,8 @@ impl Default for Config {
             capture_mode: CaptureMode::GamesOnly,
             sound_on_save: true,
             sound_volume: 100,
+            player_volume: 100,
+            player_muted: false,
             toggle_vk: 0,
             toggle_mods: 0,
             folder_vk: 0,
@@ -259,6 +266,9 @@ impl Default for Config {
 
 impl Config {
     /// Parameters that require restarting video capture when changed (resets the buffer).
+    ///
+    /// The clip length belongs here because the ring is sized from it, so a new length must not
+    /// leave the live recorder on the old, smaller window.
     pub fn video_params(&self) -> (bool, u32, u32, VideoCodec, u32) {
         (self.enabled, self.fps, self.bitrate_mbps, self.codec, self.max_height)
     }
@@ -273,7 +283,7 @@ impl Config {
     }
 
     pub fn sanitize(&mut self) {
-        self.seconds = self.seconds.clamp(5, MAX_SECONDS);
+        self.seconds = self.seconds.clamp(MIN_BUFFER_SECS, MAX_SECONDS);
         if !matches!(self.fps, 30 | 60 | 120) {
             self.fps = 60;
         }
@@ -287,6 +297,7 @@ impl Config {
         self.desktop_volume = self.desktop_volume.min(100);
         self.mic_volume = self.mic_volume.min(200);
         self.sound_volume = self.sound_volume.min(100);
+        self.player_volume = self.player_volume.min(100);
         if self.output_dir.as_os_str().is_empty() {
             self.output_dir = default_output_dir();
         }
@@ -316,15 +327,6 @@ impl Config {
             GlobalAction::ToggleRecording => (self.toggle_vk, self.toggle_mods),
             GlobalAction::OpenFolder => (self.folder_vk, self.folder_mods),
         }
-    }
-
-    /// Estimated RAM usage while recording (MB), matching Task Manager: app overhead (~40 MB),
-    /// raw audio, and encoded video (typical bitrate averages ~10% of the cap).
-    pub fn typical_ram_mb(&self) -> u32 {
-        let channels = self.audio_channels.count();
-        let audio = channels * self.seconds * 192 / 1000;
-        let video = self.bitrate_mbps * self.seconds / 80;
-        (40 + audio + video).div_ceil(10) * 10
     }
 
     pub fn hotkey_mut(&mut self, a: GlobalAction) -> (&mut u32, &mut u32) {
@@ -395,6 +397,18 @@ mod tests {
         cfg.codec = VideoCodec::Hevc;
         cfg.sanitize();
         assert_eq!(cfg.codec, VideoCodec::H264);
+    }
+
+    #[test]
+    fn legacy_config_without_dvr_fields_still_loads() {
+        // Unknown keys from older configs are ignored (Config has no `deny_unknown_fields`).
+        let legacy = r#"{"seconds":120,"dvr_storage_mode":"ram","dvr_max_gb":8,"dvr_buffer_secs":60,"ssd_idle_skip":false,"ssd_auto_pause_idle":false}"#;
+        let mut cfg: Config = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cfg.seconds, 120);
+        cfg.sanitize();
+        assert_eq!(cfg.seconds, 120);
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(!saved.contains("dvr"), "saved: {saved}");
     }
 
     #[test]

@@ -14,7 +14,8 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     canvas, div, px, relative, rgb, rgba, Animation, AnimationExt, AnyElement, App, Bounds,
-    ClipboardItem, Context, Corners, Div, ElementId, FocusHandle, Font, FontFeatures, FontStyle,
+    ClipboardItem, Context, Corners, DispatchPhase, Div, ElementId, FocusHandle, Font,
+    FontFeatures, FontStyle,
     FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, Render, RenderImage, Rgba, SharedString, Size, Stateful, Window,
 };
@@ -199,12 +200,18 @@ pub fn fitted_image(image: Arc<RenderImage>, corners: Corners<Pixels>, cover: bo
             } else {
                 (height * aspect, height)
             };
+            // When covering an `overflow_hidden` well, bleed 1px past the bounds so fractional
+            // DPI scaling never leaves a 1px dark seam along the container edges.
+            let bleed = if cover { 1.0 } else { 0.0 };
             let target = Bounds {
                 origin: Point {
-                    x: bounds.origin.x + px((width - fit_w) / 2.0),
-                    y: bounds.origin.y + px((height - fit_h) / 2.0),
+                    x: bounds.origin.x + px((width - fit_w) / 2.0 - bleed),
+                    y: bounds.origin.y + px((height - fit_h) / 2.0 - bleed),
                 },
-                size: Size { width: px(fit_w), height: px(fit_h) },
+                size: Size {
+                    width: px(fit_w + bleed * 2.0),
+                    height: px(fit_h + bleed * 2.0),
+                },
             };
             window.paint_image(target, corners, image.clone(), 0, false).ok();
         },
@@ -510,6 +517,60 @@ pub fn segmented_control(
 
 // ---- slider -------------------------------------------------------------------------------
 
+thread_local! {
+    /// ID of the slider currently being dragged, so pointer moves and releases anywhere in the
+    /// window keep updating and committing it even after the cursor leaves the slider's hitbox.
+    static ACTIVE_SLIDER: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+pub(crate) fn start_slider_drag(id: &'static str) {
+    ACTIVE_SLIDER.with(|active| active.set(Some(id)));
+}
+
+/// Invisible full-bleed canvas that records `bounds` and listens for window-wide mouse move /
+/// release events while `id` is the active slider drag.
+pub(crate) fn slider_drag_canvas(
+    id: &'static str,
+    track: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    emit: Rc<dyn Fn(Point<Pixels>, bool, &mut Window, &mut App)>,
+) -> AnyElement {
+    canvas(
+        move |bounds, _, _| *track.borrow_mut() = Some(bounds),
+        move |_, (), window, _| {
+            let emit_move = emit.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                if ACTIVE_SLIDER.with(|a| a.get() != Some(id)) {
+                    return;
+                }
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    emit_move(ev.position, false, window, cx);
+                } else {
+                    ACTIVE_SLIDER.with(|a| a.set(None));
+                    emit_move(ev.position, true, window, cx);
+                }
+            });
+
+            let emit_up = emit.clone();
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
+                    return;
+                }
+                if ACTIVE_SLIDER.with(|a| a.get() != Some(id)) {
+                    return;
+                }
+                ACTIVE_SLIDER.with(|a| a.set(None));
+                emit_up(ev.position, true, window, cx);
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
 /// Horizontal slider: 5px rail, 14px thumb, live preview while dragging.
 ///
 /// `on_change(value, committed, ..)` fires on every mouse move during a drag and once with
@@ -529,7 +590,7 @@ pub fn slider(
     let fraction = ((value - min) / span).clamp(0.0, 1.0);
     let track: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::default();
     let on_change = Rc::new(on_change);
-    let emit = {
+    let emit: Rc<dyn Fn(Point<Pixels>, bool, &mut Window, &mut App)> = Rc::new({
         let track = track.clone();
         let on_change = on_change.clone();
         move |position: Point<Pixels>, committed: bool, window: &mut Window, cx: &mut App| {
@@ -539,7 +600,7 @@ pub fn slider(
                 .clamp(0.0, 1.0);
             on_change(min + rel * span, committed, window, cx);
         }
-    };
+    });
 
     div()
         .id(id)
@@ -551,28 +612,15 @@ pub fn slider(
         .h(px(HIT))
         .when(disabled, |el| el.opacity(0.45).cursor_not_allowed())
         .when(!disabled, |el| {
-            let (down, moved, up) = (emit.clone(), emit.clone(), emit.clone());
+            let down = emit.clone();
             el.cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    start_slider_drag(id);
                     down(ev.position, false, window, cx);
                 })
-                .on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
-                    if ev.pressed_button == Some(MouseButton::Left) {
-                        moved(ev.position, false, window, cx);
-                    }
-                })
-                .on_mouse_up(MouseButton::Left, move |ev: &MouseUpEvent, window, cx| {
-                    up(ev.position, true, window, cx);
-                })
         })
-        .child(
-            canvas(
-                move |bounds, _, _| *track.borrow_mut() = Some(bounds),
-                |_, (), _, _| (),
-            )
-            .absolute()
-            .inset_0(),
-        )
+        .when(!disabled, |el| el.child(slider_drag_canvas(id, track, emit)))
         .child(slider_rail(fraction))
         .into_any_element()
 }

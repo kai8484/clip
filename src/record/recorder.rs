@@ -1,4 +1,4 @@
-//! Recording thread: capture -> NV12 -> encoder -> RAM ring buffer; saves clips on demand.
+//! Recording thread: capture -> NV12 -> encoder -> in-memory packet ring; saves clips on demand.
 //! Wakes at `fps` Hz using a high-resolution waitable timer.
 
 use std::collections::VecDeque;
@@ -139,7 +139,9 @@ fn thread_main(mut cfg: Config, rx: Receiver<Cmd>, notify: Notify) {
                 match rx.recv_timeout(Duration::from_secs(3)) {
                     Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                     Ok(Cmd::Update(c)) => cfg = c,
-                    Ok(Cmd::Save) => notify(Event::SaveFailed("clip isn't recording right now".into())),
+                    Ok(Cmd::Save) => {
+                        notify(Event::SaveFailed("clip isn't recording right now".into()));
+                    }
                     Err(RecvTimeoutError::Timeout) => {}
                 }
             }
@@ -285,7 +287,7 @@ fn scaled_size(src_w: u32, src_h: u32, max_h: u32) -> (u32, u32) {
 fn drain_commands(
     cfg: &mut Config,
     rx: &Receiver<Cmd>,
-    packets: &PacketRing,
+    buf: &mut PacketRing,
     enc: &Encoder,
     au: &mut AudioState,
     t0: i64,
@@ -297,7 +299,7 @@ fn drain_commands(
             Ok(Cmd::Stop) | Err(TryRecvError::Disconnected) => return Some(End::Stop),
             Ok(Cmd::Save) => {
                 let now = now_100ns() - t0;
-                if save_clip(cfg, packets, enc, au, now, frame_dur, notify) && cfg.sound_on_save {
+                if save_clip(cfg, buf, enc, au, now, frame_dur, notify) && cfg.sound_on_save {
                     sound::play_saved(cfg.sound_volume);
                     au.masks.push((now, now + sound::SAVED_LEN + SOUND_LATENCY));
                 }
@@ -375,14 +377,14 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
     let mut probe_at: Option<i64> = None;
     au.sync(cfg, 0);
     let mut next_frame = 0i64;
-    let mut packets = PacketRing::default();
+    let mut buf = PacketRing::default();
     // Index (from the front) of the next keyframe after the front one; kept across frames so
     // trimming does not rescan the whole retention ring every frame.
     let mut next_key: Option<usize> = None;
     let mut out = Vec::new();
 
     loop {
-        if let Some(end) = drain_commands(cfg, rx, &packets, &enc, &mut au, t0, frame_dur, notify) {
+        if let Some(end) = drain_commands(cfg, rx, &mut buf, &enc, &mut au, t0, frame_dur, notify) {
             return Ok(end);
         }
         let keep = cfg.seconds as i64 * 10_000_000;
@@ -426,7 +428,7 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
         // Copy each frame into a recycled ring buffer: the encoder's per-frame `Arc` is released
         // right away, and the ring reuses its own payload buffers for the whole session.
         for p in out.drain(..) {
-            packets.push(&p.data, p.pts, p.key);
+            buf.push(&p.data, p.pts, p.key);
         }
 
         if now >= next_frame {
@@ -434,7 +436,8 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
             if let Some(c) = conv.as_mut() {
                 // Only convert if the encoder requested input; skip frame if encoder is busy.
                 if enc.pending_input > 0 {
-                    let tex = if visible { c.convert(cap.frame_seq)? } else { c.black()? };
+                    let seq = cap.frame_seq;
+                    let tex = if visible { c.convert(seq)? } else { c.black()? };
                     if visible && probe_at.is_some_and(|t| now >= t) {
                         probe_at = None;
                         log(&c.probe(&tex));
@@ -445,7 +448,8 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
             next_frame = pts + frame_dur;
         }
 
-        trim_video(&mut packets, now - keep, &mut next_key);
+        // Bound the window by the clip length.
+        trim_video(&mut buf, now - keep, &mut next_key);
         au.masks.retain(|m| m.1 > now - keep - 20_000_000);
 
         timer.sleep(next_frame - (now_100ns() - t0));
@@ -520,6 +524,25 @@ impl PacketRing {
 
     fn iter(&self) -> std::collections::vec_deque::Iter<'_, RingPacket> {
         self.slots.iter()
+    }
+
+    /// PTS of the newest buffered packet (100 ns ticks).
+    fn newest(&self) -> Option<i64> {
+        self.slots.back().map(|p| p.pts)
+    }
+
+    /// Packets in `[min_pts, end_pts]`, starting at the keyframe that decodes `min_pts`.
+    fn read_range(&self, min_pts: i64, end_pts: i64) -> Vec<Packet> {
+        let start = self
+            .iter()
+            .rposition(|p| p.key && p.pts <= min_pts)
+            .or_else(|| self.iter().position(|p| p.key));
+        let Some(start) = start else { return Vec::new() };
+        self.iter()
+            .skip(start)
+            .take_while(|p| p.pts <= end_pts)
+            .map(|p| Packet { data: Arc::from(&p.data[..]), pts: p.pts, key: p.key })
+            .collect()
     }
 }
 
@@ -762,29 +785,30 @@ fn reject_reparse(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Snapshots the clip job and hands the expensive part (audio mixing, naming, muxing) to the save
-/// thread, so the real-time capture loop only clones packet handles and PCM windows. Returns
+/// thread, so the real-time capture loop only reads the buffered range and PCM windows. Returns
 /// `false` if the buffer holds no clip yet.
-fn save_clip(cfg: &Config, packets: &PacketRing, enc: &Encoder, au: &AudioState, now: i64, frame_dur: i64, notify: &Notify) -> bool {
-    let keep = cfg.seconds as i64 * 10_000_000;
+fn save_clip(
+    cfg: &Config,
+    buf: &PacketRing,
+    enc: &Encoder,
+    au: &AudioState,
+    now: i64,
+    frame_dur: i64,
+    notify: &Notify,
+) -> bool {
     let fail = |m: &str| {
         notify(Event::SaveFailed(m.into()));
         false
     };
-    let Some(video_type) = enc.type_blob() else { return fail("There's no video in the buffer yet") };
-    let min = now - keep;
-    let start = packets
-        .iter()
-        .rposition(|p| p.key && p.pts <= min)
-        .or_else(|| packets.iter().position(|p| p.key));
-    let Some(start) = start else { return fail("There's no video in the buffer yet") };
-    // Snapshot by `Arc` clone only: the payload copies happen on the save thread.
-    let pk: Vec<(Arc<Vec<u8>>, i64, bool)> =
-        packets.iter().skip(start).map(|p| (p.data.clone(), p.pts, p.key)).collect();
-    log(&format!("clip: {} frames, {} keyframes", pk.len(), pk.iter().filter(|p| p.2).count()));
-    let base = pk[0].1;
-    let end = pk.last().map_or(base, |p| p.1) + frame_dur;
-    // Cheap snapshots only: packet list, PCM windows, mixer settings, cue masks.
-    let audio = cfg.audio_on().then(|| AudioSnapshot::capture(cfg, au, frames_at(base)));
+    if enc.type_blob().is_none() {
+        return fail("There's no video in the buffer yet");
+    }
+    let Some(newest) = buf.newest() else { return fail("There's no video in the buffer yet") };
+    let keep = cfg.seconds as i64 * 10_000_000;
+    let pk = buf.read_range(now - keep, newest);
+    let Some(base) = pk.first().map(|p| p.pts) else { return fail("There's no video in the buffer yet") };
+    let end = pk.last().map_or(base, |p| p.pts) + frame_dur;
+    log(&format!("clip: {} frames, {} keyframes", pk.len(), pk.iter().filter(|p| p.key).count()));
     if au.game.pid().is_none() {
         if cfg.audio_enabled(AudioChannel::Game) {
             log("clip has no game audio: no game was detected");
@@ -793,38 +817,53 @@ fn save_clip(cfg: &Config, packets: &PacketRing, enc: &Encoder, au: &AudioState,
             log("black clip: \"Games only\" mode did not detect a fullscreen game");
         }
     }
+    queue_clip(cfg, enc, pk, base, end, au, frame_dur, notify)
+}
 
+/// Hands a finished packet list to the save thread: it claims the clip name, mixes audio and muxes.
+fn queue_clip(
+    cfg: &Config,
+    enc: &Encoder,
+    packets: Vec<Packet>,
+    base: i64,
+    end: i64,
+    au: &AudioState,
+    frame_dur: i64,
+    notify: &Notify,
+) -> bool {
+    let Some(video_type) = enc.type_blob() else { return false };
+    // Cheap snapshots only: PCM windows, mixer settings, cue masks.
+    let audio = cfg.audio_on().then(|| AudioSnapshot::capture(cfg, au, frames_at(base)));
     let dir = cfg.output_dir.clone();
     let stamp = crate::log::file_stamp();
-    let notify = notify.clone();
+    let thread_notify = notify.clone();
     let spawn = std::thread::Builder::new().name("clip-save".into()).spawn(move || {
         let path = match claim_clip_path(&dir, &stamp) {
             Ok(p) => p,
             Err(e) => {
                 log(&format!("failed to save clip: {e:?}"));
-                notify(Event::SaveFailed(e.to_string()));
+                thread_notify(Event::SaveFailed(e.to_string()));
                 return;
             }
         };
         let audio = audio.map(|a| mixed_audio(&a, frames_at(base), frames_at(end)));
-        let packets: Vec<Packet> = pk
-            .into_iter()
-            .map(|(data, pts, key)| Packet { data: Arc::from(&data[..]), pts, key })
-            .collect();
         match mux::write(mux::Job { path, video_type, packets, base, frame_dur, audio }) {
             Ok(p) => {
                 log(&format!("clip saved: {}", p.display()));
-                notify(Event::Saved(p));
+                thread_notify(Event::Saved(p));
             }
             Err(e) => {
                 log(&format!("failed to save clip: {e:?}"));
-                notify(Event::SaveFailed(e.to_string()));
+                thread_notify(Event::SaveFailed(e.to_string()));
             }
         }
     });
     match spawn {
         Ok(_) => true,
-        Err(e) => fail(&format!("couldn't start the save thread: {e}")),
+        Err(e) => {
+            notify(Event::SaveFailed(format!("couldn't start the save thread: {e}")));
+            false
+        }
     }
 }
 

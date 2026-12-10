@@ -218,23 +218,29 @@ pub fn wait_for_update_shutdown(
     }
 }
 
+/// App name in the tray tooltip; the dev build names itself so a side-by-side copy is obvious.
+#[cfg(feature = "dev")]
+const APP_NAME: &str = "clip [DEV]";
+#[cfg(not(feature = "dev"))]
+const APP_NAME: &str = "clip";
+
 pub fn tray_tooltip(cfg: &Config, running: bool, error: Option<&str>, game: Option<&str>) -> String {
     if !running {
-        return "clip · closed".into();
+        return format!("{APP_NAME} · closed");
     }
     if let Some(e) = error {
-        return format!("clip · error: {e}");
+        return format!("{APP_NAME} · error: {e}");
     }
     if cfg.enabled {
         if cfg.capture_mode == CaptureMode::GamesOnly && game.is_none() {
             return format!(
-                "clip · waiting for game · {} saves {}",
+                "{APP_NAME} · waiting for game · {} saves {}",
                 hotkey_name(cfg.hotkey_vk, cfg.hotkey_mods),
                 fmt_secs(cfg.seconds)
             );
         }
         let mut s = format!(
-            "clip · recording · {} saves {}",
+            "{APP_NAME} · recording · {} saves {}",
             hotkey_name(cfg.hotkey_vk, cfg.hotkey_mods),
             fmt_secs(cfg.seconds)
         );
@@ -243,7 +249,7 @@ pub fn tray_tooltip(cfg: &Config, running: bool, error: Option<&str>, game: Opti
         }
         s
     } else {
-        "clip · paused".into()
+        format!("{APP_NAME} · paused")
     }
 }
 

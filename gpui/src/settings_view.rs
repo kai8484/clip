@@ -24,7 +24,9 @@ use clip::app::keys::{hotkey_name, pressed_key};
 use clip::app::runtime::SharedApp;
 use clip::app::state::{FrontendConfig, MicDevice, RecorderState};
 use clip::app::update::{UpdateState, UpdateStatus};
-use clip::config::{self, AudioChannel, CaptureMode, Config, GlobalAction, MAX_MBPS, MAX_SECONDS, MIN_MBPS};
+use clip::config::{
+    self, AudioChannel, CaptureMode, Config, GlobalAction, MAX_MBPS, MAX_SECONDS, MIN_MBPS,
+};
 
 use crate::theme::{DANGER, FS_CAP, FS_SM, MUTED, TEXT};
 use crate::widgets::{
@@ -130,7 +132,10 @@ fn estimate_clip_size(cfg: &FrontendConfig) -> String {
     } else {
         0.0
     };
-    let total_mb = (cfg.bitrate_mbps as f64 + audio_mbps) * cfg.seconds as f64 / 8.0;
+    fmt_size((cfg.bitrate_mbps as f64 + audio_mbps) * cfg.seconds as f64 / 8.0)
+}
+
+fn fmt_size(total_mb: f64) -> String {
     if total_mb >= 1024.0 {
         format!("~{:.2} GB", total_mb / 1024.0)
     } else if total_mb >= 100.0 {

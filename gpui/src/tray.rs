@@ -160,5 +160,26 @@ fn tray_icon() -> Result<Icon, Box<dyn Error>> {
         png::ColorType::Grayscale => data.iter().flat_map(|&v| [v, v, v, 0xFF]).collect(),
         png::ColorType::Indexed => return Err("indexed png survived EXPAND".into()),
     };
+    #[cfg(feature = "dev")]
+    let rgba = tint_dev(rgba);
     Ok(Icon::from_rgba(rgba, frame.width, frame.height)?)
+}
+
+/// Dev builds recolour the tray icon amber so it is told apart from an installed copy at a glance.
+/// Each pixel keeps its luminance and alpha, so the glyph stays as legible as the original.
+#[cfg(feature = "dev")]
+fn tint_dev(rgba: Vec<u8>) -> Vec<u8> {
+    // Amber used for the dev icon: white areas of the source become this hue.
+    const AMBER: [f32; 3] = [255.0, 176.0, 32.0];
+    rgba.chunks_exact(4)
+        .flat_map(|p| {
+            let l = (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0;
+            [
+                (AMBER[0] * l) as u8,
+                (AMBER[1] * l) as u8,
+                (AMBER[2] * l) as u8,
+                p[3],
+            ]
+        })
+        .collect()
 }

@@ -1,9 +1,7 @@
-//! Modal dialogs: the first-run install wizard, clip rename and a generic confirm prompt.
+//! Modal dialogs: clip rename and a generic confirm prompt.
 //!
 //! Each modal is its own entity so its inputs, busy state and errors stay local; results travel
 //! back to the shell as events (`EventEmitter`), which keeps `shell.rs` free of dialog plumbing.
-
-use std::path::PathBuf;
 
 use gpui::prelude::*;
 
@@ -13,14 +11,13 @@ use gpui::{
 };
 
 use clip::app::clips::ClipEntry;
-use clip::app::install;
-use clip::app::runtime::{InstallRequest, SharedApp};
+use clip::app::runtime::SharedApp;
 
 use crate::theme::{
-    BORDER, CONTROL, FS_CAP, FS_MD, FS_SM, FS_TITLE, MUTED, OVERLAY, RADIUS, SURFACE, TEXT,
+    BORDER, CONTROL, FS_MD, FS_SM, FS_TITLE, MUTED, OVERLAY, RADIUS, SURFACE, TEXT,
 };
 use crate::widgets::{
-    button, checkbox, error_text, hint_text, spawn_bg, ButtonSize, ButtonVariant, Check, TextField,
+    button, checkbox, error_text, spawn_bg, ButtonSize, ButtonVariant, Check, TextField,
 };
 
 // ---- shared chrome ------------------------------------------------------------------------
@@ -82,15 +79,6 @@ pub fn card_footer() -> Div {
         .pt_1()
 }
 
-fn field_label(text: impl Into<SharedString>) -> Div {
-    div()
-        .flex_shrink_0()
-        .text_size(px(FS_CAP))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(rgb(MUTED))
-        .child(text.into())
-}
-
 fn extension_badge(text: SharedString) -> Div {
     div()
         .flex()
@@ -106,224 +94,6 @@ fn extension_badge(text: SharedString) -> Div {
         .text_size(px(FS_SM))
         .text_color(rgb(MUTED))
         .child(text)
-}
-
-// ---- install wizard -----------------------------------------------------------------------
-
-pub enum InstallEvent {
-    /// Setup finished inside this process (`None`) or an installed copy must be launched.
-    Installed {
-        handoff: Option<(PathBuf, PathBuf)>,
-    },
-    Exit,
-}
-
-/// First-run wizard. Non-dismissible: Escape does nothing and there is no scrim click handler.
-pub struct InstallModal {
-    core: SharedApp,
-    dir: gpui::Entity<TextField>,
-    options: install::InstallOptions,
-    error: Option<SharedString>,
-    busy: bool,
-    focus: FocusHandle,
-}
-
-impl EventEmitter<InstallEvent> for InstallModal {}
-
-impl InstallModal {
-    pub fn new(core: &SharedApp, cx: &mut Context<Self>) -> Self {
-        let default_dir = install::default_install_dir().display().to_string();
-        let dir = cx.new(|cx| {
-            let mut field = TextField::new("Install folder", cx).with_id("install-dir");
-            field.set_value(&default_dir);
-            field.select_all();
-            field
-        });
-        Self {
-            core: core.clone(),
-            dir,
-            options: install::InstallOptions { create_shortcut: true, start_with_windows: true },
-            error: None,
-            busy: false,
-            focus: cx.focus_handle(),
-        }
-    }
-
-    /// The install folder field, so the shell can focus it once the wizard is up.
-    pub fn field(&self) -> &gpui::Entity<TextField> {
-        &self.dir
-    }
-
-    fn start_install(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        let dir = self.dir.read(cx).value().trim().to_string();
-        if dir.is_empty() {
-            self.error = Some("Choose a folder to install clip.".into());
-            cx.notify();
-            return;
-        }
-        self.busy = true;
-        self.error = None;
-        cx.notify();
-
-        let core = self.core.clone();
-        let options = self.options;
-        spawn_bg(
-            cx,
-            move || {
-                let current_exe = std::env::current_exe()
-                    .map_err(|e| format!("Could not locate clip.exe: {e}"))?;
-                core.install_app_core(
-                    &current_exe,
-                    &InstallRequest {
-                        dir,
-                        shortcut: options.create_shortcut,
-                        start_with_windows: options.start_with_windows,
-                    },
-                )
-            },
-            |this, result, cx| {
-                this.busy = false;
-                match result {
-                    Ok(handoff) => cx.emit(InstallEvent::Installed { handoff }),
-                    Err(e) => {
-                        this.error = Some(SharedString::from(e));
-                        cx.notify();
-                    }
-                }
-            },
-        );
-    }
-
-    fn browse(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.dir.read(cx).value().trim().to_string();
-        spawn_bg(
-            cx,
-            move || {
-                let mut dialog = rfd::FileDialog::new().set_title("Install clip in…");
-                let dir = PathBuf::from(&current);
-                if dir.is_dir() {
-                    dialog = dialog.set_directory(dir);
-                }
-                dialog
-                    .pick_folder()
-                    .map(|p| install::normalize_install_dir(&p).display().to_string())
-            },
-            |this, picked, cx| {
-                let Some(picked) = picked else { return };
-                this.dir.update(cx, |field, cx| {
-                    field.set_value(&picked);
-                    cx.notify();
-                });
-                this.error = None;
-                cx.notify();
-            },
-        );
-    }
-
-    fn render_footer(&self, cx: &mut Context<Self>) -> Div {
-        let exit = button(
-            "btn-install-exit",
-            "Exit",
-            ButtonVariant::Secondary,
-            ButtonSize::Modal,
-            self.busy,
-            cx.listener(|_, _: &gpui::ClickEvent, _, cx| {
-                cx.emit(InstallEvent::Exit);
-            }),
-        );
-        let install = button(
-            "btn-install-confirm",
-            if self.busy {
-                "Installing…"
-            } else {
-                "Install"
-            },
-            ButtonVariant::Primary,
-            ButtonSize::Modal,
-            self.busy,
-            cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
-                this.start_install(window, cx);
-            }),
-        );
-        card_footer().child(exit).child(install)
-    }
-}
-
-impl Render for InstallModal {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.busy;
-        let browse = button(
-            "btn-install-browse",
-            "Change install folder",
-            ButtonVariant::Secondary,
-            ButtonSize::Xs,
-            busy,
-            cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
-                this.browse(window, cx);
-            }),
-        );
-        let shortcut = checkbox(
-            "chk-install-shortcut",
-            Check::enabled(self.options.create_shortcut).with_disabled(busy),
-            "Add Start Menu shortcut",
-            cx.processor(|this, value: bool, _, cx| {
-                this.options.create_shortcut = value;
-                cx.notify();
-            }),
-        );
-        let autostart = checkbox(
-            "chk-install-autostart",
-            Check::enabled(self.options.start_with_windows).with_disabled(busy),
-            "Start with Windows",
-            cx.processor(|this, value: bool, _, cx| {
-                this.options.start_with_windows = value;
-                cx.notify();
-            }),
-        );
-
-        scrim("modal-install")
-            .items_center()
-            .child(
-                card()
-                    .track_focus(&self.focus)
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        // The wizard has no cancel path, so only Enter is handled here.
-                        if event.keystroke.key == "enter" && !this.busy {
-                            this.start_install(window, cx);
-                        }
-                    }))
-                    .child(card_header(
-                        "Install clip",
-                        Some("Choose where to install clip. Everything needed stays in this folder.".into()),
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(field_label("Install folder"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .w_full()
-                                    .child(self.dir.clone())
-                                    .child(browse),
-                            ),
-                    )
-                    .child(hint_text(
-                        "Defaults to %LocalAppData%\\Programs\\clip (standard per-user folder, no admin needed).",
-                    ))
-                    .child(div().flex().flex_col().gap_2().child(shortcut).child(autostart))
-                    .child(error_text(self.error.clone()))
-                    .child(self.render_footer(cx)),
-            )
-            .into_any_element()
-    }
 }
 
 // ---- rename -------------------------------------------------------------------------------

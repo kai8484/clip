@@ -1,6 +1,6 @@
 [package]
 name = "clip-gpui"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "clip instant-replay recorder (GPUI UI)"
@@ -38,3 +38,5 @@ windows = { version = "0.58", features = [
 [features]
 # Windowless test modes (--test, --test-audio, ...), excluded from release builds.
 devtools = ["clip/devtools"]
+# Dev build: side-by-side with an installed copy, amber tray icon and `clip [DEV]` branding.
+dev = ["clip/dev"]

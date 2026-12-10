@@ -77,27 +77,6 @@ pub fn random_share_slug() -> Res<String> {
     Ok(base64url_no_pad(&buf))
 }
 
-/// Converts a clip filename stem into a URL-safe Worker slug matching `[A-Za-z0-9_-]{1,80}`.
-pub fn slugify(stem: &str) -> String {
-    let (mut out, mut dash) = (String::with_capacity(stem.len().min(72)), false);
-    for ch in stem.chars() {
-        if out.len() >= 72 {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            out.push(ch);
-            dash = false;
-        } else if matches!(ch, '-' | ' ' | '.') && !out.is_empty() && !dash {
-            out.push('-');
-            dash = true;
-        }
-    }
-    match out.trim_matches(['-', '_']) {
-        "" => "clip".to_string(),
-        trimmed => trimmed.to_string(),
-    }
-}
-
 fn base64url_no_pad(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
@@ -985,14 +964,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slugify_keeps_clean_slugs_and_sanitizes_spaces() {
-        assert_eq!(slugify("clip_2026-11-21_17-46-21"), "clip_2026-11-21_17-46-21");
-        assert_eq!(slugify("sick clutch 2.0"), "sick-clutch-2-0");
-        assert_eq!(slugify("  ---hello___world!!  "), "hello___world");
-        assert_eq!(slugify("???"), "clip");
-    }
-
-    #[test]
     fn base64url_no_pad_matches_rfc4648_vectors() {
         assert_eq!(base64url_no_pad(b""), "");
         assert_eq!(base64url_no_pad(b"f"), "Zg");
@@ -1009,7 +980,6 @@ mod tests {
         let slug = random_share_slug().unwrap();
         assert_eq!(slug.len(), 12);
         assert!(slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
-        assert!(slugify(&slug).len() <= 80);
     }
 
     #[test]
