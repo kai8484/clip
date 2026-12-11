@@ -33,11 +33,11 @@ use windows::Win32::Media::MediaFoundation::{
     MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
     MF_E_TOPO_CODEC_NOT_FOUND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_SA_D3D11_AWARE, MF_SA_D3D11_BINDFLAGS, MF_SINK_WRITER_D3D_MANAGER,
     MF_SINK_WRITER_DISABLE_THROTTLING, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_TRANSCODE_CONTAINERTYPE,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE, MF_TRANSCODE_CONTAINERTYPE,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
@@ -1249,6 +1249,7 @@ struct VideoFeed {
 struct AudioFeed {
     reader: IMFSourceReader,
     sink: u32,
+    base: i64,
     emitted: i64,
     next: Option<AudioPacket>,
 }
@@ -1302,7 +1303,8 @@ impl Transcode {
         }
         let url = windows::core::HSTRING::from(out.as_os_str());
         let writer = unsafe { MFCreateSinkWriterFromURL(&url, None, &attrs) }.map_err(err)?;
-        let video_type = h264_type(w, h, rate).map_err(err)?;
+        let bitrate = source_video_bitrate(src, &reader, &native, has_audio, w, h, rate);
+        let video_type = h264_type(w, h, rate, bitrate).map_err(err)?;
         let video_sink = unsafe { writer.AddStream(&video_type) }.map_err(err)?;
         unsafe { writer.SetInputMediaType(video_sink, &nv12, None) }.map_err(err)?;
         let mut audio = audio.take().map(|reader| Self::audio_feed(&writer, reader)).transpose()?;
@@ -1310,7 +1312,10 @@ impl Transcode {
 
         if let Some(feed) = audio.as_mut() {
             unsafe { library::seek(&feed.reader, range.start) }.map_err(|e| e.to_string())?;
-            feed.next = next_audio(&feed.reader, &range, 0)?;
+            feed.next = next_audio(&feed.reader, &range, 0, 0)?;
+            if let Some(first) = feed.next.as_ref() {
+                feed.base = first.rel;
+            }
         }
         unsafe { library::seek(&reader, range.start) }.map_err(|e| e.to_string())?;
         let frame_dur = (10_000_000.0 / fps) as i64;
@@ -1332,7 +1337,7 @@ impl Transcode {
         let pcm = unsafe { mf::pcm_type() }.map_err(|e| e.to_string())?;
         let sink = unsafe { writer.AddStream(&aac) }.map_err(err)?;
         unsafe { writer.SetInputMediaType(sink, &pcm, None) }.map_err(err)?;
-        Ok(AudioFeed { reader, sink, emitted: 0, next: None })
+        Ok(AudioFeed { reader, sink, base: 0, emitted: 0, next: None })
     }
 
     /// Writes the next sample; `false` once both streams have ended.
@@ -1349,7 +1354,7 @@ impl Transcode {
         let audio = self.audio.as_ref().and_then(|a| a.next.as_ref());
         match (self.video.next.as_ref(), audio) {
             (None, None) => None,
-            (Some(v), Some(a)) => Some(if v.pts - self.range.start <= a.pts { Stream::Video } else { Stream::Audio }),
+            (Some(v), Some(a)) => Some(if v.pts - self.range.start <= a.rel { Stream::Video } else { Stream::Audio }),
             (Some(_), None) => Some(Stream::Video),
             (None, Some(_)) => Some(Stream::Audio),
         }
@@ -1378,7 +1383,7 @@ impl Transcode {
         let Some(packet) = feed.next.take() else { return Ok(()) };
         write_audio(&self.writer, feed.sink, packet.rel, &packet.sample, packet.frames.clone())?;
         feed.emitted += packet.frames.len() as i64;
-        feed.next = next_audio(&feed.reader, &self.range, feed.emitted)?;
+        feed.next = next_audio(&feed.reader, &self.range, feed.base, feed.emitted)?;
         Ok(())
     }
 
@@ -1417,12 +1422,12 @@ fn nv12_type(w: u32, h: u32, rate: u64) -> windows::core::Result<IMFMediaType> {
     Ok(t)
 }
 
-/// H.264 output type matching the source geometry.
-fn h264_type(w: u32, h: u32, rate: u64) -> windows::core::Result<IMFMediaType> {
+/// H.264 output type matching the source geometry and bitrate ceiling.
+fn h264_type(w: u32, h: u32, rate: u64, bitrate: u32) -> windows::core::Result<IMFMediaType> {
     let t = nv12_type(w, h, rate)?;
     unsafe { t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264) }?;
     unsafe { t.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32) }?;
-    unsafe { t.SetUINT32(&MF_MT_AVG_BITRATE, h264_bitrate(w, h, rate)) }?;
+    unsafe { t.SetUINT32(&MF_MT_AVG_BITRATE, bitrate) }?;
     Ok(t)
 }
 
@@ -1430,6 +1435,37 @@ fn h264_type(w: u32, h: u32, rate: u64) -> windows::core::Result<IMFMediaType> {
 fn h264_bitrate(w: u32, h: u32, rate: u64) -> u32 {
     let fps = f64::from(fps_of(rate)).clamp(1.0, 240.0);
     (f64::from(w) * f64::from(h) * fps * 0.1).clamp(2_000_000.0, 24_000_000.0) as u32
+}
+
+/// Caps the export bitrate to the source clip's average video bitrate so a trim does not bloat.
+fn source_video_bitrate(
+    src: &Path,
+    reader: &IMFSourceReader,
+    native: &IMFMediaType,
+    has_audio: bool,
+    w: u32,
+    h: u32,
+    rate: u64,
+) -> u32 {
+    let fallback = h264_bitrate(w, h, rate);
+    let native_bps = unsafe { native.GetUINT32(&MF_MT_AVG_BITRATE) }.ok().filter(|&b| b > 0);
+    let file_bps = std::fs::metadata(src).ok().and_then(|m| {
+        let dur = reader_duration_ticks(reader)?;
+        let total = u128::from(m.len()) * 8 * 10_000_000 / u128::from(dur);
+        let audio = if has_audio { 192_000u128 } else { 0 };
+        u32::try_from(total.saturating_sub(audio)).ok().filter(|&b| b > 0)
+    });
+    clamp_export_bitrate(file_bps.or(native_bps), fallback)
+}
+
+fn reader_duration_ticks(reader: &IMFSourceReader) -> Option<u64> {
+    let prop = unsafe { reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION) }.ok()?;
+    let ticks = u64::try_from(&prop).ok()?;
+    (ticks > 0).then_some(ticks)
+}
+
+fn clamp_export_bitrate(source_bps: Option<u32>, fallback: u32) -> u32 {
+    source_bps.map_or(fallback, |bps| bps.min(fallback).max(500_000))
 }
 
 /// Next video frame inside `range`, clamped to the trimmed duration.
@@ -1462,7 +1498,7 @@ fn next_video(r: &IMFSourceReader, range: &Range<i64>, frame_dur: i64) -> Result
 ///
 /// The chunk is returned as the source reader's own sample plus the frame window to write, so the
 /// export loop never copies PCM into an intermediate `Vec`.
-fn next_audio(r: &IMFSourceReader, range: &Range<i64>, emitted: i64) -> Result<Option<AudioPacket>, String> {
+fn next_audio(r: &IMFSourceReader, range: &Range<i64>, base: i64, emitted: i64) -> Result<Option<AudioPacket>, String> {
     loop {
         let (mut flags, mut pts, mut sample) = (0u32, 0i64, None);
         unsafe { r.ReadSample(AUDIO, 0, None, Some(&raw mut flags), Some(&raw mut pts), Some(&raw mut sample)) }
@@ -1496,10 +1532,17 @@ fn next_audio(r: &IMFSourceReader, range: &Range<i64>, emitted: i64) -> Result<O
         let rel = if emitted == 0 {
             (pts + mf::time_of(first) - range.start).max(0)
         } else {
-            mf::time_of(emitted)
+            base + mf::time_of(emitted)
         };
         return Ok(Some(AudioPacket { pts, rel, sample, frames: first as usize..last as usize }));
     }
+}
+
+/// Converts a stereo frame range into the corresponding interleaved `i16` sample slice.
+fn pcm_window<'a>(samples: &'a [i16], frames: &Range<usize>) -> Option<&'a [i16]> {
+    let start = frames.start.checked_mul(2)?;
+    let end = frames.end.checked_mul(2)?;
+    samples.get(start..end)
 }
 
 /// Writes the frame window of a decoded PCM chunk to the AAC encoder straight from the source
@@ -1511,7 +1554,7 @@ fn write_audio(
     sample: &IMFSample,
     frames: Range<usize>,
 ) -> Result<(), String> {
-    let written = with_sample_bytes(sample, |bytes| match pcm_frames(bytes).get(frames) {
+    let written = with_sample_bytes(sample, |bytes| match pcm_window(pcm_frames(bytes), &frames) {
         Some(window) => queue_pcm(writer, stream, rel, window),
         None => Ok(()),
     })?;
@@ -1586,6 +1629,22 @@ mod tests {
         assert!(validate_trim_range(5_000, 4_000).is_err());
         assert!(validate_trim_range(1_000, 1_199).is_err());
         assert!(validate_trim_range(1_000, 1_200).is_ok());
+    }
+
+    #[test]
+    fn pcm_window_slices_stereo_frames() {
+        let stereo: Vec<i16> = vec![10, -10, 20, -20, 30, -30, 40, -40];
+        assert_eq!(pcm_window(&stereo, &(0..4)), Some(&stereo[..]));
+        assert_eq!(pcm_window(&stereo, &(1..3)), Some(&[20, -20, 30, -30][..]));
+        assert_eq!(pcm_window(&stereo, &(2..5)), None);
+    }
+
+    #[test]
+    fn clamp_export_bitrate_respects_source() {
+        assert_eq!(clamp_export_bitrate(Some(2_000_000), 12_441_600), 2_000_000);
+        assert_eq!(clamp_export_bitrate(Some(40_000_000), 12_441_600), 12_441_600);
+        assert_eq!(clamp_export_bitrate(Some(100_000), 12_441_600), 500_000);
+        assert_eq!(clamp_export_bitrate(None, 12_441_600), 12_441_600);
     }
 
 }
