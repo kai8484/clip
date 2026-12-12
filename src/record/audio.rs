@@ -494,24 +494,28 @@ impl AudioBuf {
     /// Appends one WASAPI packet or silence marker at timeline position `pos`.
     pub fn push_at(&mut self, pos: i64, samples: Option<&[i16]>, frames: usize) {
         // Floor of the history: a gap only becomes silence once real audio is dropped for it.
-        // `end_frame` tracks `max(pos + frames)`, so blocks/tail can start anywhere in the ring.
+        // `end_frame` tracks the timeline position across blocks, tail, and silent gaps.
         if self.blocks.is_empty() && self.tail.is_empty() && self.end_frame == 0 {
             self.tail_start = pos;
             self.end_frame = pos;
         }
         let mut skip = 0usize;
-        if pos < self.end_frame - RATE / 50 {
-            // Overlapping frames: drop the already-buffered prefix.
+        let at = if pos < self.end_frame - RATE / 50 {
+            // Overlapping frames beyond jitter tolerance: drop the already-buffered prefix.
             skip = ((self.end_frame - pos) as usize).min(frames);
+            pos + skip as i64
         } else if pos > self.end_frame + RATE / 100 {
             // Silence or sleep/QPC gap: seal what we have and store no zeros for the hole.
             self.flush_tail();
-        }
+            pos
+        } else {
+            // Within QPC jitter tolerance: keep packets seamlessly contiguous so minor
+            // timestamp jitter never introduces 1-10 sample zero-drops or overlapped spikes.
+            self.end_frame
+        };
         if let Some(s) = samples {
             let slice = s.get(skip * 2..).unwrap_or(&[]);
             if !slice.is_empty() {
-                let at = pos + skip as i64;
-                // Keep `tail` contiguous; a small discontinuity starts a new block.
                 if !self.tail.is_empty() && at != self.tail_start + (self.tail.len() / 2) as i64 {
                     self.flush_tail();
                 }
@@ -530,9 +534,11 @@ impl AudioBuf {
                     self.tail_start += BLOCK_FRAMES as i64;
                 }
             }
+            self.end_frame = self.end_frame.max(at + (slice.len() / 2) as i64);
+        } else {
+            // `None` stores nothing: the gap stays absent and the timeline still advances.
+            self.end_frame = self.end_frame.max(pos + frames as i64);
         }
-        // `None` stores nothing: the gap stays absent and the timeline below still advances.
-        self.end_frame = self.end_frame.max(pos + frames as i64);
     }
 
     /// Seals the mutable tail into an immutable block.
@@ -772,5 +778,20 @@ mod tests {
             mix_slice(&mut snap, b.start, &b.samples, late, 1.0);
         }
         assert_eq!(snap, out);
+    }
+
+    #[test]
+    fn qpc_jitter_stays_contiguous() {
+        let mut buf = AudioBuf::default();
+        let pcm = vec![1000i16; 480 * 2];
+        // Simulate 10 packets with +/-4 frame QPC jitter: must stay gap-free and overlap-free.
+        let jitters = [0i64, 3, -4, 2, -3, 4, -2, 1, -1, 3];
+        for (i, &j) in jitters.iter().enumerate() {
+            buf.push_at(i as i64 * 480 + j, Some(&pcm), 480);
+        }
+        let mut out = vec![0f32; 480 * 10 * 2];
+        buf.mix_into(&mut out, 0, 1.0);
+        assert!(out.iter().all(|&x| x == 1000.0), "jitter must not create zero-drops or 2x overlap spikes");
+        assert!(buf.blocks.is_empty(), "contiguous jittered packets stay in one tail");
     }
 }
