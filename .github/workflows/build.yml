@@ -24,6 +24,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: clip-ci
           key: ${{ hashFiles('.github/workflows/build.yml') }}
 
       # gpui compiles its HLSL shaders with the Windows SDK's fxc.exe; the runner only has it on
@@ -57,7 +58,8 @@ jobs:
         run: cargo clippy --workspace --locked --features devtools -- -D warnings
 
       - name: Build release
-        run: cargo build --release --workspace --locked
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        run: cargo build --release -p clip-gpui --bin clip --locked
 
       # The tag is the release contract: v0.1.0 (or the short form v0.1) must match Cargo.toml,
       # otherwise the updater would advertise a version the binary does not carry.
