@@ -520,6 +520,12 @@ impl AudioBuf {
                     self.flush_tail();
                 }
                 if self.tail.is_empty() {
+                    // Loopback drivers can deliver all-zero PCM without the SILENT flag.
+                    // Check only at block boundaries to avoid fragmenting active audio.
+                    if slice.iter().all(|&sample| sample == 0) {
+                        self.end_frame = self.end_frame.max(at + (slice.len() / 2) as i64);
+                        return;
+                    }
                     self.tail_start = at;
                     // One block's worth of room: the tail then reuses it instead of regrowing
                     // (and recopying) from zero every 0.5 s.
@@ -736,6 +742,20 @@ mod tests {
         std::hint::black_box(&out);
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         println!("BENCH audio_downmix: 10_000 x 480 stereo frames in {ms:.3}ms");
+    }
+
+    #[test]
+    fn zero_pcm_without_silent_flag_keeps_time_without_storage() {
+        let mut buf = AudioBuf::default();
+        for i in 0..1500 {
+            buf.push_at(i * 480, Some(&[0; 960]), 480);
+        }
+        assert_eq!(buf.end(), 720_000);
+        assert_eq!(buf.debug_heap_bytes(), (0, 0));
+        buf.push_at(720_000, Some(&[0, -1]), 1);
+        let mut out = [0.0; 4];
+        buf.mix_into(&mut out, 719_999, 1.0);
+        assert_eq!(out, [0.0, 0.0, 0.0, -1.0]);
     }
 
     #[test]

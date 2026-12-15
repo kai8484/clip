@@ -16,7 +16,7 @@ use super::audio::{self, Audio, AudioBlock, AudioBuf, Source};
 use super::capture::{Aim, Capture};
 use super::clock::{now_100ns, Timer};
 use super::convert::Converter;
-use super::encoder::{Encoder, Packet};
+use super::encoder::{Encoder, Packet, HOLD_INTERVAL};
 use super::{game, mux};
 use crate::config::{AudioChannel, CaptureMode, Config};
 use crate::log::log;
@@ -336,6 +336,46 @@ fn aim_at_game(
     }
 }
 
+/// None denotes the black privacy frame. A desktop update or visibility
+/// transition always goes through immediately, even during a long static run.
+#[derive(Default)]
+struct Cadence {
+    last: Option<(Option<u64>, i64)>,
+}
+
+impl Cadence {
+    /// If the last frame has been returned and we have an input credit,
+    /// no encoder events are needed until the next submission.
+    fn needs_poll(&self, enc: &Encoder, now: i64) -> bool {
+        enc.pending_input == 0 || self.last.is_none_or(|(_, sent)| !enc.can_hold(sent, now))
+    }
+
+    fn wake(&self, next: i64, frame: i64, fps: u32, visible: bool) -> i64 {
+        if visible {
+            return next;
+        }
+        let check = next + frame * (fps / 15).saturating_sub(1) as i64;
+        // A 15 Hz visibility check does not evenly divide the 2 Hz refresh.
+        // Wake on the actual refresh frame to keep keyframes on the same grid.
+        match self.last {
+            Some((None, sent)) => check.min((sent + frame * i64::from(fps / 2)).max(next)),
+            _ => next,
+        }
+    }
+
+    fn due(&mut self, source: Option<u64>, pts: i64, frame: i64, ready: bool) -> bool {
+        if let Some((prev, sent)) = self.last {
+            // Round to the frame grid (30 fps is 333333 ticks). Keep feeding
+            // drivers that buffer input or fail to honor forced keyframes.
+            if source == prev && pts - sent + frame / 2 < HOLD_INTERVAL && ready {
+                return false;
+            }
+        }
+        self.last = Some((source, pts));
+        true
+    }
+}
+
 /// `restarted`: game monitor that triggered a restart (already opened at its resolution).
 fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Option<HMONITOR>) -> Result<End> {
     // Held for the session only: Media Foundation (and its thread pool) is idle while waiting for a game.
@@ -360,6 +400,7 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
     notify(Event::Started(enc.name.clone()));
 
     let mut conv: Option<Converter> = None;
+    let mut cadence = Cadence::default();
     let timer = Timer::new();
     let t0 = now_100ns();
     let mut au = AudioState {
@@ -402,10 +443,16 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
         if let Some(end) = aim_at_game(&mut cap, &au, &mut game_monitor, &mut next_aim, now) {
             return Ok(end);
         }
+        // Drain encoder events first so a busy encoder costs no desktop texture copy.
+        if cadence.needs_poll(&enc, now) {
+            enc.poll(&mut out)?;
+            buf.slots.extend(out.drain(..));
+        }
+
         // Alt-tabbed in "Games only" mode: the frame would be replaced by black anyway, so skip
         // `AcquireNextFrame`/`CopyResource` and let the GPU go idle.
         let visible = cfg.capture_mode == CaptureMode::Screen || au.game.visible();
-        if conv.is_none() || visible {
+        if now >= next_frame && enc.pending_input > 0 && (conv.is_none() || visible) {
             cap.poll(now)?;
         }
         if let Some(f) = &cap.latest {
@@ -424,25 +471,22 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
         au.desktop.poll(t0);
         au.mic.poll(t0);
 
-        enc.poll(&mut out)?;
-        // Copy each frame into a recycled ring buffer: the encoder's per-frame `Arc` is released
-        // right away, and the ring reuses its own payload buffers for the whole session.
-        for p in out.drain(..) {
-            buf.push(&p.data, p.pts, p.key);
-        }
-
         if now >= next_frame {
             let pts = (now / frame_dur) * frame_dur;
             if let Some(c) = conv.as_mut() {
                 // Only convert if the encoder requested input; skip frame if encoder is busy.
-                if enc.pending_input > 0 {
-                    let seq = cap.frame_seq;
+                let seq = cap.frame_seq;
+                let ready = !cadence.needs_poll(&enc, now);
+                if enc.pending_input > 0 && cadence.due(visible.then_some(seq), pts, frame_dur, ready) {
                     let tex = if visible { c.convert(seq)? } else { c.black()? };
                     if visible && probe_at.is_some_and(|t| now >= t) {
                         probe_at = None;
                         log(&c.probe(&tex));
                     }
                     enc.feed(&tex, pts, frame_dur)?;
+                } else if enc.pending_input > 0 {
+                    // Only stretch a confirmed duplicate, never a stalled encoder.
+                    buf.held_until = pts + frame_dur;
                 }
             }
             next_frame = pts + frame_dur;
@@ -452,58 +496,36 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
         trim_video(&mut buf, now - keep, &mut next_key);
         au.masks.retain(|m| m.1 > now - keep - 20_000_000);
 
-        timer.sleep(next_frame - (now_100ns() - t0));
+        // Hidden windows need no desktop polling. Keep checking for a return
+        // at least every 67 ms, and continue draining audio and encoder events.
+        let wake = cadence.wake(next_frame, frame_dur, fps, visible);
+        timer.sleep(wake - (now_100ns() - t0));
     }
 }
 
-/// One video packet in the retention ring, backed by a pooled payload buffer.
-///
-/// `Arc` (not `Vec`) so a save can snapshot the ring with cheap reference clones instead of
-/// copying every frame on the capture thread.
-struct RingPacket {
-    data: Arc<Vec<u8>>,
-    pts: i64,
-    key: bool,
-}
-
-/// Video packet ring with a free list of payload buffers.
-///
-/// Frames arrive from the encoder as fresh `Arc<[u8]>` allocations. Copying them into recycled
-/// buffers and releasing the `Arc` right away means the ring's payload memory (buffer and `Arc`
-/// header alike) is allocated once and reused for the whole session instead of churning every frame.
+/// A save shares the encoder's immutable payloads with the live ring.
 #[derive(Default)]
 struct PacketRing {
-    slots: VecDeque<RingPacket>,
-    free: Vec<Arc<Vec<u8>>>,
+    slots: VecDeque<Packet>,
+    held_until: i64,
 }
 
 impl PacketRing {
+    fn last_duration(&self, newest: i64, frame: i64) -> i64 {
+        frame.max(self.held_until - newest)
+    }
+
+    #[cfg(test)]
     fn push(&mut self, data: &[u8], pts: i64, key: bool) {
-        let mut buf = self.free.pop().unwrap_or_else(|| Arc::new(Vec::new()));
-        match Arc::get_mut(&mut buf) {
-            Some(v) => {
-                v.clear();
-                v.extend_from_slice(data);
-            }
-            // Still referenced by a save snapshot: take a fresh buffer instead of copying.
-            None => buf = Arc::new(data.to_vec()),
-        }
-        self.slots.push_back(RingPacket { data: buf, pts, key });
+        self.slots.push_back(Packet { data: Arc::from(data), pts, key });
     }
 
-    fn recycle(&mut self, buf: Arc<Vec<u8>>) {
-        // Keep the allocation; the next frame clears and overwrites it in place.
-        self.free.push(buf);
-    }
-
-    fn front(&self) -> Option<&RingPacket> {
+    fn front(&self) -> Option<&Packet> {
         self.slots.front()
     }
 
     fn pop_front(&mut self) {
-        if let Some(p) = self.slots.pop_front() {
-            self.recycle(p.data);
-        }
+        self.slots.pop_front();
     }
 
     fn len(&self) -> usize {
@@ -515,14 +537,10 @@ impl PacketRing {
     }
 
     fn drain_front(&mut self, n: usize) {
-        // Split the borrows so drained buffers go straight back to the free list.
-        let (slots, free) = (&mut self.slots, &mut self.free);
-        for p in slots.drain(..n) {
-            free.push(p.data);
-        }
+        self.slots.drain(..n);
     }
 
-    fn iter(&self) -> std::collections::vec_deque::Iter<'_, RingPacket> {
+    fn iter(&self) -> std::collections::vec_deque::Iter<'_, Packet> {
         self.slots.iter()
     }
 
@@ -538,11 +556,9 @@ impl PacketRing {
             .rposition(|p| p.key && p.pts <= min_pts)
             .or_else(|| self.iter().position(|p| p.key));
         let Some(start) = start else { return Vec::new() };
-        self.iter()
-            .skip(start)
-            .take_while(|p| p.pts <= end_pts)
-            .map(|p| Packet { data: Arc::from(&p.data[..]), pts: p.pts, key: p.key })
-            .collect()
+        let mut packets = Vec::with_capacity(self.len() - start);
+        packets.extend(self.slots.range(start..).take_while(|p| p.pts <= end_pts).cloned());
+        packets
     }
 }
 
@@ -607,7 +623,12 @@ impl AudioWindow {
 
     /// Same contract as `AudioBuf::mix_into`, mixing the snapshot instead of the live ring.
     fn mix_into(&self, out: &mut [f32], from: i64, gain: f32) {
-        for b in &self.blocks {
+        let end = from + (out.len() / 2) as i64;
+        let first = self.blocks.partition_point(|b| b.start + (b.samples.len() / 2) as i64 <= from);
+        for b in &self.blocks[first..] {
+            if b.start >= end {
+                break;
+            }
             audio::mix_slice(out, b.start, &b.samples, from, gain);
         }
     }
@@ -636,12 +657,38 @@ impl AudioSnapshot {
     }
 }
 
+#[cfg(test)]
+pub(super) fn benchmark_audio(frames: usize, active: bool) -> Option<Vec<i16>> {
+    let mut buf = AudioBuf::default();
+    let pcm: Vec<i16> = (0..frames).flat_map(|i| {
+        let sample = if active { ((i as f32 * 0.057596).sin() * 12000.0) as i16 } else { 0 };
+        [sample, sample]
+    }).collect();
+    buf.push_at(0, Some(&pcm), frames);
+    let snap = AudioSnapshot {
+        game: AudioWindow::snapshot(&buf, 0),
+        mic: AudioWindow { blocks: vec![] },
+        desktop: AudioWindow { blocks: vec![] },
+        masks: vec![],
+        settings: MixSettings { game: 1.0, mic: 0.0, desktop: 0.0 },
+    };
+    mixed_audio(&snap, 0, frames as i64)
+}
+
 /// Mixes game, microphone, and desktop audio with configured volumes (masking out the save cue
 /// on the desktop channel). Runs in short blocks on the save thread: a first pass finds the peak,
 /// a second writes straight into one `Vec<i16>`, so no clip-length float buffer is ever kept.
-fn mixed_audio(snap: &AudioSnapshot, from: i64, to: i64) -> Vec<i16> {
+/// Returns None when every output sample would quantize to zero.
+fn mixed_audio(snap: &AudioSnapshot, from: i64, to: i64) -> Option<Vec<i16>> {
     const CHUNK: usize = 4096; // frames per block
     let n = (to - from).max(0) as usize;
+    let s = snap.settings;
+    if (s.game == 0.0 || snap.game.blocks.is_empty())
+        && (s.mic == 0.0 || snap.mic.blocks.is_empty())
+        && (s.desktop == 0.0 || snap.desktop.blocks.is_empty())
+    {
+        return None;
+    }
     // Intervals on the desktop track where the save cue did not play (masks are already sorted).
     let frame = |t: i64| ((frames_at(t) - from).max(0) as usize).min(n);
     let mut desktop = Vec::new();
@@ -663,15 +710,50 @@ fn mixed_audio(snap: &AudioSnapshot, from: i64, to: i64) -> Vec<i16> {
         let mix = &mut buf[..(c1 - c0) * 2];
         mix.fill(0.0);
         mix_block(snap, &desktop, from + c0 as i64, c0, c1, mix);
-        peak = mix.iter().fold(peak, |m, &x| m.max(x.abs()));
+        for x in mix {
+            peak = peak.max(x.abs());
+        }
+        // Later peaks cannot change unity gain.
+        if peak >= 4096.0 {
+            break;
+        }
     }
     // Threshold & target on i16 scale: 4096 = 32/255 (-18 dBFS), 23118 = 180/255.
     let gain = if peak >= 4096.0 || peak == 0.0 { 1.0 } else { (23118.0 / peak).min(32.0) };
+    // The i16 conversion below truncates toward zero. Check after boosting so
+    // quiet signals survive, including a single sample at the end of the clip.
+    if peak * gain < 1.0 {
+        return None;
+    }
     if gain > 1.0 {
         log(&format!(
             "quiet audio (peak {:.0}/255): boosting clip ×{gain:.1}",
             peak / 128.0
         ));
+    }
+
+    // A single unmasked track at unity is already in the output format.
+    let tracks = [
+        (&snap.game, s.game, false),
+        (&snap.mic, s.mic, false),
+        (&snap.desktop, s.desktop, !snap.masks.is_empty()),
+    ];
+    let mut active = tracks.into_iter().filter(|(track, volume, _)| *volume > 0.0 && !track.blocks.is_empty());
+    if let Some((track, 1.0, false)) = active.next() {
+        if gain == 1.0 && active.next().is_none() {
+            let mut out = vec![0; n * 2];
+            for block in &track.blocks {
+                let start = block.start.max(from);
+                let end = (block.start + (block.samples.len() / 2) as i64).min(to);
+                if start < end {
+                    let src = (start - block.start) as usize * 2;
+                    let dst = (start - from) as usize * 2;
+                    let len = (end - start) as usize * 2;
+                    out[dst..dst + len].copy_from_slice(&block.samples[src..src + len]);
+                }
+            }
+            return Some(out);
+        }
     }
 
     // Pass 2: write the final i16 samples directly, one block at a time.
@@ -683,7 +765,7 @@ fn mixed_audio(snap: &AudioSnapshot, from: i64, to: i64) -> Vec<i16> {
         mix_block(snap, &desktop, from + c0 as i64, c0, c1, mix);
         out.extend(mix.iter().map(|x| (x * gain).clamp(i16::MIN as f32, i16::MAX as f32) as i16));
     }
-    out
+    Some(out)
 }
 
 /// Mixes one block of `[c0, c1)` frames starting at absolute frame `f` into `mix`.
@@ -807,7 +889,9 @@ fn save_clip(
     let keep = cfg.seconds as i64 * 10_000_000;
     let pk = buf.read_range(now - keep, newest);
     let Some(base) = pk.first().map(|p| p.pts) else { return fail("There's no video in the buffer yet") };
-    let end = pk.last().map_or(base, |p| p.pts) + frame_dur;
+    // The muxer derives all earlier durations from adjacent timestamps.
+    let frame_dur = buf.last_duration(newest, frame_dur);
+    let end = newest + frame_dur;
     log(&format!("clip: {} frames, {} keyframes", pk.len(), pk.iter().filter(|p| p.key).count()));
     if au.game.pid().is_none() {
         if cfg.audio_enabled(AudioChannel::Game) {
@@ -846,7 +930,7 @@ fn queue_clip(
                 return;
             }
         };
-        let audio = audio.map(|a| mixed_audio(&a, frames_at(base), frames_at(end)));
+        let audio = audio.and_then(|a| mixed_audio(&a, frames_at(base), frames_at(end)));
         match mux::write(mux::Job { path, video_type, packets, base, frame_dur, audio }) {
             Ok(p) => {
                 log(&format!("clip saved: {}", p.display()));
@@ -972,6 +1056,139 @@ mod tests {
     }
 
     #[test]
+    fn cadence_preserves_motion_transitions_and_encoder_backpressure() {
+        for fps in [30, 60, 120] {
+            let frame = 10_000_000 / fps;
+            let mut c = Cadence::default();
+            for i in 0..fps {
+                assert!(c.due(Some(i as u64), i * frame, frame, true));
+            }
+            let static_count = (fps..2 * fps).filter(|&i| c.due(None, i * frame, frame, true)).count();
+            assert_eq!(static_count, 2);
+            assert!(c.due(Some(0), 2 * fps * frame, frame, true));
+            assert!(!c.due(Some(0), (2 * fps + 1) * frame, frame, true));
+            assert!(c.due(Some(0), (2 * fps + 2) * frame, frame, false));
+        }
+    }
+
+    /// Exercises the real hardware encoder with a synthetic, unchanging NV12 surface.
+    #[test]
+    #[ignore = "requires a desktop and a hardware H.264 encoder"]
+    fn bench_static_encoder() -> Result<()> {
+        let _mf = Mf::init();
+        let cap = Capture::new(None)?;
+        let tex = Converter::black_texture(&cap.device, 1280, 720)?;
+        let mut enc = Encoder::new(&cap.device, cap.luid, 1280, 720, 30, 2_000_000, crate::config::VideoCodec::H264)?;
+        let timer = Timer::new();
+        let mut packets = Vec::new();
+        let frame = 10_000_000 / 30;
+        let mut submitted = 0;
+        let start = now_100ns();
+        let mut cadence = Cadence::default();
+        let mut ring = PacketRing::default();
+        let mut pts = 0;
+        let hidden = std::env::var_os("CLIP_BENCH_HIDDEN").is_some();
+        while pts < 360 * frame {
+            timer.sleep(start + pts - now_100ns());
+            if cadence.needs_poll(&enc, pts) {
+                enc.poll(&mut packets)?;
+            }
+            let ready = !cadence.needs_poll(&enc, pts);
+            if enc.pending_input > 0 && cadence.due((!hidden).then_some(1), pts, frame, ready) {
+                enc.feed(&tex, pts, frame)?;
+                submitted += 1;
+            } else if enc.pending_input > 0 {
+                ring.held_until = pts + frame;
+            }
+            pts = cadence.wake(pts + frame, frame, 30, !hidden);
+        }
+        enc.poll(&mut packets)?;
+        let keys: Vec<_> = packets.iter().filter(|p| p.key).map(|p| p.pts).collect();
+        let bytes: usize = packets.iter().map(|p| p.data.len()).sum();
+        eprintln!("{} submitted={submitted} output={} bytes={bytes} keys={keys:?} last={:?}",
+                  enc.name, packets.len(), packets.last().map(|p| p.pts));
+        assert!(packets.last().is_some_and(|p| p.pts > 110_000_000));
+        assert!(keys.len() >= 4);
+        assert!(submitted <= 30, "unchanged input should be held");
+        let dir = TempDir::new("static_encoder");
+        let path = dir.0.join("static.mp4");
+        std::fs::File::create(&path)?;
+        let last = packets.last().unwrap().pts;
+        let path = mux::write(mux::Job {
+            path, video_type: enc.type_blob().unwrap(), packets, base: 0,
+            frame_dur: ring.last_duration(last, frame), audio: None,
+        })?;
+        let meta = crate::trim::probe_timeline(&path).unwrap();
+        assert!(meta.duration_ms.abs_diff(12_000) <= 2, "duration {} ms", meta.duration_ms);
+        let mut reader = crate::trim::ClipPlayerReader::open(&path).unwrap();
+        assert!(reader.seek_preview(11_500).unwrap().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_shares_payloads_and_survives_eviction() {
+        let mut ring = PacketRing::default();
+        for i in 0..12 {
+            ring.push(&[i as u8], i, i % 4 == 0);
+        }
+        let saved = ring.read_range(6, 9);
+        assert_eq!(saved.len(), 6);
+        assert!(Arc::ptr_eq(&saved[0].data, &ring.slots[4].data));
+        ring.drain_front(12);
+        ring.push(&[99], 12, true);
+        for (i, packet) in saved.iter().enumerate() {
+            assert_eq!(&*packet.data, &[i as u8 + 4]);
+        }
+    }
+
+    #[test]
+    fn mix_matches_full_window_with_gaps_masks_and_boost() {
+        let mut buf = AudioBuf::default();
+        buf.push_at(100, Some(&vec![100; 10000]), 5000);
+        buf.push_at(6000, Some(&[4096, -32768, 8000, -1]), 2);
+        for (game, desktop, masked) in [(1.0, 0.0, false), (0.0, 1.0, true), (0.5, 0.5, true),
+                                         (0.0, 0.0, false), (0.01, 0.0, false)] {
+            let snap = AudioSnapshot {
+                game: AudioWindow::snapshot(&buf, 123),
+                mic: AudioWindow { blocks: vec![] },
+                desktop: AudioWindow::snapshot(&buf, 123),
+                masks: if masked { vec![(0, 1_000_000)] } else { vec![] },
+                settings: MixSettings { game, mic: 0.0, desktop },
+            };
+            let mut expected = vec![0.0f32; (6001 - 123) * 2];
+            buf.mix_into(&mut expected, 123, game);
+            let start = if masked { 4800 } else { 123 };
+            buf.mix_into(&mut expected[(start - 123) * 2..], start as i64, desktop);
+            let peak = expected.iter().fold(0f32, |p, x| p.max(x.abs()));
+            let gain = if peak == 0.0 || peak >= 4096.0 { 1.0 } else { (23118.0 / peak).min(32.0) };
+            let expected: Vec<i16> = expected.iter().map(|x| (x * gain) as i16).collect();
+            let audible = expected.iter().any(|&sample| sample != 0);
+            assert_eq!(mixed_audio(&snap, 123, 6001), audible.then_some(expected));
+        }
+    }
+
+    #[test]
+    fn silent_mixes_skip_aac_but_keep_one_quiet_sample() {
+        assert!(benchmark_audio(8193, false).is_none());
+        let mut snap = AudioSnapshot {
+            game: AudioWindow { blocks: vec![] },
+            mic: AudioWindow { blocks: vec![] },
+            desktop: AudioWindow { blocks: vec![AudioBlock { start: 8192, samples: Arc::from([0, -1]) }] },
+            masks: vec![(0, 10_000_000)],
+            settings: MixSettings { game: 0.0, mic: 0.0, desktop: 1.0 },
+        };
+        assert!(mixed_audio(&snap, 0, 8193).is_none());
+        snap.masks.clear();
+        assert!(mixed_audio(&snap, 0, 8192).is_none());
+        snap.settings.desktop = 0.01;
+        assert!(mixed_audio(&snap, 0, 8193).is_none());
+        snap.settings.desktop = 1.0 / 32.0;
+        let pcm = mixed_audio(&snap, 0, 8193).unwrap();
+        assert_eq!(pcm.len(), 8193 * 2);
+        assert_eq!(pcm.last(), Some(&-1));
+    }
+
+    #[test]
     fn trim_video_drops_only_whole_gops_before_the_window() {
         let pk = |ring: &mut PacketRing, i: i64| ring.push(&[i as u8], i * 10, i % 4 == 0);
         let mut q = PacketRing::default();
@@ -1078,6 +1295,41 @@ mod tests {
         best
     }
 
+    #[test]
+    #[ignore = "release benchmark, run with --test-threads=1"]
+    fn bench_save_paths() {
+        use std::hint::black_box;
+        let mut ring = PacketRing::default();
+        let payload = vec![42u8; 48 * 1024];
+        for i in 0..1800 {
+            ring.push(&payload, i, i % 120 == 0);
+        }
+        let save = measure(5, || {
+            black_box(ring.read_range(0, 1799));
+        });
+        eprintln!("snapshot {:.0} ns {:.0} bytes {:.0} allocations", save.ns, save.bytes, save.allocs);
+        // Allow allocator noise while catching payload copies and repeated growth.
+        assert!(save.bytes <= 65536.0 && save.allocs <= 2.0);
+        let mut buf = AudioBuf::default();
+        let pcm = vec![6000; 960];
+        for i in 0..3000 {
+            buf.push_at(i * 480, Some(&pcm), 480);
+        }
+        for active in [false, true] {
+            let snap = AudioSnapshot {
+                game: AudioWindow::snapshot(&buf, 0),
+                mic: AudioWindow { blocks: vec![] },
+                desktop: AudioWindow { blocks: vec![] },
+                masks: vec![],
+                settings: MixSettings { game: if active { 1.0 } else { 0.0 }, mic: 0.0, desktop: 0.0 },
+            };
+            let cost = measure(10, || {
+                black_box(mixed_audio(&snap, 0, 30 * 48000));
+            });
+            eprintln!("mix active={active} {:.0} ns {:.0} bytes", cost.ns, cost.bytes);
+        }
+    }
+
     /// Production ring trimming, kept behind one call site so the benchmark body does not change
     /// when the implementation does.
     fn trim_once(ring: &mut PacketRing, min_pts: i64, next_key: &mut Option<usize>) {
@@ -1105,7 +1357,7 @@ mod tests {
         const RING: usize = 30 * 60;
 
         // --- video packet ring: 60 trims/s over a full 30 s buffer -------------------
-        let packet = [0u8; 64];
+        let packet: Arc<[u8]> = Arc::from([0u8; 64]);
         let mut ring = PacketRing::default();
         for i in 0..RING as i64 {
             ring.push(&packet, i * FRAME, i % 120 == 0);
@@ -1115,15 +1367,15 @@ mod tests {
         let ring_trim = measure(300, || {
             for _ in 0..60 {
                 now += FRAME;
-                ring.push(&packet, now, now % KEY_EVERY < FRAME);
+                ring.slots.push_back(Packet { data: packet.clone(), pts: now, key: now % KEY_EVERY < FRAME });
                 trim_once(&mut ring, now - KEEP, &mut cursor);
             }
         });
 
-        // --- encoder packet intake: pooled ring copy + Annex-B key/param-set scan ----
+        // --- encoder packet intake: encoder payload allocation + Annex-B key/param-set scan ----
         let frame = annex_b_key_frame(48 * 1024);
         let mut seq = Vec::with_capacity(64);
-        // 5 s is plenty to reach the steady state where every push reuses an evicted buffer.
+        // Keep five seconds of packets live during intake.
         const INTAKE_RING: usize = 5 * 60;
         let mut intake = PacketRing::default();
         for _ in 0..INTAKE_RING {
@@ -1132,8 +1384,9 @@ mod tests {
         let packet_intake = measure(40, || {
             for _ in 0..60 {
                 seq.clear();
-                let key = scan_frame(&frame, false, &mut seq);
-                intake.push(&frame, now, key);
+                let data: Arc<[u8]> = Arc::from(frame.as_slice());
+                let key = scan_frame(&data, false, &mut seq);
+                intake.slots.push_back(Packet { data, pts: now, key });
                 if intake.len() > INTAKE_RING {
                     intake.pop_front();
                 }

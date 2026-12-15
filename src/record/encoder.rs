@@ -24,6 +24,9 @@ pub struct Packet {
 /// Keyframe request interval (100 ns units = 2 s) for good compression and snappy trimming.
 const KEY_EVERY: i64 = 20_000_000;
 
+/// Refresh a repeated picture twice per second, in 100 ns ticks.
+pub(super) const HOLD_INTERVAL: i64 = 5_000_000;
+
 /// If no keyframe arrives within this window (100 ns), trimming and clip starts break.
 const KEY_LATE: i64 = 4 * KEY_EVERY;
 
@@ -33,6 +36,7 @@ pub struct Encoder {
     /// Earliest PTS before manually requesting another keyframe.
     next_key: i64,
     last_key: i64,
+    last_output: Option<i64>,
     /// Prevents repeating missing-keyframe log warnings.
     warned_keys: bool,
     events: IMFMediaEventGenerator,
@@ -151,6 +155,7 @@ impl Encoder {
                 api,
                 next_key: 0,
                 last_key: 0,
+                last_output: None,
                 warned_keys: false,
                 events,
                 _mgr: mgr,
@@ -287,16 +292,25 @@ impl Encoder {
                 }
                 self.seq_header = Some(self.seq_scratch.clone());
             }
+            self.last_output = Some(pts);
             out.push(Packet { data, pts, key });
         }
         Ok(())
     }
 
+    /// Only hold frames already published to the replay ring. If a driver
+    /// ignores keyframe requests, restore full cadence to bound GOP length.
+    pub fn can_hold(&self, sent: i64, pts: i64) -> bool {
+        self.last_output == Some(sent) && pts - self.last_key <= KEY_EVERY + HOLD_INTERVAL
+    }
+
     pub fn feed(&mut self, tex: &ID3D11Texture2D, pts: i64, dur: i64) -> Result<()> {
         unsafe {
-            // Only force a keyframe if the encoder hasn't emitted one naturally (with slack for packet delay).
-            if pts >= self.next_key && pts - self.last_key > KEY_EVERY * 3 / 2 {
-                self.next_key = pts + KEY_EVERY;
+            // Sparse frames may take many seconds to reach the frame-count GOP limit.
+            let sparse = self.last_output.is_some_and(|prev| pts - prev > dur * 2);
+            let limit = if sparse { KEY_EVERY - dur / 2 } else { KEY_EVERY * 3 / 2 };
+            if pts >= self.next_key && pts - self.last_key >= limit {
+                self.next_key = pts + KEY_EVERY - dur / 2;
                 if let Some(api) = &self.api {
                     let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
                 }

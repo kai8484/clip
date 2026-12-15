@@ -1284,7 +1284,7 @@ impl Drop for PlayerView {
 
 /// Vertical volume slider for the popover: the slider rail rotated onto the Y axis, bottom = 0.
 /// Mirrors [`slider`] so it drags and commits the same way.
-fn vertical_slider(
+pub(crate) fn vertical_slider(
     value: f32,
     disabled: bool,
     on_change: impl Fn(f32, bool, &mut Window, &mut App) + 'static,

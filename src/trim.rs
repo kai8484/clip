@@ -31,7 +31,7 @@ use windows::Win32::Media::MediaFoundation::{
     IMFSample, IMFSinkWriter, IMFSourceReader, MFCreateAttributes, MFCreateMediaType,
     MFCreateSinkWriterFromURL, MFMediaType_Video, MFTranscodeContainerType_MPEG4,
     MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
-    MF_E_TOPO_CODEC_NOT_FOUND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+    MF_E_TOPO_CODEC_NOT_FOUND, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
     MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_SA_D3D11_AWARE, MF_SA_D3D11_BINDFLAGS, MF_SINK_WRITER_D3D_MANAGER,
@@ -1452,7 +1452,17 @@ fn source_video_bitrate(
     let file_bps = std::fs::metadata(src).ok().and_then(|m| {
         let dur = reader_duration_ticks(reader)?;
         let total = u128::from(m.len()) * 8 * 10_000_000 / u128::from(dur);
-        let audio = if has_audio { 192_000u128 } else { 0 };
+        // Older recordings can have a higher AAC bitrate than new exports.
+        let audio = if has_audio {
+            let bytes = unsafe { reader.GetNativeMediaType(AUDIO, 0) }
+                .and_then(|ty| unsafe { ty.GetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND) })
+                .ok()
+                .filter(|&n| n > 0)
+                .unwrap_or(mf::AAC_BYTES_PER_SECOND);
+            u128::from(bytes) * 8
+        } else {
+            0
+        };
         u32::try_from(total.saturating_sub(audio)).ok().filter(|&b| b > 0)
     });
     clamp_export_bitrate(file_bps.or(native_bps), fallback)

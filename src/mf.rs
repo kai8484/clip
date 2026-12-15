@@ -9,8 +9,8 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 pub const RATE: i64 = 48_000;
 /// Bytes per stereo sample frame (two 16-bit channels).
 pub const FRAME_BYTES: usize = 4;
-/// AAC bitrate for saved clips and exports: 192 kbps.
-const AAC_BYTES_PER_SECOND: u32 = 24_000;
+/// AAC bitrate for saved clips and exports, in bytes per second.
+pub const AAC_BYTES_PER_SECOND: u32 = 12_000;
 
 /// Number of audio frames that fit in `t` (100 ns units).
 pub const fn frames_at(t: i64) -> i64 {

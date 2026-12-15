@@ -234,6 +234,12 @@ impl Converter {
             return Ok(t.clone());
         }
         let (w, h) = (self.w, self.h);
+        let tex = Self::black_texture(&self.device, w, h)?;
+        self.black = Some(tex.clone());
+        Ok(tex)
+    }
+
+    pub(super) fn black_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D> {
         let tex = unsafe {
             let (bw, bh) = (w as usize, h as usize);
             let mut px = vec![16u8; bw * bh];
@@ -252,13 +258,12 @@ impl Converter {
                 MiscFlags: 0,
             };
             let mut tex = None;
-            self.device.CreateTexture2D(&bd, Some(&init), Some(&mut tex))?;
+            device.CreateTexture2D(&bd, Some(&init), Some(&mut tex))?;
             let Some(tex) = tex else {
                 bail!("black frame texture was not created");
             };
             tex
         };
-        self.black = Some(tex.clone());
         Ok(tex)
     }
 

@@ -128,7 +128,7 @@ fn fmt_percent(value: u32) -> String {
 
 fn estimate_clip_size(cfg: &FrontendConfig) -> String {
     let audio_mbps = if !cfg.audio_channels.is_empty() {
-        0.192
+        f64::from(clip::mf::AAC_BYTES_PER_SECOND) * 8.0 / 1_000_000.0
     } else {
         0.0
     };
@@ -145,15 +145,15 @@ fn fmt_size(total_mb: f64) -> String {
     }
 }
 
-fn update_status_text(status: &UpdateStatus) -> String {
+fn update_status_text(status: &UpdateStatus) -> Option<String> {
     match &status.state {
-        UpdateState::Checking => "Checking…".into(),
-        UpdateState::UpToDate => "Up to date".into(),
-        UpdateState::Available { version } => format!("v{version} available"),
-        UpdateState::Downloading => "Downloading…".into(),
-        UpdateState::Ready { .. } => "Restarting…".into(),
-        UpdateState::Failed { message } => message.clone(),
-        UpdateState::Idle => "Not checked yet".into(),
+        UpdateState::UpToDate => Some("Up to date".into()),
+        UpdateState::Failed { message } => Some(message.clone()),
+        UpdateState::Idle => Some("Not checked yet".into()),
+        UpdateState::Checking
+        | UpdateState::Available { .. }
+        | UpdateState::Downloading
+        | UpdateState::Ready { .. } => None,
     }
 }
 
@@ -834,7 +834,7 @@ impl SettingsView {
                             .truncate()
                             .text_size(px(FS_CAP))
                             .text_color(rgb(if matches!(state, UpdateState::Failed { .. }) { DANGER } else { MUTED }))
-                            .child(update_status_text(&self.update)),
+                            .when_some(update_status_text(&self.update), |d, text| d.child(text)),
                     )
                     .child(button(
                         "btn-check-updates",

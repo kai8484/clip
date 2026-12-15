@@ -17,7 +17,7 @@ use futures::StreamExt;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, px, relative, rgb, rgba, AnyElement, Bounds, ClickEvent, Context, Corners,
+    canvas, div, px, relative, rgb, rgba, AnyElement, App, Bounds, ClickEvent, Context, Corners,
     EventEmitter, FocusHandle, FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render, RenderImage, Rgba,
     SharedString, Window,
@@ -31,9 +31,11 @@ use clip::trim::{
     TimelineMeta, WasapiAudioOut,
 };
 
+use crate::icons::{icon_button, Icon};
+use crate::player_view::vertical_slider;
 use crate::theme::{
-    ACCENT, BG, BORDER, CONTROL, CONTROL_HOVER, DANGER, FS_CAP, FS_MD, FS_SM, MUTED, RADIUS,
-    SURFACE_DEEP, TEXT, TRACK_DIM,
+    ACCENT, BG, BORDER, CONTROL, CONTROL_HOVER, DANGER, FS_CAP, FS_MD, FS_SM, MUTED, POPOVER,
+    RADIUS, SURFACE_DEEP, TEXT, TRACK_DIM,
 };
 use crate::widgets::{
     bgra_to_render_image, button, fitted_image, meter, spawn_bg, tabular_font, ButtonSize,
@@ -52,6 +54,8 @@ const SCRUB_FRAMES: usize = 200;
 const SCRUB_WIDTH: u32 = 960;
 const HEADER_HEIGHT: f32 = 46.0;
 const FOOTER_HEIGHT: f32 = 58.0;
+/// Volume popover: gap between the icon's top edge and the slider well, clearing the footer border.
+const POPOVER_GAP: f32 = 16.0;
 const TRACK_HEIGHT: f32 = 46.0;
 const HANDLE_WIDTH: f32 = 8.0;
 const HANDLE_HIT: f32 = 7.0;
@@ -69,6 +73,13 @@ const NO_CORNERS: Corners<Pixels> = Corners {
 
 // ---- events -------------------------------------------------------------------------------
 
+/// Which part of the volume control the pointer is over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VolumeHover {
+    Button,
+    Popover,
+}
+
 pub enum TrimmerEvent {
     Close,
     ConfirmReplace,
@@ -84,6 +95,7 @@ enum PlaybackCommand {
     Pause,
     Seek(u64),
     SetMuted(bool),
+    SetVolume(f32),
     SetRange(u64, u64),
     Stop,
 }
@@ -113,6 +125,7 @@ struct Player {
     playhead_ms: u64,
     playing: bool,
     muted: bool,
+    volume: f32,
     next: Option<DecodedFrame>,
     anchor: Instant,
     anchor_ms: u64,
@@ -132,6 +145,7 @@ impl Player {
             playhead_ms: 0,
             playing: false,
             muted: false,
+            volume: 1.0,
             next: None,
             anchor: now,
             anchor_ms: 0,
@@ -165,6 +179,7 @@ impl Player {
             return;
         }
         out.set_muted(self.muted);
+        out.set_volume(self.volume);
         if self.audio_pos >= self.audio_buf.len() {
             self.audio_buf.clear();
             self.audio_pos = 0;
@@ -296,6 +311,7 @@ impl Player {
                     self.playing = true;
                     if let Some(out) = audio.as_mut() {
                         out.set_muted(self.muted);
+                        out.set_volume(self.volume);
                         let _ = out.start();
                     }
                 }
@@ -305,6 +321,12 @@ impl Player {
                 self.muted = muted;
                 if let Some(out) = audio.as_mut() {
                     out.set_muted(muted);
+                }
+            }
+            PlaybackCommand::SetVolume(volume) => {
+                self.volume = volume.clamp(0.0, 1.0);
+                if let Some(out) = audio.as_mut() {
+                    out.set_volume(self.volume);
                 }
             }
             PlaybackCommand::SetRange(in_ms, out_ms) => {
@@ -329,6 +351,8 @@ impl Player {
         }
         if self.playing {
             if let Some(out) = audio.as_mut() {
+                out.set_muted(self.muted);
+                out.set_volume(self.volume);
                 let _ = out.start();
             }
         }
@@ -455,6 +479,10 @@ pub struct TrimmerView {
     playhead_ms: u64,
     playing: bool,
     muted: bool,
+    volume: f32,
+    volume_hover: Option<VolumeHover>,
+    volume_pinned: bool,
+    volume_dragging: bool,
     commands: Option<Sender<PlaybackCommand>>,
     stop: Arc<AtomicBool>,
     preview_stop: Arc<AtomicBool>,
@@ -467,6 +495,7 @@ pub struct TrimmerView {
 impl TrimmerView {
     pub fn new(core: SharedApp, clip: ClipEntry, cx: &mut Context<Self>) -> Self {
         let path = PathBuf::from(&clip.path);
+        let (volume, muted) = core.player_audio();
         let mut this = Self {
             core,
             focus: cx.focus_handle(),
@@ -482,7 +511,11 @@ impl TrimmerView {
             out_ms: 0,
             playhead_ms: 0,
             playing: false,
-            muted: false,
+            muted,
+            volume,
+            volume_hover: None,
+            volume_pinned: false,
+            volume_dragging: false,
             commands: None,
             stop: Arc::new(AtomicBool::new(true)),
             preview_stop: Arc::new(AtomicBool::new(false)),
@@ -513,6 +546,7 @@ impl TrimmerView {
         self.player_thread = thread;
 
         self.send(PlaybackCommand::SetRange(self.in_ms, self.out_ms));
+        self.send(PlaybackCommand::SetVolume(self.volume));
         self.send(PlaybackCommand::SetMuted(self.muted));
         self.send(PlaybackCommand::Seek(self.playhead_ms));
 
@@ -694,6 +728,34 @@ impl TrimmerView {
         }
         self.muted = !self.muted;
         self.send(PlaybackCommand::SetMuted(self.muted));
+        self.core.set_player_audio(self.volume, self.muted);
+        // A click opens the slider too, so the level can be fixed without hunting for the hover.
+        self.volume_pinned = true;
+        cx.notify();
+    }
+
+    /// The volume popover stays up while the pointer is over the button or the well, and closes
+    /// on leave unless a click pinned it.
+    fn set_volume_hover(&mut self, part: VolumeHover, over: bool, cx: &mut Context<Self>) {
+        let next = if over { Some(part) } else { self.volume_hover.filter(|p| *p != part) };
+        if self.volume_hover == next {
+            return;
+        }
+        self.volume_hover = next;
+        if next.is_none() {
+            self.volume_pinned = false;
+        }
+        cx.notify();
+    }
+
+    fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        self.volume = volume.clamp(0.0, 1.0);
+        self.send(PlaybackCommand::SetVolume(self.volume));
+        // Dragging the slider back up is an unmute, matching the volume it shows.
+        if self.volume > 0.0 && self.muted {
+            self.muted = false;
+            self.send(PlaybackCommand::SetMuted(false));
+        }
         cx.notify();
     }
 
@@ -992,7 +1054,7 @@ impl TrimmerView {
                 div()
                     .id("trimmer-back")
                     .flex().items_center().justify_center()
-                    .w(px(18.0)).h(px(28.0)).rounded(px(RADIUS)).cursor_pointer()
+                    .size(px(28.0)).rounded(px(RADIUS)).cursor_pointer()
                     .hover(|s| s.bg(rgb(CONTROL_HOVER)))
                     .when(!busy, |el| el.on_click(cx.listener(|_, _: &ClickEvent, _, cx| { cx.emit(TrimmerEvent::Close); cx.notify(); })))
                     .child(arrow_back_icon(rgb(TEXT))),
@@ -1111,6 +1173,88 @@ impl TrimmerView {
             .into_any_element()
     }
 
+    /// The volume button, with its slider in a well that floats above it while hovered or after
+    /// a click on the icon.
+    fn volume(&self, cx: &mut Context<Self>) -> AnyElement {
+        let enabled = self.has_audio() && self.error.is_none();
+        let open = enabled && (self.volume_hover.is_some() || self.volume_pinned || self.volume_dragging);
+        let entity = cx.entity().downgrade();
+        let on_change = move |raw: f32, committed: bool, _: &mut Window, app: &mut App| {
+            let _ = entity.update(app, |this, cx| {
+                this.volume_dragging = !committed;
+                this.set_volume(raw, cx);
+                if committed {
+                    this.core.set_player_audio(this.volume, this.muted);
+                }
+            });
+        };
+
+        let mut group = div()
+            .id("trimmer-volume")
+            .relative()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                this.set_volume_hover(VolumeHover::Button, *over, cx);
+            }));
+
+        if open {
+            // The well floats on a transparent strip that reaches down to the button, so moving
+            // the pointer from one to the other never crosses a dead gap that would close it.
+            group = group.child(
+                div()
+                    .id("trimmer-volume-popover")
+                    .absolute()
+                    .bottom(px(30.0))
+                    .left(px(0.0))
+                    .pb(px(POPOVER_GAP))
+                    .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                        this.set_volume_hover(VolumeHover::Popover, *over, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .px(px(4.0))
+                            .py(px(8.0))
+                            .rounded(px(RADIUS))
+                            .bg(rgb(POPOVER))
+                            .border_1()
+                            .border_color(rgba(BORDER))
+                            .child(vertical_slider(
+                                if self.muted { 0.0 } else { self.volume },
+                                !enabled,
+                                on_change,
+                            )),
+                    ),
+            );
+        }
+
+        group
+            .child(icon_button(
+                "trimmer-mute",
+                self.volume_icon(),
+                if self.muted { "Unmute" } else { "Mute" },
+                false,
+                !enabled,
+                cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_mute(cx)),
+            ))
+            .into_any_element()
+    }
+
+    /// `volume_up` / `volume_down` / `volume_off`, matching what the slider is implying.
+    fn volume_icon(&self) -> Icon {
+        if self.muted || self.volume <= 0.0 {
+            Icon::VolumeOff
+        } else if self.volume >= 0.5 {
+            Icon::VolumeUp
+        } else {
+            Icon::VolumeDown
+        }
+    }
+
     /// Tier 2 of the two-tier footer: transport on the left, export actions on the right.
     fn footer(&self, cx: &mut Context<Self>) -> AnyElement {
         let busy = self.busy();
@@ -1131,6 +1275,7 @@ impl TrimmerView {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .child(self.volume(cx))
                     .child(button(
                         "trimmer-save-copy",
                         "Save as copy",

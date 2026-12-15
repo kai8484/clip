@@ -628,6 +628,12 @@ mod tests {
     #[test]
     #[ignore = "micro-benchmark"]
     fn bench_mux_flush() {
+        for active in [false, true] {
+            bench_audio_case(active);
+        }
+    }
+
+    fn bench_audio_case(active: bool) {
         const FPS: i64 = 60;
         const SECS: i64 = 30;
         const FRAME_DUR: i64 = 10_000_000 / FPS;
@@ -649,15 +655,16 @@ mod tests {
             d.resize(seq.len() + if key { 16 << 10 } else { 4 << 10 }, 0);
             packets.push(Packet { data: d.into(), pts: i as i64 * FRAME_DUR, key });
         }
-        let audio = vec![0i16; (mf::RATE * SECS) as usize * 2];
+        let audio = super::super::recorder::benchmark_audio((mf::RATE * SECS) as usize, active);
 
+        assert_eq!(audio.is_some(), active);
         let job = Job {
             path: path.clone(),
             video_type: unsafe { hevc_blob(&seq) },
             packets,
             base: 0,
             frame_dur: FRAME_DUR,
-            audio: Some(audio),
+            audio,
         };
 
         let _mf = Mf::init();
@@ -671,8 +678,9 @@ mod tests {
 
         let size = std::fs::metadata(&path).unwrap().len();
         assert!(size > 1_000_000, "benchmark clip must hold real data");
+        assert_eq!(crate::trim::probe_timeline(&path).unwrap().has_audio, active);
         println!(
-            "BENCH mux_flush: 30s@60fps={size}B mux={mux_ms:.3}ms faststart={fast_ms:.3}ms total={:.3}ms",
+            "BENCH mux_flush active={active}: 30s@60fps={size}B mux={mux_ms:.3}ms faststart={fast_ms:.3}ms total={:.3}ms",
             mux_ms + fast_ms
         );
         let _ = std::fs::remove_dir_all(&dir);
