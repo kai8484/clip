@@ -162,6 +162,11 @@ impl<T> Timeline<T> {
     }
 
     #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[must_use]
     pub fn time(&self, index: usize) -> Option<u64> {
         self.times_ms.get(index).copied()
     }
