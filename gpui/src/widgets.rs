@@ -665,9 +665,15 @@ fn slider_rail(fraction: f32) -> Div {
 #[derive(Clone, Default)]
 pub struct DropdownState {
     open: Rc<Cell<bool>>,
+    opens_up: bool,
 }
 
 impl DropdownState {
+    #[must_use]
+    pub fn upward() -> Self {
+        Self { opens_up: true, ..Self::default() }
+    }
+
     #[must_use]
     pub fn is_open(&self) -> bool {
         self.open.get()
@@ -689,7 +695,7 @@ pub fn select_dropdown(
     let open = state.is_open();
     let label = options.get(selected).cloned().unwrap_or_else(|| "—".into());
     let on_select = Rc::new(on_select);
-    let popup = open.then(|| dropdown_popup(id, options, selected, &on_select));
+    let popup = open.then(|| gpui::deferred(dropdown_popup(id, options, selected, state.opens_up, &on_select)).with_priority(1));
     div()
         .id(id)
         .relative()
@@ -731,13 +737,14 @@ fn dropdown_trigger(
             })
         })
         .child(label)
-        .child(div().text_size(px(FS_CAP)).text_color(rgb(MUTED)).child(if check.is_on() { "▴" } else { "▾" }))
+        .child(div().text_size(px(FS_CAP)).text_color(rgb(MUTED)).child(if check.is_on() != state.opens_up { "▴" } else { "▾" }))
 }
 
 fn dropdown_popup(
     id: &'static str,
     options: &[SharedString],
     selected: usize,
+    opens_up: bool,
     on_select: &Rc<impl Fn(usize, &mut Window, &mut App) + 'static>,
 ) -> Div {
     let entries = options.iter().enumerate().map(|(ix, option)| {
@@ -760,7 +767,7 @@ fn dropdown_popup(
     });
     div()
         .absolute()
-        .top(px(30.0))
+        .when_else(opens_up, |el| el.bottom(px(30.0)), |el| el.top(px(30.0)))
         .left_0()
         .w_full()
         .flex()

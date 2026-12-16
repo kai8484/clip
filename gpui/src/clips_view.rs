@@ -357,7 +357,7 @@ impl ClipsView {
             return 0..count.min(MAX_ROWS * COLUMNS);
         }
         let pitch = ((measured + GRID_GAP) / rows as f32).max(1.0);
-        let offset = f32::from(self.scroll.offset().y).max(0.0);
+        let offset = (-f32::from(self.scroll.offset().y)).max(0.0);
         let viewport = self
             .bounds
             .borrow()

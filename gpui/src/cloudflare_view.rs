@@ -274,7 +274,7 @@ impl CloudflareView {
             url_field,
             key_field,
             friend_field,
-            quota: DropdownState::default(),
+            quota: DropdownState::upward(),
             quota_index: 0,
             shown_url,
             placeholder_has_key: None,
