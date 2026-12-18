@@ -391,17 +391,18 @@ impl ShellView {
             });
         let body = col()
             .w(w)
-            .gap(4.)
+            .gap(2.)
             .child(thumb)
             .child(
                 widgets::card_label(&c.display_name)
-                    .w(w - 12.)
-                    .px(6.)
+                    .w(w - 16.)
+                    .px(8.)
+                    .pt(6.)
                     .truncate_fade(),
             )
             .child(
                 label(meta)
-                    .px(6.)
+                    .px(8.)
                     .color(C::srgb(if selected { TEXT } else { MUTED })),
             );
         let mut card = col()
@@ -440,7 +441,8 @@ impl ShellView {
         if !g.selecting {
             let mut actions = row()
                 .w(w)
-                .px(5.)
+                .px(8.)
+                .pb(8.)
                 .gap(4.)
                 .center_y()
                 .child(self.action_button(c, Icon::Share, self.share_spec(c).0, true))
