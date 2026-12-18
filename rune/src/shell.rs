@@ -3,7 +3,7 @@ use crate::{
     icons::Icon,
     modals::{ConfirmAction, Dialog},
     theme::*,
-    widgets::{self, Button::*},
+    widgets::{self, sized_button, Button::*, ButtonSize::*},
 };
 use clip::app::{
     runtime::SharedApp,
@@ -155,6 +155,8 @@ impl ShellView {
         let mut bar = row()
             .w_full()
             .h(TITLEBAR_HEIGHT)
+            .border_sides([0., 0., 1., 0.], rgba(BORDER))
+            .fill(C::srgb(SURFACE))
             .center_y()
             .px(8.)
             .gap(6.)
@@ -180,25 +182,29 @@ impl ShellView {
             .child(el().grow(1.));
         if !self.setup() {
             if let Some(status) = &self.update {
-                bar = match status.state {
-                    UpdateState::Available { .. } => {
-                        bar.child(button("Update available", Primary, Self::update_now))
-                    }
-                    UpdateState::Downloading => bar.child(label("Downloading…")),
-                    UpdateState::Ready { .. } => bar.child(label("Restarting…")),
-                    _ => bar,
+                let update = match status.state {
+                    UpdateState::Available { .. } => Some(("Update available", false)),
+                    UpdateState::Checking => Some(("Checking…", true)),
+                    UpdateState::Downloading => Some(("Downloading…", true)),
+                    UpdateState::Ready { .. } => Some(("Restarting…", true)),
+                    _ => None,
+                };
+                if let Some((title, disabled)) = update {
+                    bar = bar.child(sized_button(title, Primary, Xs, disabled, Self::update_now))
                 }
             }
         }
         bar.child(
-            el().size(40., 36.)
+            el().size(28., 28.)
+                .radius(RADIUS)
                 .center()
                 .hover_fill(C::srgb(CONTROL_HOVER))
                 .child(Icon::Minimize.render(15., TEXT))
                 .on_press(|_: &mut Self, tx: &mut Tx| tx.minimize()),
         )
         .child(
-            el().size(40., 36.)
+            el().size(28., 28.)
+                .radius(RADIUS)
                 .center()
                 .hover_fill(C::srgb(CLOSE_HOVER))
                 .child(Icon::Close.render(15., TEXT))
@@ -219,30 +225,12 @@ impl ShellView {
     fn toolbar(&self) -> El {
         let mut bar = row()
             .h(TOOLBAR_HEIGHT)
+            .border_sides([0., 0., 1., 0.], rgba(BORDER))
             .w_full()
             .px(INSET)
             .gap(8.)
             .center_y();
         let g = &self.clips;
-        if g.selecting {
-            let n = g.selected.len();
-            bar = bar
-                .child(label(format!("{n} selected")))
-                .child(el().grow(1.))
-                .child(button(
-                    if n == g.items.len() {
-                        "Deselect all"
-                    } else {
-                        "Select all"
-                    },
-                    Secondary,
-                    |s| s.clips.toggle_all(),
-                ));
-            if n > 0 {
-                bar = bar.child(button("Delete", Danger, Self::delete_selected))
-            }
-            return bar.child(button("Cancel", Ghost, |s| s.clips.clear()));
-        }
         let state = self.state.as_ref();
         let running = state.is_some_and(|s| s.status.is_running());
         let enabled = state.is_some_and(|s| s.status.is_enabled());
@@ -262,42 +250,80 @@ impl ShellView {
         };
         bar = bar
             .child(el().size(7., 7.).radius(4.).fill(C::srgb(color)))
-            .child(label(status));
+            .child(label(status).font(weighted(FS_SM, 600.)));
         if !setup {
-            bar = bar.child(button(
-                if !running {
-                    "Start"
-                } else if enabled {
-                    "Pause"
-                } else {
-                    "Resume"
-                },
-                Secondary,
-                move |s| {
-                    if let Some(c) = &s.core {
-                        match if running {
-                            c.pause_resume()
-                        } else {
-                            c.start_recorder()
-                        } {
-                            Ok(v) => s.accept_state(v),
-                            Err(e) => s.error = Some(e),
-                        }
+            let change = move |s: &mut Self| {
+                if let Some(c) = &s.core {
+                    match if running {
+                        c.pause_resume()
+                    } else {
+                        c.start_recorder()
+                    } {
+                        Ok(v) => s.accept_state(v),
+                        Err(e) => s.error = Some(e),
                     }
-                },
-            ))
+                }
+            };
+            bar = bar.child(if running {
+                widgets::switch(enabled, true, false, move |s, _| change(s))
+            } else {
+                sized_button("Start recorder", Primary, Toolbar, false, change)
+            })
         }
-        bar.child(el().grow(1.))
-            .child(label(format!("{} clips", g.items.len())))
-            .child(button("Select clips", Ghost, |s| s.clips.selecting = true))
-            .child(Self::folder())
+        bar = bar.child(el().grow(1.));
+        let count = g.items.len();
+        if g.selecting {
+            let n = g.selected.len();
+            return bar
+                .child(sized_button(
+                    &format!("Delete ({n})"),
+                    DestructiveGhost,
+                    Toolbar,
+                    n == 0,
+                    Self::delete_selected,
+                ))
+                .child(sized_button(
+                    if n == count {
+                        "Deselect all"
+                    } else {
+                        "Select all"
+                    },
+                    Secondary,
+                    Toolbar,
+                    false,
+                    |s: &mut Self| s.clips.toggle_all(),
+                ))
+                .child(sized_button(
+                    "Cancel",
+                    Ghost,
+                    Toolbar,
+                    false,
+                    |s: &mut Self| s.clips.clear(),
+                ));
+        }
+        bar.child(widgets::card_subtitle(format!(
+            "{count} {}",
+            if count == 1 { "clip" } else { "clips" }
+        )))
+        .child(sized_button(
+            "Select clips",
+            Secondary,
+            Toolbar,
+            count == 0,
+            |s: &mut Self| s.clips.selecting = true,
+        ))
+        .child(sized_button(
+            "Open folder",
+            Secondary,
+            Toolbar,
+            false,
+            Self::open_folder,
+        ))
     }
-    pub fn folder() -> El {
-        button("Open folder", Secondary, |s| {
-            if let Some(c) = &s.core {
-                c.open_folder()
-            }
-        })
+    pub fn open_folder(&mut self) {
+        if let Some(c) = &self.core {
+            c.open_folder()
+        }
     }
     pub fn view(&self, cx: &mut Cx<Self>) -> El {
         let (w, h) = cx.window_size();
@@ -306,9 +332,6 @@ impl ShellView {
             .h_full()
             .fill(C::srgb(BG))
             .child(self.titlebar());
-        if let Some(e) = &self.error {
-            root = root.child(button(e, Danger, |s| s.error = None))
-        }
         root = if let Some(c) = &self.trimmer {
             root.child(c.view(w))
         } else if self.tab == 0 {
@@ -345,7 +368,7 @@ impl ShellView {
         if self.player.is_some() || self.trimmer.is_some() {
             return self.media_key(&e.key);
         }
-        if self.tab == 2 && matches!(e.key, Key::Enter | Key::Escape) {
+        if self.tab == 2 && e.key == Key::Enter {
             self.cloud_enter()
         }
         if e.key == Key::Escape {

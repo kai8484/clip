@@ -79,3 +79,15 @@ pub fn style(size: f32) -> rune::tok::TextStyle {
         ..rune::tok::type_::LABEL
     }
 }
+
+pub const PAGE_PAD: f32 = 16.;
+pub const CARD_GAP: f32 = 6.;
+pub fn rgba(value: u32) -> rune::Color {
+    rune::Color::srgb(value >> 8).alpha((value & 255) as f32 / 255.)
+}
+pub fn weighted(size: f32, weight: f32) -> rune::tok::TextStyle {
+    rune::tok::TextStyle {
+        weight,
+        ..style(size)
+    }
+}

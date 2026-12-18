@@ -412,6 +412,7 @@ impl Output {
             };
             if !v.dragging {
                 v.pos = f.pts_ms;
+                v.opening = false;
                 v.pixels.replace(f.width, f.height, f.bgra);
             }
         })
@@ -422,6 +423,7 @@ pub struct PlayerView {
     pub clip: ClipEntry,
     pub duration: u64,
     pub pos: u64,
+    opening: bool,
     pub pixels: Pixels,
     pub dragging: bool,
     playing: bool,
@@ -456,6 +458,7 @@ impl PlayerView {
             duration: clip.duration_ms.unwrap_or(0),
             clip,
             pos: 0,
+            opening: true,
             pixels: Pixels::from_rgba(1, 1, vec![0; 4]),
             dragging: false,
             playing: !editor,
@@ -515,6 +518,8 @@ impl PlayerView {
             .on_press(ShellView::toggle_play);
         if let Some(e) = &self.error {
             area = area.child(label(e).color(C::srgb(DANGER)))
+        } else if self.opening {
+            area = area.child(label("Loading video…").color(C::srgb(MUTED)))
         }
         area
     }
@@ -575,16 +580,31 @@ impl PlayerView {
                     .grow(1.)
                     .child(label(&c.display_name).truncate_fade())
                     .child(
-                        label(format!(
-                            "{:.1} MB   {} × {}",
-                            c.size_bytes as f64 / 1e6,
-                            c.width.unwrap_or_default(),
-                            c.height.unwrap_or_default()
-                        ))
+                        label({
+                            let mut info = if c.size_bytes > 0 {
+                                format_bytes(c.size_bytes)
+                            } else {
+                                c.path.clone()
+                            };
+                            if let Some(h) = c.height.filter(|h| *h > 0) {
+                                info.push_str(&format!(" · {}p", if h == 1088 { 1080 } else { h }));
+                            }
+                            if let Some(date) = crate::clips_view::short_date(&c.stem) {
+                                info.push_str(" · ");
+                                info.push_str(&date);
+                            }
+                            info
+                        })
+                        .truncate()
                         .color(C::srgb(MUTED)),
                     ),
             )
-            .child(s.action_button(c, Icon::Share, s.share_spec(c).0, true));
+            .child(
+                s.action_button(c, Icon::Share, s.share_spec(c).0, true)
+                    .fill(C::srgb(CONTROL))
+                    .border(1., crate::theme::rgba(BORDER))
+                    .disabled(c.uploading),
+            );
         let mut footer = row()
             .w_full()
             .h(52.)
@@ -604,7 +624,14 @@ impl PlayerView {
             (Icon::Edit, "Rename"),
             (Icon::Delete, "Delete"),
         ] {
-            footer = footer.child(s.action_button(c, icon, name, icon == Icon::Cut));
+            let action = s.action_button(c, icon, name, icon == Icon::Cut);
+            footer = footer.child(match icon {
+                Icon::Cut => action
+                    .fill(C::srgb(CONTROL))
+                    .border(1., crate::theme::rgba(BORDER)),
+                Icon::Delete => action.hover_fill(crate::theme::rgba(DANGER_HOVER)),
+                _ => action,
+            });
         }
         let card = col()
             .size(width, height + 122.)
@@ -698,5 +725,21 @@ impl ShellView {
             _ => return self.trimmer.as_mut().is_some_and(|t| t.key(k)),
         }
         true
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1e3;
+    const MB: f64 = 1e6;
+    const GB: f64 = 1e9;
+    let n = bytes as f64;
+    if n >= GB {
+        format!("{:.2} GB", n / GB)
+    } else if n >= MB {
+        format!("{} MB", (n / MB).round().max(1.0) as u64)
+    } else if n >= KB {
+        format!("{} KB", (n / KB).round().max(1.0) as u64)
+    } else {
+        format!("{bytes} B")
     }
 }

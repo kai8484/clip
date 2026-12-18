@@ -1,7 +1,7 @@
 use crate::{
-    shell::{button, label, ShellView},
+    shell::{label, ShellView},
     theme::*,
-    widgets::{self, Button::*},
+    widgets::{self, sized_button, Button::*, ButtonSize::Modal},
 };
 use clip::{
     app::clips::ClipEntry,
@@ -43,9 +43,10 @@ pub struct Dialog {
 impl Dialog {
     pub fn render(&self) -> El {
         let mut panel = col()
-            .w(420.)
-            .padding(18.)
-            .gap(14.)
+            .w(400.)
+            .border(1., rgba(BORDER))
+            .padding(16.)
+            .gap(12.)
             .radius(8.)
             .fill(C::srgb(SURFACE))
             .on_press(|_: &mut ShellView| {});
@@ -53,6 +54,11 @@ impl Dialog {
             Body::Rename(m) => {
                 let input = rune::text_input(&m.edit, style(FS_MD))
                     .key("rename-input")
+                    .placeholder("Clip name", C::srgb(MUTED))
+                    .radius(RADIUS)
+                    .border(1., rgba(BORDER))
+                    .focus_ring(1., -1., rgba(FOCUS_BORDER))
+                    .focus_ring_always()
                     .grow(1.)
                     .h(32.)
                     .px(8.)
@@ -70,26 +76,33 @@ impl Dialog {
                 panel = panel
                     .child(label("Rename clip").font(style(FS_TITLE)))
                     .child(field);
-                ("Rename", Primary)
+                ("Save", Primary)
             }
             Body::Confirm(m) => {
                 let (title, body, action) = match &m.action {
                     ConfirmAction::Delete(paths) => {
-                        let name = if paths.len() == 1 {
-                            std::path::Path::new(&paths[0])
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned()
+                        if paths.len() == 1 {
+                            let name = std::path::Path::new(&paths[0])
+                                .file_name().unwrap_or_default().to_string_lossy();
+                            let message = "It goes to the Windows Recycle Bin. If you change your mind, you can restore it from there.";
+                            ("Delete this clip?", format!("{name}\n\n{message}"), "Delete")
                         } else {
-                            format!("{} clips", paths.len())
-                        };
-                        ("Move to Recycle Bin?", name, "Delete")
+                            let message = "They go to the Windows Recycle Bin. If you change your mind, you can restore them from there.";
+                            ("Delete selected clips?", format!("{} clips\n\n{message}", paths.len()), "Delete")
+                        }
                     }
-                    ConfirmAction::Quit => ("Quit clip?", "Recording will stop.".into(), "Quit"),
+                    ConfirmAction::Quit => (
+                        "Quit clip?",
+                        concat!(
+                            "Recording stops and everything closes.\n\n",
+                            "Recording stops and this window closes. Anything you haven't saved as a clip yet is lost.\n\n",
+                            "If you only want to close the window, use the X: clip keeps recording in the background."
+                        ).into(),
+                        "Exit",
+                    ),
                     ConfirmAction::ReplaceOriginal(_) => (
-                        "Replace original?",
-                        "The trimmed clip will permanently replace the original.".into(),
+                        "Replace the original clip?",
+                        "The trimmed version overwrites the clip file in place. This can't be undone.\n\nUse \"Save copy\" instead to keep both versions.".into(),
                         "Replace",
                     ),
                     ConfirmAction::Revoke { friend, .. } => (
@@ -97,18 +110,26 @@ impl Dialog {
                         format!("{friend} will lose upload access."),
                         "Revoke",
                     ),
-                    ConfirmAction::Purge(scope) => (
-                        match scope {
-                            PurgeScope::Mine => "Delete your remote clips?",
-                            PurgeScope::All => "Delete everyone’s remote clips?",
-                        },
-                        "This permanently removes remote files and breaks their links.".into(),
-                        "Delete",
-                    ),
+                    ConfirmAction::Purge(scope) => {
+                        let (title, body, action) = match scope {
+                            PurgeScope::Mine => (
+                                "Delete my clips in R2?",
+                                "Your clips are deleted from R2 and their cached share links stop working. Your friends' clips stay untouched.",
+                                "Delete mine",
+                            ),
+                            PurgeScope::All => (
+                                "Delete everybody's clips in R2?",
+                                "Every clip in your Cloudflare R2 bucket is deleted — including clips your friends uploaded — and the cached share links stop working.",
+                                "Delete everybody's",
+                            ),
+                        };
+                        let local = "The .mp4 files in your clips folder on this PC are not touched.";
+                        (title, format!("{body}\n\n{local}"), action)
+                    }
                 };
                 panel = panel
                     .child(label(title).font(style(FS_TITLE)))
-                    .child(label(body));
+                    .child(label(body).w_full().wrap().color(C::srgb(MUTED)));
                 if matches!(
                     m.action,
                     ConfirmAction::Revoke {
@@ -133,7 +154,7 @@ impl Dialog {
                             .child(label("Also delete this friend’s clips")),
                     )
                 }
-                (action, Danger)
+                (action, SolidDanger)
             }
         };
         if let Some(e) = &self.error {
@@ -146,8 +167,14 @@ impl Dialog {
                 .w_full()
                 .gap(8.)
                 .child(el().grow(1.))
-                .child(button("Cancel", Secondary, ShellView::cancel_dialog))
-                .child(button(action, kind, ShellView::submit))
+                .child(sized_button(
+                    "Cancel",
+                    Secondary,
+                    Modal,
+                    false,
+                    ShellView::cancel_dialog,
+                ))
+                .child(sized_button(action, kind, Modal, false, ShellView::submit))
         });
         col()
             .absolute(0., 0.)

@@ -2,13 +2,13 @@ use crate::{
     modals::ConfirmAction,
     shell::{button, label, ShellView},
     theme::*,
-    widgets::{self, Button::*},
+    widgets::{self, card_label, card_subtitle, sized_button, Button::*, ButtonSize::Xs},
 };
 use clip::{
     app::{runtime::SharedApp, state::FrontendConfig},
     share::{PurgeScope, R2Stats, Role},
 };
-use rune::{col, el, Color, El, InputBudget, ScrollSpec, SecretInput, TextEdit};
+use rune::{col, el, row, Color, El, InputBudget, ScrollSpec, SecretInput, TextEdit};
 #[derive(Default)]
 pub struct CloudflareView {
     url: TextEdit,
@@ -152,13 +152,36 @@ impl ShellView {
         }
     }
     pub fn cloud_enter(&mut self) {
-        if self.cloud.key.is_focused() {
+        if self.cloud.invite.focused {
+            self.connect_invite()
+        } else if self.cloud.friend.focused {
+            self.create_invite()
+        } else if self.cloud.key.is_focused() {
             self.save_key()
         } else if self.cloud.url.focused {
             self.save_url()
         }
     }
+    fn connect_invite(&mut self) {
+        if self.cloud.busy.is_some() {
+            return;
+        }
+        let code = self.cloud.invite.text.trim().to_owned();
+        if code.is_empty() {
+            self.cloud.message = Some("Paste an invite code first".into())
+        } else {
+            self.credentials(move |c| c.import_cf_invite(&code))
+        }
+    }
     fn create_invite(&mut self) {
+        if !self
+            .cloud
+            .stats
+            .as_ref()
+            .is_some_and(|st| st.role == Role::Owner)
+        {
+            return;
+        }
         let name = self.cloud.friend.text.trim().to_owned();
         if name.is_empty() {
             self.cloud.message = Some("Enter a friend name".into());
@@ -182,159 +205,261 @@ impl ShellView {
         let d = &self.cloud;
         let saved = cfg.has_share_key();
         let configured = saved && !cfg.share_url.is_empty();
+        let busy = d.busy.is_some();
+        let loading = d.busy == Some("Checking connection…");
+        let muted = Color::srgb(MUTED);
+        let line = || row().w_full().center_y().gap(GAP);
+        let group = || col().w_full().gap(CARD_GAP);
         let mut page = col()
             .grow(1.)
             .w_full()
             .scroll(ScrollSpec::default())
-            .px(12.)
-            .py(10.)
-            .gap(GAP);
+            .padding(PAGE_PAD)
+            .gap(CARD_GAP);
         if !configured {
             page = page.child(
                 widgets::card()
-                    .child(label("Invite code"))
+                    .child(card_label("Friend invite"))
                     .child(
-                        widgets::text_input(&d.invite, |s: &mut Self| &mut s.cloud.invite).grow(1.),
+                        widgets::text_input(&d.invite, |s: &mut Self| &mut s.cloud.invite)
+                            .placeholder("Paste clip-cf:... invite code", muted)
+                            .grow(1.)
+                            .on_submit(|s: &mut Self, _| s.connect_invite()),
                     )
-                    .child(button("Import invite", Primary, |s| {
-                        let code = s.cloud.invite.text.trim().to_owned();
-                        if code.is_empty() {
-                            s.cloud.message = Some("Paste an invite code first".into())
-                        } else {
-                            s.credentials(move |c| c.import_cf_invite(&code))
-                        }
-                    })),
-            )
+                    .child(sized_button(
+                        "Connect",
+                        Primary,
+                        Xs,
+                        busy,
+                        Self::connect_invite,
+                    )),
+            );
         }
-        page = page
-            .child(
-                widgets::card().child(label("Share URL")).child(
-                    widgets::text_input(&d.url, |s: &mut Self| &mut s.cloud.url)
-                        .grow(1.)
-                        .on_focus_lost(|s: &mut Self, _| s.save_url())
-                        .on_submit(|s: &mut Self, _| s.save_url()),
-                ),
-            )
-            .child(
-                widgets::card()
-                    .child(label(if saved {
-                        "Upload key (saved)"
-                    } else {
-                        "Upload key"
-                    }))
+        let half = || widgets::card().w(0.).min_w(0.).grow(1.);
+        let url = half().child(
+            group().child(card_subtitle("Share URL")).child(
+                widgets::text_input(&d.url, |s: &mut Self| &mut s.cloud.url)
+                    .placeholder("https://clips.yourdomain.com", muted)
+                    .w_full()
+                    .on_focus_lost(|s: &mut Self, _| s.save_url())
+                    .on_submit(|s: &mut Self, _| s.save_url()),
+            ),
+        );
+        let key = half().child(
+            group().child(card_subtitle("Upload key")).child(
+                line()
                     .child(
                         rune::secret_input(&d.key, style(FS_MD))
                             .on_secret_edit(|s: &mut Self| &mut s.cloud.key)
+                            .placeholder(
+                                if saved {
+                                    "Configured (enter a new key to replace)"
+                                } else {
+                                    "Secret upload key"
+                                },
+                                muted,
+                            )
                             .on_submit(|s: &mut Self, _| s.save_key())
+                            .w(0.)
+                            .min_w(0.)
                             .grow(1.)
                             .h(30.)
                             .px(8.)
+                            .radius(RADIUS)
+                            .border(1., rgba(BORDER))
+                            .focus_ring(1., -1., rgba(FOCUS_BORDER))
                             .fill(Color::srgb(CONTROL))
                             .color(Color::srgb(TEXT)),
                     )
-                    .child(button(
+                    .child(sized_button(
                         if d.key.is_revealed() { "Hide" } else { "Show" },
                         Ghost,
-                        |s| {
+                        Xs,
+                        false,
+                        |s: &mut Self| {
                             s.cloud.key.toggle_visibility();
                         },
                     ))
-                    .child(button("Save key", Primary, Self::save_key))
-                    .child(button("Clear key", Ghost, |s| {
-                        s.cloud.key.take_secret();
-                        s.credentials(|c| c.set_share_key(""))
-                    }))
-                    .child(button("Disconnect", Secondary, |s| {
-                        s.cloud.key.take_secret();
-                        s.credentials(|c| c.disconnect_r2())
-                    })),
-            );
-        if let Some(m) = &d.message {
-            page = page.child(button(m, Ghost, |s| s.cloud.message = None))
-        }
-        if let Some(status) = d.busy {
-            return page.child(label(status));
-        }
+                    .child(sized_button(
+                        "Clear",
+                        Secondary,
+                        Xs,
+                        busy || !saved,
+                        |s: &mut Self| {
+                            s.cloud.key.take_secret();
+                            s.cloud.key.set_revealed(false);
+                            s.credentials(|c| c.set_share_key(""))
+                        },
+                    )),
+            ),
+        );
+        page = page.child(line().gap(CARD_GAP).child(url).child(key));
         let identity = match &d.stats {
-            Some(st) if st.role == Role::Owner => "Connected as Owner".to_string(),
+            Some(st) if st.role == Role::Owner => "Connected as Owner".to_owned(),
             Some(st) => format!(
                 "Connected as Friend ({})",
-                st.label.as_deref().unwrap_or("invite")
+                st.label
+                    .as_deref()
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("invite")
             ),
+            None if configured && loading => "Checking connection…".into(),
             None if configured => "Connection unverified".into(),
-            None => "Not connected · Set both Share URL and upload key".into(),
+            None if saved || !cfg.share_url.is_empty() => {
+                "Not connected — set both Share URL and Upload key".into()
+            }
+            None => "Not connected".into(),
         };
         page = page.child(
             widgets::card()
-                .child(label(identity))
+                .child(card_label("Connection"))
                 .child(el().grow(1.))
-                .child(button("Refresh", Secondary, |s| {
-                    s.cloud.message = None;
-                    s.refresh_cloud()
-                })),
+                .child(card_subtitle(identity))
+                .child(sized_button(
+                    "Disconnect",
+                    Secondary,
+                    Xs,
+                    busy || (!saved && cfg.share_url.is_empty()),
+                    |s: &mut Self| {
+                        s.cloud.key.take_secret();
+                        s.cloud.key.set_revealed(false);
+                        s.credentials(|c| c.disconnect_r2())
+                    },
+                )),
         );
-        let Some(st) = &d.stats else { return page };
-        let owner = st.role == Role::Owner;
-        let (used, total, kind) = if !owner && st.quota_bytes > 0 {
-            (st.used_bytes, st.quota_bytes, "Personal quota")
+        if let Some(m) = &d.message {
+            page = page.child(button(m, Ghost, |s| s.cloud.message = None))
+        }
+        if let Some(status) = d.busy.filter(|_| !loading) {
+            page = page.child(card_subtitle(status));
+        }
+        let owner = d.stats.as_ref().is_some_and(|st| st.role == Role::Owner);
+        let (summary, caption, fraction) = if loading {
+            ("Loading…".into(), "Reading bucket usage…".into(), 0.)
+        } else if let Some(st) = &d.stats {
+            let (used, total, kind) = if !owner && st.quota_bytes > 0 {
+                (st.used_bytes, st.quota_bytes, "Personal quota")
+            } else {
+                (
+                    st.bucket_used_bytes,
+                    if st.free_tier_bytes == 0 {
+                        10_000_000_000
+                    } else {
+                        st.free_tier_bytes
+                    },
+                    "Bucket free tier",
+                )
+            };
+            (
+                format!("{kind} · {} of {}", size(used), size(total)),
+                format!(
+                    "Your clips · {} ({})    Bucket · {} clips",
+                    st.clip_count,
+                    size(st.used_bytes),
+                    st.bucket_clip_count
+                ),
+                (used as f32 / total as f32).min(1.),
+            )
+        } else if configured {
+            ("Unavailable".into(), "Refresh to retry.".into(), 0.)
         } else {
             (
-                st.bucket_used_bytes,
-                if st.free_tier_bytes == 0 {
-                    10_000_000_000
-                } else {
-                    st.free_tier_bytes
-                },
-                "Bucket free tier",
+                "Not connected".into(),
+                "Connect Cloudflare R2 to see storage usage.".into(),
+                0.,
             )
         };
-        page = page
-            .child(
-                widgets::card()
+        page = page.child(
+            widgets::card().child(
+                group()
                     .child(
-                        col()
-                            .gap(4.)
-                            .child(label(format!("{kind} · {} of {}", size(used), size(total))))
-                            .child(widgets::meter(260., (used as f32 / total as f32).min(1.))),
+                        line()
+                            .child(card_label("R2 storage"))
+                            .child(el().grow(1.))
+                            .child(card_subtitle(summary))
+                            .child(sized_button(
+                                if loading { "Refreshing…" } else { "Refresh" },
+                                Secondary,
+                                Xs,
+                                busy || !configured,
+                                |s: &mut Self| {
+                                    s.cloud.message = None;
+                                    s.refresh_cloud()
+                                },
+                            )),
                     )
-                    .child(label(format!(
-                        "Your clips · {} ({})    Bucket · {} clips",
-                        st.clip_count,
-                        size(st.used_bytes),
-                        st.bucket_clip_count
-                    ))),
-            )
-            .child(widgets::card().child(label("Auto-delete my clips")).child(
-                widgets::segmented_control(
-                    &TTLS.map(|p| p.0),
-                    TTLS.iter().position(|p| p.1 == st.ttl_seconds).unwrap_or(6),
-                    |s: &mut Self, i| {
-                        s.cloud_task(
-                            "Saving retention…",
-                            move |c| c.set_r2_ttl(TTLS[i].1),
-                            |s, v| {
-                                if let Some(stats) = &mut s.cloud.stats {
-                                    stats.ttl_seconds = v
-                                }
-                            },
-                        )
+                    .child(widgets::meter(WINDOW_WIDTH - 2. * PAGE_PAD - 22., fraction))
+                    .child(card_subtitle(caption)),
+            ),
+        );
+        let ttl = d.stats.as_ref().map(|st| st.ttl_seconds);
+        let active = TTLS
+            .iter()
+            .position(|p| Some(p.1) == ttl)
+            .unwrap_or(usize::MAX);
+        let mut caption=if d.stats.is_some()&&!owner{"Applies only to your clips in R2 — does not change the owner's or other friends' settings."}else{"Applies only to your clips in R2: expired clips stop loading right away, and an hourly sweep deletes them."}.to_owned();
+        if let Some(t) = ttl.filter(|_| active == usize::MAX) {
+            caption = format!("Custom ({}) · {caption}", fmt_ttl(t));
+        }
+        let disabled = busy || !configured;
+        let control =
+            widgets::segmented_control(&TTLS.map(|p| p.0), active, move |s: &mut Self, i| {
+                if disabled {
+                    return;
+                }
+                s.cloud_task(
+                    "Saving retention…",
+                    move |c| c.set_r2_ttl(TTLS[i].1),
+                    |s, v| {
+                        if let Some(stats) = &mut s.cloud.stats {
+                            stats.ttl_seconds = v
+                        } else {
+                            s.refresh_cloud()
+                        }
                     },
-                ),
-            ));
-        if owner {
-            page = page.child(
-                widgets::card()
-                    .child(label("Friend name"))
+                )
+            })
+            .disabled(disabled)
+            .opacity(if disabled { 0.5 } else { 1. });
+        page = page.child(
+            widgets::card().child(
+                group()
                     .child(
-                        widgets::text_input(&d.friend, |s: &mut Self| &mut s.cloud.friend).grow(1.),
+                        line()
+                            .child(card_label("Auto-delete"))
+                            .child(el().grow(1.))
+                            .child(control),
+                    )
+                    .child(card_subtitle(caption)),
+            ),
+        );
+        if let Some(st) = d.stats.as_ref().filter(|_| owner) {
+            let mut friends = group().child(
+                line()
+                    .child(card_label("Friend invites"))
+                    .child(
+                        widgets::text_input(&d.friend, |s: &mut Self| &mut s.cloud.friend)
+                            .placeholder("Friend name", muted)
+                            .w(0.)
+                            .grow(1.)
+                            .on_submit(|s: &mut Self, _| s.create_invite()),
                     )
                     .child(widgets::segmented_control(
                         &QUOTA_OPTIONS.map(|p| p.1),
                         d.quota,
                         |s: &mut Self, i| s.cloud.quota = i,
                     ))
-                    .child(button("Create invite", Primary, Self::create_invite)),
+                    .child(sized_button(
+                        "Create & copy invite",
+                        Primary,
+                        Xs,
+                        busy,
+                        Self::create_invite,
+                    )),
             );
+            if st.friends.is_empty() {
+                friends = friends.child(card_subtitle("No friend invites yet."));
+            }
             for f in &st.friends {
                 let action = ConfirmAction::Revoke {
                     id: f.id.clone(),
@@ -346,8 +471,8 @@ impl ShellView {
                 } else {
                     size(f.quota_bytes)
                 };
-                page = page.child(
-                    widgets::card()
+                friends = friends.child(
+                    line()
                         .child(label(f.label.clone()))
                         .child(el().grow(1.))
                         .child(label(format!(
@@ -357,20 +482,42 @@ impl ShellView {
                             quota,
                             fmt_ttl(f.ttl_seconds)
                         )))
-                        .child(button("Revoke", Danger, move |s| s.confirm(action.clone()))),
+                        .child(sized_button(
+                            "Revoke",
+                            DestructiveGhost,
+                            Xs,
+                            busy,
+                            move |s: &mut Self| s.confirm(action.clone()),
+                        )),
                 )
             }
+            page = page.child(widgets::card().child(friends));
         }
         let mut clear = widgets::card()
-            .child(label("Cloud storage"))
+            .child(card_label("Clear R2"))
             .child(el().grow(1.))
-            .child(button("Delete my clips", Danger, |s| {
-                s.confirm(ConfirmAction::Purge(PurgeScope::Mine))
-            }));
+            .child(card_subtitle(
+                "Only removes clips from R2; local files are kept.",
+            ))
+            .child(sized_button(
+                if owner {
+                    "Delete my clips"
+                } else {
+                    "Delete my clips in R2"
+                },
+                if owner { DestructiveGhost } else { SolidDanger },
+                Xs,
+                disabled,
+                |s: &mut Self| s.confirm(ConfirmAction::Purge(PurgeScope::Mine)),
+            ));
         if owner {
-            clear = clear.child(button("Delete everybody’s clips", Danger, |s| {
-                s.confirm(ConfirmAction::Purge(PurgeScope::All))
-            }))
+            clear = clear.child(sized_button(
+                "Delete everybody's clips",
+                SolidDanger,
+                Xs,
+                disabled,
+                |s: &mut Self| s.confirm(ConfirmAction::Purge(PurgeScope::All)),
+            ))
         }
         page.child(clear)
     }

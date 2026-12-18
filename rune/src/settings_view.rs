@@ -1,8 +1,8 @@
 use crate::{
     modals::ConfirmAction,
     shell::{button, label, ShellView},
-    theme::GAP,
-    widgets::{self, Button::*},
+    theme::*,
+    widgets::{self, card_label, card_subtitle, sized_button, Button::*, ButtonSize::Xs},
 };
 use clip::app::{
     runtime::SharedApp,
@@ -85,13 +85,14 @@ type Write = Box<dyn FnOnce(SharedApp) -> Result<(), String> + Send>;
 pub struct SettingsView {
     capture: Option<Arc<AtomicBool>>,
     note: Option<String>,
+    refreshing: bool,
     mics: Vec<MicDevice>,
     menu: widgets::DropdownState,
     writes: VecDeque<Pending>,
     saving: bool,
 }
 fn card(name: &str) -> El {
-    widgets::card().child(label(name)).child(el().grow(1.))
+    widgets::card().child(card_label(name)).child(el().grow(1.))
 }
 fn choice(name: &str, labels: &[&str], selected: usize, set: fn(&mut Config, usize)) -> El {
     card(name).child(widgets::segmented_control(
@@ -100,10 +101,19 @@ fn choice(name: &str, labels: &[&str], selected: usize, set: fn(&mut Config, usi
         move |s: &mut ShellView, i| s.commit(move |c| set(c, i)),
     ))
 }
-fn range(value: u32, min: u32, max: u32, step: u32, set: fn(&mut Config, u32)) -> El {
-    widgets::slider(
-        145.,
+fn range(
+    disabled: bool,
+    width: f32,
+    value: u32,
+    min: u32,
+    max: u32,
+    step: u32,
+    set: fn(&mut Config, u32),
+) -> El {
+    widgets::slider_with_state(
+        width,
         (value as f32 - min as f32) / (max - min) as f32,
+        disabled,
         move |s: &mut ShellView, f| {
             let v = min + (f * ((max - min) / step) as f32).round() as u32 * step;
             // Keep only the latest drag position while a previous save is in flight.
@@ -159,8 +169,18 @@ impl ShellView {
             core.set_config(cfg).map(drop)
         })
     }
-    pub fn load_mics(&self) {
-        self.background(|_| SharedApp::list_mics(), |s, m| s.settings.mics = m)
+    pub fn load_mics(&mut self) {
+        if self.settings.refreshing {
+            return;
+        }
+        self.settings.refreshing = true;
+        self.background(
+            |_| SharedApp::list_mics(),
+            |s, m| {
+                s.settings.mics = m;
+                s.settings.refreshing = false;
+            },
+        )
     }
     pub fn cancel_capture(&mut self) {
         if let Some(flag) = self.settings.capture.take() {
@@ -248,11 +268,18 @@ impl ShellView {
         let (Some(c), Some(state)) = (&self.config, &self.state) else {
             return label("Loading settings…");
         };
-        let column = || col().w((w - 30.) / 2.).gap(GAP);
+        let available = w - 2. * PAGE_PAD;
+        let left_width = available * 410. / 846.;
+        let column = |width| col().w(width).gap(CARD_GAP);
         let binding = hotkey_name(c.hotkey_vk, c.hotkey_mods);
-        let mut left = column().child(card("Save clip").child(button(
+        let mut left = column(left_width);
+        let mut hotkey = card("Hotkey");
+        if self.settings.capture.is_some() {
+            hotkey = hotkey.child(card_subtitle("Esc cancels · Ctrl/Shift/Alt ok"));
+        }
+        left = left.child(hotkey.child(button(
             if self.settings.capture.is_some() {
-                "Press keys · Esc cancels"
+                "Press…"
             } else {
                 &binding
             },
@@ -265,14 +292,22 @@ impl ShellView {
         left = left
             .child(
                 card("Clip length")
-                    .child(range(c.seconds, 5, MAX_SECONDS, 5, |c, v| c.seconds = v))
-                    .child(label(format!("{} s", c.seconds))),
+                    .child(range(false, 145., c.seconds, 5, MAX_SECONDS, 5, |c, v| {
+                        c.seconds = v
+                    }))
+                    .child(label(clip::ui_kit::theme::fmt_secs(c.seconds))),
             )
             .child(
                 card("Bitrate")
-                    .child(range(c.bitrate_mbps, MIN_MBPS, MAX_MBPS, 1, |c, v| {
-                        c.bitrate_mbps = v
-                    }))
+                    .child(range(
+                        false,
+                        145.,
+                        c.bitrate_mbps,
+                        MIN_MBPS,
+                        MAX_MBPS,
+                        1,
+                        |c, v| c.bitrate_mbps = v,
+                    ))
                     .child(label(format!("{} Mbps", c.bitrate_mbps))),
             )
             .child(choice(
@@ -303,17 +338,17 @@ impl ShellView {
                     }
                 },
             ))
-            .child(card("Estimated clip size").child(label(estimate_clip_size(c))));
-        let mut right = column();
+            .child(card("Est. clip size").child(label(estimate_clip_size(c))));
+        let mut right = column(available - left_width - CARD_GAP);
         for (name, ch, vol, set) in [
             (
-                "Game audio",
+                "Game",
                 AudioChannel::Game,
                 c.game_volume,
                 (|c: &mut Config, v| c.game_volume = v) as fn(&mut Config, u32),
             ),
             (
-                "Desktop audio",
+                "Desktop",
                 AudioChannel::Desktop,
                 c.desktop_volume,
                 |c, v| c.desktop_volume = v,
@@ -323,8 +358,21 @@ impl ShellView {
             }),
         ] {
             right = right.child(
-                card(name)
+                widgets::card()
+                    .gap(6.)
+                    .child(
+                        col().grow(1.).min_w(0.).child(card_label(name)).child(
+                            card_subtitle(match ch {
+                                AudioChannel::Game => "Record game audio",
+                                AudioChannel::Desktop => "Record entire desktop audio",
+                                AudioChannel::Mic => "Record microphone audio",
+                            })
+                            .truncate(),
+                        ),
+                    )
                     .child(range(
+                        !c.audio_enabled(ch),
+                        110.,
                         vol,
                         0,
                         if ch == AudioChannel::Mic { 200 } else { 100 },
@@ -356,27 +404,53 @@ impl ShellView {
             };
             right = right.child(
                 widgets::card()
-                    .child(widgets::dropdown(
-                        &names,
-                        &menu,
-                        |s: &mut Self| &mut s.settings.menu,
-                        move |s, i| {
-                            let id = ids[i].clone();
-                            s.enqueue(move |core| core.set_mic_device(&id).map(drop))
+                    .child(card_label("Input device"))
+                    .child(
+                        widgets::dropdown(
+                            &names,
+                            &menu,
+                            |s: &mut Self| &mut s.settings.menu,
+                            move |s, i| {
+                                let id = ids[i].clone();
+                                s.enqueue(move |core| core.set_mic_device(&id).map(drop))
+                            },
+                        )
+                        .w(0.)
+                        .grow(1.)
+                        .min_w(0.)
+                        .truncate(),
+                    )
+                    .child(sized_button(
+                        if self.settings.refreshing {
+                            "Refreshing…"
+                        } else {
+                            "Refresh"
                         },
-                    ))
-                    .child(button("Refresh", Ghost, |s| s.load_mics())),
+                        Secondary,
+                        Xs,
+                        self.settings.refreshing,
+                        Self::load_mics,
+                    )),
             )
         }
         let vol = c.sound_volume;
         right = right
             .child(
-                card("Save sound")
-                    .child(range(vol, 0, 100, 1, |c, v| c.sound_volume = v))
-                    .child(label(format!("{vol}%")))
-                    .child(button("Test", Ghost, move |s| {
-                        s.background(move |core| core.test_sound(Some(vol)), |_, _| {})
+                card("Sound on save")
+                    .gap(6.)
+                    .child(range(!c.sound_on_save, 110., vol, 0, 100, 1, |c, v| {
+                        c.sound_volume = v
                     }))
+                    .child(label(format!("{vol}%")))
+                    .child(sized_button(
+                        "Test",
+                        Secondary,
+                        Xs,
+                        false,
+                        move |s: &mut Self| {
+                            s.background(move |core| core.test_sound(Some(vol)), |_, _| {})
+                        },
+                    ))
                     .child(widgets::toggle_switch(
                         c.sound_on_save,
                         true,
@@ -385,7 +459,7 @@ impl ShellView {
             )
             .child(card("Start with Windows").child(widgets::toggle_switch(
                 state.autostart,
-                true,
+                false,
                 |s: &mut Self, on| {
                     s.background(
                         move |c| c.set_autostart(on),
@@ -402,48 +476,95 @@ impl ShellView {
             )))
             .child(
                 widgets::card()
-                    .child(label("Clip folder"))
+                    .child(card_label("Clip folder"))
                     .child(
-                        label(c.output_dir.display().to_string())
+                        card_subtitle(c.output_dir.display().to_string())
                             .w(0.)
                             .grow(1.)
                             .min_w(0.)
                             .truncate(),
                     )
-                    .child(button("Browse", Secondary, |s| s.pick_folder())),
+                    .child(sized_button(
+                        "Change folder",
+                        Secondary,
+                        Xs,
+                        false,
+                        |s: &mut Self| s.pick_folder(),
+                    )),
             );
-        let mut version = card(&format!("v{}", state.version));
-        if let Some(status) = &self.update {
-            version = version.child(match &status.state {
-                UpdateState::Available { .. } => button("Apply update", Primary, Self::update_now),
-                UpdateState::Checking => label("Checking…"),
-                UpdateState::Downloading => label("Downloading…"),
-                UpdateState::Ready { .. } => label("Ready"),
-                other => row()
-                    .center_y()
-                    .child(label(match other {
-                        UpdateState::Failed { message } => message.as_str(),
-                        UpdateState::UpToDate => "Up to date",
-                        _ => "Not checked",
-                    }))
-                    .child(button("Check", Secondary, |s| {
-                        s.background(
-                            |c| c.check_for_updates(),
-                            |s, r| match r {
-                                Ok(u) => s.update = Some(u),
-                                Err(e) => s.error = Some(e),
+        let status = self.update.as_ref().map(|u| &u.state);
+        let (message, action, disabled) = match status {
+            Some(UpdateState::Checking) => ("Checking…", "Checking…", true),
+            Some(UpdateState::Downloading) => ("Downloading…", "Downloading…", true),
+            Some(UpdateState::Ready { .. }) => ("Restarting…", "Restarting…", true),
+            Some(UpdateState::Available { .. }) => ("Update available", "Update available", false),
+            Some(UpdateState::UpToDate) => ("Up to date", "Check for updates", false),
+            Some(UpdateState::Failed { message }) => (message.as_str(), "Check for updates", false),
+            _ => ("Not checked yet", "Check for updates", false),
+        };
+        let apply = matches!(status, Some(UpdateState::Available { .. }));
+        right = right.child(
+            widgets::card()
+                .gap(6.)
+                .child(
+                    col()
+                        .child(card_label("Updates"))
+                        .child(card_subtitle(format!("v{}", state.version))),
+                )
+                .child(
+                    label(message)
+                        .font(style(FS_CAP))
+                        .color(rune::Color::srgb(
+                            if matches!(status, Some(UpdateState::Failed { .. })) {
+                                DANGER
+                            } else {
+                                MUTED
                             },
-                        )
-                    })),
-            })
-        }
-        right = right.child(version.child(button("Quit clip", Danger, |s| {
-            s.confirm(ConfirmAction::Quit)
-        })));
-        col()
-            .grow(1.)
-            .w_full()
-            .scroll(ScrollSpec::default())
-            .child(row().gap(10.).px(10.).py(10.).child(left).child(right))
+                        ))
+                        .w(0.)
+                        .min_w(0.)
+                        .grow(1.)
+                        .truncate(),
+                )
+                .child(sized_button(
+                    action,
+                    if apply { Primary } else { Secondary },
+                    Xs,
+                    disabled,
+                    move |s: &mut Self| {
+                        if apply {
+                            s.update_now()
+                        } else {
+                            if let Some(u) = &mut s.update {
+                                u.state = UpdateState::Checking;
+                            }
+                            s.background(
+                                |c| c.check_for_updates(),
+                                |s, r| match r {
+                                    Ok(u) => s.update = Some(u),
+                                    Err(e) => {
+                                        s.update = None;
+                                        s.error = Some(e)
+                                    }
+                                },
+                            )
+                        }
+                    },
+                ))
+                .child(sized_button(
+                    "Quit clip",
+                    DestructiveGhost,
+                    Xs,
+                    false,
+                    |s: &mut Self| s.confirm(ConfirmAction::Quit),
+                )),
+        );
+        col().grow(1.).w_full().scroll(ScrollSpec::default()).child(
+            row()
+                .gap(CARD_GAP)
+                .padding(PAGE_PAD)
+                .child(left)
+                .child(right),
+        )
     }
 }

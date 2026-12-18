@@ -10,6 +10,12 @@ use clip::app::clips::{ClipEntry, ClipUploadStateEvent};
 use rune::{col, el, row, Color as C, El, Pixels, ScrollSpec, Tx};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+const GALLERY: &rune::Icon = &rune::Icon {
+    name: "Gallery",
+    view: 24.,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" d="M4 3h16q2 0 2 2v14q0 2-2 2H4q-2 0-2-2V5q0-2 2-2ZM2 17l6-6 5 5 3-3 6 6M17 8a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z"/>"#,
+};
+
 enum Preview {
     Loading,
     Ready(Pixels),
@@ -272,6 +278,8 @@ impl ShellView {
     }
     fn card(&self, c: &ClipEntry, w: f32) -> El {
         let g = &self.clips;
+        let outer_width = w;
+        let w = w - 2.;
         let h = w * 9. / 16.;
         let k = key(c);
         let p = c.path.clone();
@@ -287,24 +295,32 @@ impl ShellView {
         };
         if hovered && !g.selecting {
             thumb = thumb.child(
-                el().absolute(w / 2. - 21., h / 2. - 21.)
-                    .size(42., 42.)
+                el().absolute(w / 2. - 20., h / 2. - 20.)
+                    .size(40., 40.)
+                    .border(1., rgba(BORDER))
                     .center()
-                    .radius(21.)
+                    .radius(20.)
                     .fill(C::srgb(BG).alpha(0.8))
                     .child(Icon::Play.render(22., TEXT)),
             )
         }
         if let Some(ms) = c.duration_ms {
-            let sec = ms / 1000;
+            let duration = clip::ui_kit::theme::fmt_secs((ms / 1000) as u32);
             thumb = thumb.child(
-                widgets::badge(&format!("{}:{:02}", sec / 60, sec % 60), TEXT)
-                    .absolute(6., h - 26.),
-            )
-        }
-        if g.selecting {
-            thumb =
-                thumb.child(widgets::badge(if selected { "✓" } else { "○" }, TEXT).absolute(6., 6.))
+                row()
+                    .absolute(0., h - 25.)
+                    .w(w)
+                    .px(6.)
+                    .child(el().grow(1.))
+                    .child(
+                        row()
+                            .radius(3.)
+                            .px(6.)
+                            .py(2.)
+                            .fill(rgba(0x09090BE0))
+                            .child(label(duration).font(style(FS_CAP))),
+                    ),
+            );
         }
         let mut meta = format!("{:.1} MB", c.size_bytes as f64 / 1048576.);
         if let Some(height) = c.height {
@@ -318,22 +334,7 @@ impl ShellView {
         }
         let hover = p.clone();
         let menu = p.clone();
-        let body = col()
-            .w(w)
-            .gap(4.)
-            .child(thumb)
-            .child(
-                label(&c.display_name)
-                    .w(w - 12.)
-                    .px(6.)
-                    .truncate_fade()
-                    .font(style(FS_MD)),
-            )
-            .child(
-                label(meta)
-                    .px(6.)
-                    .color(C::srgb(if selected { TEXT } else { MUTED })),
-            )
+        let thumb = thumb
             .on_hover_change(move |s: &mut Self, on, _| {
                 if on {
                     s.clips.hover = Some(hover.clone())
@@ -352,12 +353,37 @@ impl ShellView {
                     s.open_player(s.clips.items[i].clone())
                 }
             });
+        let body = col()
+            .w(w)
+            .gap(4.)
+            .child(thumb)
+            .child(
+                widgets::card_label(&c.display_name)
+                    .w(w - 12.)
+                    .px(6.)
+                    .truncate_fade(),
+            )
+            .child(
+                label(meta)
+                    .px(6.)
+                    .color(C::srgb(if selected { TEXT } else { MUTED })),
+            );
         let mut card = col()
             .key(k.clone())
-            .w(w)
-            .radius(5.)
+            .w(outer_width)
+            .padding(1.)
+            .radius(RADIUS)
+            .clip_rounded(RADIUS)
             .gap(5.)
-            .fill(C::srgb(if selected { 0x38445A } else { SURFACE }))
+            .fill(C::srgb(SURFACE))
+            .border(
+                1.,
+                if selected {
+                    C::srgb(ACCENT)
+                } else {
+                    rgba(BORDER)
+                },
+            )
             .on_visible(move |s: &mut Self, on, _| {
                 if on {
                     s.clips.visible.insert(k.clone());
@@ -367,6 +393,11 @@ impl ShellView {
                 s.pump()
             })
             .on_secondary_press(move |s: &mut Self, pos, _| {
+                if !s.clips.selected.contains(&menu) {
+                    s.clips.selected.clear();
+                    s.clips.selected.insert(menu.clone());
+                    s.clips.anchor = s.clips.items.iter().position(|c| c.path == menu);
+                }
                 s.clips.menu = Some((menu.clone(), pos.x, pos.y))
             })
             .child(body);
@@ -391,21 +422,32 @@ impl ShellView {
     }
     pub fn gallery(&self, width: f32) -> El {
         if self.clips.items.is_empty() {
+            let hotkey = self
+                .state
+                .as_ref()
+                .map(|s| s.hotkey_label.as_str())
+                .filter(|v| !v.is_empty())
+                .unwrap_or("F9");
             return col()
+                .padding(PAGE_PAD)
                 .grow(1.)
                 .w_full()
                 .center()
                 .gap(GAP)
+                .child(rune::icon(GALLERY, 32.).color(C::srgb(MUTED)))
                 .child(label("No clips yet").font(style(FS_TITLE)))
-                .child(Self::folder());
+                .child(widgets::card_subtitle(format!(
+                    "Press {hotkey} while in a game to save a clip"
+                )))
+                .child(button("Open clips folder", Secondary, Self::open_folder));
         }
-        let w = (width - INSET * 2. - 16.) / 3.;
+        let w = (width - PAGE_PAD * 2. - 16.) / 3.;
         let mut grid = col()
             .key("clips")
             .h(0.)
             .grow(1.)
             .w_full()
-            .padding(INSET)
+            .padding(PAGE_PAD)
             .gap(8.)
             .scroll(ScrollSpec::default());
         for chunk in self.clips.items.chunks(3) {
@@ -421,24 +463,50 @@ impl ShellView {
         let (path, x, y) = self.clips.menu.as_ref()?;
         let c = self.clips.items.iter().find(|c| &c.path == path)?;
         let mut menu = col()
-            .absolute(x.min(w - 200.).max(0.), y.min(h - 140.).max(0.))
-            .w(194.)
+            .absolute(
+                x.min(w - 184.).max(0.),
+                y.min(
+                    h - if self.clips.selected.len() > 1 {
+                        72.
+                    } else {
+                        153.
+                    },
+                )
+                .max(0.),
+            )
+            .w(184.)
+            .border(1., rgba(BORDER))
             .padding(6.)
             .radius(6.)
             .fill(C::srgb(POPOVER));
         if self.clips.selected.len() > 1 {
             menu = menu
-                .child(button("Delete selected", Danger, Self::delete_selected))
+                .child(button(
+                    &format!("Delete {} selected", self.clips.selected.len()),
+                    DestructiveGhost,
+                    Self::delete_selected,
+                ))
                 .child(button("Clear selection", Ghost, |s| s.clips.clear()))
         } else {
             for (icon, title) in [
-                (Icon::Cut, "Trim"),
-                (Icon::Share, self.share_spec(c).0),
+                (Icon::Cut, "Trim clip"),
+                (
+                    Icon::Share,
+                    match self.share_spec(c) {
+                        (_, ShareAction::ShareLink, _) => "Share & copy link",
+                        (title, _, _) => title,
+                    },
+                ),
                 (Icon::FolderOpen, "View in File Explorer"),
                 (Icon::Edit, "Rename"),
             ] {
-                menu = menu.child(self.action_button(c, icon, title, true))
+                menu = menu.child(self.action_button(c, icon, title, true).w_full())
             }
+            menu = menu.child(el().w_full().h(1.).fill(rgba(BORDER))).child(
+                button("Delete", DestructiveGhost, Self::delete_selected)
+                    .h(28.)
+                    .w_full(),
+            );
         }
         Some(
             el().absolute(0., 0.)

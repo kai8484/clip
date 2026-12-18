@@ -1,9 +1,9 @@
 use crate::{
     modals::ConfirmAction,
-    player_view::{clock, rgba, wash, PlayerView},
+    player_view::{rgba, wash, PlayerView},
     shell::{button, label, ShellView},
     theme::*,
-    widgets::Button::*,
+    widgets::{self, Button::*, ButtonSize::Regular},
 };
 use clip::{
     app::clips::ClipEntry,
@@ -21,13 +21,13 @@ pub struct TrimmerView {
     scrub: Vec<(u64, Pixels)>,
     film: Vec<Pixels>,
     preview: Option<JoinHandle<()>>,
-    progress: Option<f32>,
+    progress: Option<(bool, f32)>,
 }
 fn pixels(f: DecodedFrame) -> Pixels {
     Pixels::from_rgba(f.width, f.height, rgba(f).bgra)
 }
 fn stamp(t: u64) -> String {
-    format!("{}.{:03}", clock(t), t % 1000)
+    format!("{}:{:02}.{:03}", t / 60000, t / 1000 % 60, t % 1000)
 }
 impl TrimmerView {
     pub fn new(s: &ShellView, c: ClipEntry) -> Self {
@@ -193,27 +193,21 @@ impl TrimmerView {
         header = header
             .child(label(&v.clip.display_name).truncate_fade())
             .child(el().grow(1.));
-        if let Some(m) = &self.meta {
-            header = header.child(
-                label(format!("{} × {}   {:.2} fps", m.width, m.height, m.fps))
-                    .color(C::srgb(MUTED)),
-            )
-        }
-        if let Some(p) = self.progress {
-            header = header
-                .child(label(format!("Exporting {:.0}%", 100. * p)))
-                .child(
-                    el().size(120., 4.)
-                        .fill(C::srgb(CONTROL))
-                        .child(el().size(120. * p, 4.).fill(C::srgb(LIVE))),
-                )
-        } else if self.meta.is_some() && self.end - self.start >= MIN_MS {
-            header = header
-                .child(button("Save copy", Primary, |s| s.export_trim(false)))
-                .child(button("Replace original", Secondary, |s| {
-                    s.confirm(ConfirmAction::ReplaceOriginal(|s| s.export_trim(true)))
-                }))
-        }
+        let meta = self.meta.as_ref().map_or_else(
+            || "Reading clip…".to_string(),
+            |m| {
+                let mut info = format!("{}×{}", m.width, m.height);
+                if m.fps.is_finite() && m.fps > 0. {
+                    info.push_str(&format!(" · {:.0} fps", m.fps.round()));
+                }
+                info.push_str(&format!(" · {}", stamp(m.duration_ms)));
+                if !m.has_audio {
+                    info.push_str(" · no audio");
+                }
+                info
+            },
+        );
+        header = header.child(label(meta).color(C::srgb(MUTED)));
         let p = if v.dragging {
             self.scrub
                 .iter()
@@ -224,8 +218,50 @@ impl TrimmerView {
             &v.pixels
         };
         let mut footer = row().w_full().h(58.).px(INSET).gap(GAP).center_y();
-        if !self.busy() {
-            footer = footer.child(v.controls())
+        if let Some((replace, p)) = self.progress {
+            let operation = if replace {
+                "Replacing original…"
+            } else {
+                "Saving copy…"
+            };
+            footer = footer
+                .child(label(format!("{operation} {:.0}%", p * 100.)))
+                .child(
+                    el().size((w - 240.).max(1.), 4.)
+                        .fill(C::srgb(CONTROL))
+                        .child(el().size((w - 240.).max(1.) * p, 4.).fill(C::srgb(LIVE))),
+                );
+        } else {
+            let disabled = self.meta.is_none() || self.end.saturating_sub(self.start) < MIN_MS;
+            footer = footer
+                .child(v.controls())
+                .child(label(stamp(v.pos)))
+                .child(el().grow(1.))
+                .child(
+                    label(format!(
+                        "In {}    Out {}    Length {}",
+                        stamp(self.start),
+                        stamp(self.end),
+                        stamp(self.end.saturating_sub(self.start))
+                    ))
+                    .truncate(),
+                )
+                .child(widgets::sized_button(
+                    "Save as copy",
+                    Secondary,
+                    Regular,
+                    disabled,
+                    |s: &mut ShellView| s.export_trim(false),
+                ))
+                .child(widgets::sized_button(
+                    "Save",
+                    Primary,
+                    Regular,
+                    disabled,
+                    |s: &mut ShellView| {
+                        s.confirm(ConfirmAction::ReplaceOriginal(|s| s.export_trim(true)))
+                    },
+                ));
         }
         col()
             .w_full()
@@ -233,17 +269,7 @@ impl TrimmerView {
             .child(header)
             .child(v.video(p))
             .child(self.timeline(w))
-            .child(
-                footer
-                    .child(label(stamp(v.pos)))
-                    .child(el().grow(1.))
-                    .child(label(format!(
-                        "In {}    Out {}    Length {}",
-                        stamp(self.start),
-                        stamp(self.end),
-                        stamp(self.end - self.start)
-                    ))),
-            )
+            .child(footer)
     }
 }
 impl ShellView {
@@ -255,7 +281,7 @@ impl ShellView {
         let (start, end) = (t.start, t.end);
         let c = t.player.clip.clone();
         let path = c.path.clone();
-        t.progress = Some(0.);
+        t.progress = Some((replace, 0.));
         let threads = [t.player.shutdown(), t.preview.take()];
         let handle = self.handle.clone().unwrap();
         self.background(
@@ -266,7 +292,7 @@ impl ShellView {
                 core.trim_clip(&path, start, end, replace, move |p| {
                     handle.update(move |s, _| {
                         if let Some(t) = &mut s.trimmer {
-                            t.progress = Some(p.clamp(0., 1.))
+                            t.progress = Some((replace, p.clamp(0., 1.)))
                         }
                     })
                 })
