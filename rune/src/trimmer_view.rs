@@ -290,7 +290,7 @@ impl TrimmerView {
             .w_full()
             .grow(1.)
             .child(header)
-            .child(v.video(p))
+            .child(v.video(p).h(0.).min_h(0.))
             .child(self.timeline(w))
             .child(footer)
     }
