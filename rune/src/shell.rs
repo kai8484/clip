@@ -1,0 +1,374 @@
+use crate::{
+    clips_view::ClipsView,
+    icons::Icon,
+    modals::{ConfirmAction, Dialog},
+    theme::*,
+    widgets::{self, Button::*},
+};
+use clip::app::{
+    runtime::SharedApp,
+    state::{FrontendConfig, RecorderState, RecorderStatus},
+    update::{UpdateState, UpdateStatus},
+};
+use rune::{col, el, row, text, AppHandle, Color as C, Cx, El, Key, KeyEvent, Tx};
+
+#[derive(Default)]
+pub struct ShellView {
+    pub tray: Option<rune::Tray>,
+    pub state: Option<RecorderState>,
+    pub config: Option<FrontendConfig>,
+    pub update: Option<UpdateStatus>,
+    pub core: Option<SharedApp>,
+    pub handle: Option<AppHandle<Self>>,
+    pub clips: ClipsView,
+    pub dialog: Option<Dialog>,
+    pub error: Option<String>,
+    pub player: Option<crate::player_view::PlayerView>,
+    pub trimmer: Option<crate::trimmer_view::TrimmerView>,
+    pub settings: crate::settings_view::SettingsView,
+    pub cloud: crate::cloudflare_view::CloudflareView,
+    tab: usize,
+    revision: u64,
+}
+pub fn label(s: impl Into<String>) -> El {
+    text(s.into()).font(style(FS_SM)).color(C::srgb(TEXT))
+}
+pub fn button(title: &str, kind: widgets::Button, f: impl Fn(&mut ShellView) + 'static) -> El {
+    widgets::button(title, kind, f)
+}
+impl ShellView {
+    // Tooling uses the spec factory directly, without the desktop runtime.
+    pub fn headless() -> Self {
+        let cfg = clip::config::Config::default();
+        Self {
+            config: Some(FrontendConfig::from_config(&cfg)),
+            state: Some(RecorderState {
+                status: RecorderStatus::Closed,
+                seconds: cfg.seconds,
+                clips_count: 0,
+                hotkey_label: clip::app::keys::hotkey_name(cfg.hotkey_vk, cfg.hotkey_mods),
+                game: None,
+                error: None,
+                encoder: None,
+                autostart: false,
+                app_dir: clip::log::app_dir().display().to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            }),
+            ..Self::default()
+        }
+    }
+
+    pub fn new(
+        core: SharedApp,
+        handle: AppHandle<Self>,
+        state: RecorderState,
+        tray: Option<rune::Tray>,
+    ) -> Self {
+        let config = FrontendConfig::from_config(&core.lock().cfg);
+        Self {
+            config: Some(config),
+            update: Some(core.get_update_status()),
+            core: Some(core),
+            handle: Some(handle),
+            state: Some(state),
+            tray,
+            ..Self::default()
+        }
+    }
+    pub fn accept_state(&mut self, state: RecorderState) {
+        if self
+            .state
+            .as_ref()
+            .is_some_and(|old| old.clips_count != state.clips_count)
+        {
+            self.refresh()
+        }
+        self.state = Some(state)
+    }
+    pub fn background<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(SharedApp) -> T + Send + 'static,
+        done: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
+        if let (Some(core), Some(handle)) = (self.core.clone(), self.handle.clone()) {
+            std::thread::spawn(move || {
+                let result = work(core);
+                handle.update(move |s, _| done(s, result))
+            });
+        }
+    }
+    pub fn refresh(&mut self) {
+        self.revision += 1;
+        let revision = self.revision;
+        self.background(
+            |c| (c.list_clips(), c.state_snapshot()),
+            move |s, (list, state)| {
+                if revision == s.revision {
+                    s.clips.replace(list);
+                    if let Some(current) = &mut s.state {
+                        current.clips_count = state.clips_count;
+                    }
+                    if s.player
+                        .as_ref()
+                        .is_some_and(|p| !s.clips.items.iter().any(|c| c.path == p.clip.path))
+                    {
+                        s.player = None
+                    }
+                }
+            },
+        )
+    }
+    pub fn update_now(&mut self) {
+        let Some(status) = self.update.as_mut() else {
+            return;
+        };
+        if !matches!(status.state, UpdateState::Available { .. }) {
+            return;
+        }
+        status.state = UpdateState::Downloading;
+        self.background(
+            |core| {
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                let status = core.apply_update_blocking(&exe)?;
+                std::process::Command::new(&exe)
+                    .arg("--updated")
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>(status)
+            },
+            |s, result| match result {
+                Ok(status) => {
+                    s.update = Some(status);
+                    if let Some(c) = &s.core {
+                        c.release_instance_mutex();
+                        c.shutdown_core()
+                    }
+                }
+                Err(e) => {
+                    s.error = Some(e);
+                    s.update = s.core.as_ref().map(SharedApp::get_update_status)
+                }
+            },
+        )
+    }
+    fn titlebar(&self) -> El {
+        let mut bar = row()
+            .w_full()
+            .h(TITLEBAR_HEIGHT)
+            .center_y()
+            .px(8.)
+            .gap(6.)
+            .window_drag()
+            .child(widgets::segmented_control(
+                &["Clips", "Settings", "Cloud"],
+                self.tab,
+                |s: &mut Self, i| {
+                    if s.tab == i || s.trimmer.as_ref().is_some_and(|t| t.busy()) {
+                        return;
+                    }
+                    s.cancel_capture();
+                    s.tab = i;
+                    if i == 1 {
+                        s.load_mics()
+                    } else if i == 2 {
+                        s.open_cloud()
+                    }
+                    s.close_media();
+                    s.clips.clear()
+                },
+            ))
+            .child(el().grow(1.));
+        if !self.setup() {
+            if let Some(status) = &self.update {
+                bar = match status.state {
+                    UpdateState::Available { .. } => {
+                        bar.child(button("Update available", Primary, Self::update_now))
+                    }
+                    UpdateState::Downloading => bar.child(label("Downloading…")),
+                    UpdateState::Ready { .. } => bar.child(label("Restarting…")),
+                    _ => bar,
+                }
+            }
+        }
+        bar.child(
+            el().size(40., 36.)
+                .center()
+                .hover_fill(C::srgb(CONTROL_HOVER))
+                .child(Icon::Minimize.render(15., TEXT))
+                .on_press(|_: &mut Self, tx: &mut Tx| tx.minimize()),
+        )
+        .child(
+            el().size(40., 36.)
+                .center()
+                .hover_fill(C::srgb(CLOSE_HOVER))
+                .child(Icon::Close.render(15., TEXT))
+                .on_press(|s: &mut Self| {
+                    if s.tray.is_some() {
+                        if let Some(h) = &s.handle {
+                            h.close()
+                        }
+                    } else {
+                        s.confirm(ConfirmAction::Quit)
+                    }
+                }),
+        )
+    }
+    fn setup(&self) -> bool {
+        self.core.as_ref().is_some_and(SharedApp::setup_pending)
+    }
+    fn toolbar(&self) -> El {
+        let mut bar = row()
+            .h(TOOLBAR_HEIGHT)
+            .w_full()
+            .px(INSET)
+            .gap(8.)
+            .center_y();
+        let g = &self.clips;
+        if g.selecting {
+            let n = g.selected.len();
+            bar = bar
+                .child(label(format!("{n} selected")))
+                .child(el().grow(1.))
+                .child(button(
+                    if n == g.items.len() {
+                        "Deselect all"
+                    } else {
+                        "Select all"
+                    },
+                    Secondary,
+                    |s| s.clips.toggle_all(),
+                ));
+            if n > 0 {
+                bar = bar.child(button("Delete", Danger, Self::delete_selected))
+            }
+            return bar.child(button("Cancel", Ghost, |s| s.clips.clear()));
+        }
+        let state = self.state.as_ref();
+        let running = state.is_some_and(|s| s.status.is_running());
+        let enabled = state.is_some_and(|s| s.status.is_enabled());
+        let setup = self.setup();
+        let (color, status) = if setup {
+            (MUTED, "Setup required")
+        } else if !running {
+            (MUTED, "Recorder closed")
+        } else if state.is_some_and(|s| s.error.is_some()) {
+            (DANGER, "Error")
+        } else if state.is_some_and(|s| s.status == RecorderStatus::WaitingForGame) {
+            (LIVE, "Waiting for game")
+        } else if enabled {
+            (LIVE, "Recording")
+        } else {
+            (MUTED, "Paused")
+        };
+        bar = bar
+            .child(el().size(7., 7.).radius(4.).fill(C::srgb(color)))
+            .child(label(status));
+        if !setup {
+            bar = bar.child(button(
+                if !running {
+                    "Start"
+                } else if enabled {
+                    "Pause"
+                } else {
+                    "Resume"
+                },
+                Secondary,
+                move |s| {
+                    if let Some(c) = &s.core {
+                        match if running {
+                            c.pause_resume()
+                        } else {
+                            c.start_recorder()
+                        } {
+                            Ok(v) => s.accept_state(v),
+                            Err(e) => s.error = Some(e),
+                        }
+                    }
+                },
+            ))
+        }
+        bar.child(el().grow(1.))
+            .child(label(format!("{} clips", g.items.len())))
+            .child(button("Select clips", Ghost, |s| s.clips.selecting = true))
+            .child(Self::folder())
+    }
+    pub fn folder() -> El {
+        button("Open folder", Secondary, |s| {
+            if let Some(c) = &s.core {
+                c.open_folder()
+            }
+        })
+    }
+    pub fn view(&self, cx: &mut Cx<Self>) -> El {
+        let (w, h) = cx.window_size();
+        let mut root = col()
+            .w_full()
+            .h_full()
+            .fill(C::srgb(BG))
+            .child(self.titlebar());
+        if let Some(e) = &self.error {
+            root = root.child(button(e, Danger, |s| s.error = None))
+        }
+        root = if let Some(c) = &self.trimmer {
+            root.child(c.view(w))
+        } else if self.tab == 0 {
+            root.child(self.toolbar()).child(self.gallery(w))
+        } else if self.tab == 1 {
+            root.child(self.settings_view(w))
+        } else {
+            root.child(self.cloud_view())
+        };
+        if let Some(c) = &self.player {
+            root = root.child(
+                c.view(self, w, h - TITLEBAR_HEIGHT)
+                    .absolute(0., TITLEBAR_HEIGHT)
+                    .size(w, h - TITLEBAR_HEIGHT),
+            )
+        }
+        if let Some(menu) = self.context_menu(w, h) {
+            root = root.child(menu)
+        }
+        if let Some(dialog) = &self.dialog {
+            root = root.child(dialog.render())
+        }
+        root
+    }
+    pub fn key(&mut self, e: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.dialog.is_some() {
+            match e.key {
+                Key::Escape => self.cancel_dialog(),
+                Key::Enter => self.submit(),
+                _ => return false,
+            }
+            return true;
+        }
+        if self.player.is_some() || self.trimmer.is_some() {
+            return self.media_key(&e.key);
+        }
+        if self.tab == 2 && matches!(e.key, Key::Enter | Key::Escape) {
+            self.cloud_enter()
+        }
+        if e.key == Key::Escape {
+            self.cancel_capture();
+            if self.clips.menu.take().is_none() {
+                self.clips.clear()
+            }
+            return true;
+        }
+        if self.tab != 0 {
+            return false;
+        }
+        if e.is_command('a') {
+            self.clips.select_all()
+        } else if e.key == Key::Delete {
+            self.delete_selected()
+        } else if e.key == Key::Function(2) {
+            if let Some(c) = self.clips.target() {
+                self.rename(c, tx)
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+}
