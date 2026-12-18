@@ -302,7 +302,7 @@ impl ShellView {
             .hover_fill(C::srgb(CONTROL_HOVER))
             .gap(6.);
         b = if wide {
-            b.px(8.).child(label(title))
+            b.grow(1.).px(8.).child(label(title))
         } else {
             b.w(24.)
                 .child(icon.render(15., if icon == Icon::Delete { DANGER } else { TEXT }))
