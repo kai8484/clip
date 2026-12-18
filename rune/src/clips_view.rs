@@ -445,8 +445,10 @@ impl ShellView {
                 .pb(8.)
                 .gap(4.)
                 .center_y()
-                .child(self.action_button(c, Icon::Share, self.share_spec(c).0, true))
-                .child(el().grow(1.));
+                .child(
+                    self.action_button(c, Icon::Share, self.share_spec(c).0, true)
+                        .grow(1.),
+                );
             for (icon, title) in [
                 (Icon::Cut, "Trim"),
                 (Icon::FolderOpen, "View in File Explorer"),
