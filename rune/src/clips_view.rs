@@ -39,6 +39,41 @@ fn key(c: &ClipEntry) -> String {
     format!("{}:{}:{}", c.path, c.modified_ms, c.size_bytes)
 }
 impl ClipsView {
+    pub fn headless(dir: &std::path::Path) -> Self {
+        use clip::app::clips::{read_clip_thumb, ShareSnapshot};
+        let library = ShareSnapshot {
+            configured: false,
+            base_url: String::new(),
+            share_url: String::new(),
+            share_key: String::new(),
+            thumbs: Default::default(),
+            shares: clip::share::ShareStore::load(clip::log::app_dir().join("shares.json")),
+            uploads: Default::default(),
+        };
+        let mut gallery = Self::default();
+        gallery.replace(library.scan_clips(dir));
+        // Tooling renders immediately, without a desktop event loop to publish previews.
+        for c in gallery.items.iter_mut().take(64) {
+            let preview = read_clip_thumb(c.path.as_ref(), &library.thumbs)
+                .ok()
+                .and_then(|(png, meta)| {
+                    c.duration_ms = Some(meta.duration_ms);
+                    c.height = Some(meta.height);
+                    let img = image::load_from_memory(&png?).ok()?.into_rgba8();
+                    Some(Preview::Ready(Pixels::from_rgba(
+                        img.width(),
+                        img.height(),
+                        img.into_raw(),
+                    )))
+                });
+            gallery.order.push_back(key(c));
+            gallery
+                .previews
+                .insert(key(c), preview.unwrap_or(Preview::Failed));
+        }
+        gallery
+    }
+
     pub fn replace(&mut self, mut items: Vec<ClipEntry>) {
         let paths: HashSet<_> = items.iter().map(|c| c.path.clone()).collect();
         self.selected.retain(|p| paths.contains(p));

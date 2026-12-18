@@ -40,12 +40,13 @@ impl ShellView {
     // Tooling uses the spec factory directly, without the desktop runtime.
     pub fn headless() -> Self {
         let cfg = clip::config::Config::default();
+        let clips = ClipsView::headless(&cfg.output_dir);
         Self {
             config: Some(FrontendConfig::from_config(&cfg)),
             state: Some(RecorderState {
                 status: RecorderStatus::Closed,
                 seconds: cfg.seconds,
-                clips_count: 0,
+                clips_count: clips.items.len(),
                 hotkey_label: clip::app::keys::hotkey_name(cfg.hotkey_vk, cfg.hotkey_mods),
                 game: None,
                 error: None,
@@ -54,6 +55,7 @@ impl ShellView {
                 app_dir: clip::log::app_dir().display().to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
             }),
+            clips,
             ..Self::default()
         }
     }

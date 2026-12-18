@@ -442,34 +442,54 @@ impl Drop for PlayerView {
 }
 impl PlayerView {
     pub fn new(s: &ShellView, clip: ClipEntry, editor: bool) -> Self {
-        let (volume, muted) = s.core.as_ref().unwrap().player_audio();
+        let (volume, muted) = s
+            .core
+            .as_ref()
+            .map_or((1., true), |core| core.player_audio());
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
-        let output = Output {
-            handle: s.handle.clone().unwrap(),
-            editor,
-            stop: stop.clone(),
-            latest: Default::default(),
-        };
-        let path = clip.path.clone();
-        let thread =
-            std::thread::spawn(move || run_player(Path::new(&path), &rx, &output, &output.stop));
-        let v = Self {
+        let mut v = Self {
             duration: clip.duration_ms.unwrap_or(0),
             clip,
             pos: 0,
             opening: true,
             pixels: Pixels::from_rgba(1, 1, vec![0; 4]),
             dragging: false,
-            playing: !editor,
+            playing: false,
             volume,
             muted,
             popover: false,
             error: None,
             tx,
-            stop,
-            thread: Some(thread),
+            stop: stop.clone(),
+            thread: None,
         };
+        let Some(handle) = s.handle.clone() else {
+            v.opening = false;
+            match ClipPlayerReader::open(Path::new(&v.clip.path)).and_then(|mut reader| {
+                v.duration = reader.duration_ms();
+                reader
+                    .read_video_frame()?
+                    .ok_or_else(|| "No video frame".to_owned())
+            }) {
+                Ok(frame) => {
+                    v.pixels = Pixels::from_rgba(frame.width, frame.height, rgba(frame).bgra)
+                }
+                Err(e) => v.error = Some(e),
+            }
+            return v;
+        };
+        let output = Output {
+            handle,
+            editor,
+            stop: stop.clone(),
+            latest: Default::default(),
+        };
+        let path = v.clip.path.clone();
+        let thread =
+            std::thread::spawn(move || run_player(Path::new(&path), &rx, &output, &output.stop));
+        v.thread = Some(thread);
+        v.playing = !editor;
         v.audio();
         if !editor {
             v.send(PlaybackCommand::Play)

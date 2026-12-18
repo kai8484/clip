@@ -34,7 +34,30 @@ impl TrimmerView {
         let path = PathBuf::from(&c.path);
         let player = PlayerView::new(s, c, true);
         let stop = player.stop.clone();
-        let handle = s.handle.clone().unwrap();
+        let mut view = Self {
+            end: 0,
+            player,
+            start: 0,
+            meta: None,
+            scrub: vec![],
+            film: vec![],
+            preview: None,
+            progress: None,
+        };
+        let Some(handle) = s.handle.clone() else {
+            if let Ok(meta) = probe_timeline(&path) {
+                view.end = meta.duration_ms;
+                view.meta = Some(meta);
+                let spec = PreviewSpec::scrub(12, 160);
+                if let Err(e) = stream_previews(&path, spec, |batch| {
+                    view.film.extend(batch.into_iter().map(pixels));
+                    true
+                }) {
+                    eprintln!("Filmstrip unavailable: {e}");
+                }
+            }
+            return view;
+        };
         let preview = std::thread::spawn(move || {
             let publish = |f: Box<dyn FnOnce(&mut TrimmerView) + Send>| {
                 let stop = stop.clone();
@@ -91,16 +114,8 @@ impl TrimmerView {
                 })
             }
         });
-        Self {
-            end: 0,
-            player,
-            start: 0,
-            meta: None,
-            scrub: vec![],
-            film: vec![],
-            preview: Some(preview),
-            progress: None,
-        }
+        view.preview = Some(preview);
+        view
     }
     pub fn busy(&self) -> bool {
         self.progress.is_some()
@@ -274,6 +289,9 @@ impl TrimmerView {
 }
 impl ShellView {
     fn export_trim(&mut self, replace: bool) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
         let Some(t) = &mut self.trimmer else { return };
         if t.busy() || t.meta.is_none() || t.end - t.start < MIN_MS {
             return;
@@ -283,7 +301,7 @@ impl ShellView {
         let path = c.path.clone();
         t.progress = Some((replace, 0.));
         let threads = [t.player.shutdown(), t.preview.take()];
-        let handle = self.handle.clone().unwrap();
+
         self.background(
             move |core| {
                 for thread in threads.into_iter().flatten() {
