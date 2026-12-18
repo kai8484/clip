@@ -1,9 +1,9 @@
 use crate::{
     icons::Icon,
-    shell::{button, label, ShellView},
+    shell::{label, ShellView},
     theme::*,
     trimmer_view::TrimmerView,
-    widgets::{self, Button::*},
+    widgets,
 };
 use clip::{
     app::clips::ClipEntry,
@@ -543,41 +543,81 @@ impl PlayerView {
         }
         area
     }
+    pub fn back_button() -> El {
+        Self::icon_button(Icon::ArrowBack, "Back").on_press(ShellView::close_media)
+    }
+    fn icon_button(icon: Icon, title: &str) -> El {
+        widgets::tooltip(
+            el().role("button")
+                .size(28., 28.)
+                .center()
+                .radius(4.)
+                .hover_fill(C::srgb(CONTROL_HOVER))
+                .child(icon.render(16., TEXT)),
+            title,
+        )
+    }
     pub fn controls(&self) -> El {
-        let mut r = row()
-            .center_y()
-            .gap(4.)
-            .child(button(
-                if self.playing { "Pause" } else { "Play" },
-                Secondary,
-                ShellView::toggle_play,
-            ))
-            .child(button(
-                if self.muted { "Unmute" } else { "Mute" },
-                Ghost,
-                |s| s.change_audio(None),
-            ))
-            .child(button(&format!("{:.0}%", self.volume * 100.), Ghost, |s| {
-                if let Some(v) = s.media() {
-                    v.popover = !v.popover
-                }
-            }));
+        let (play, title) = if self.playing {
+            (Icon::Pause, "Pause")
+        } else {
+            (Icon::Play, "Play")
+        };
+        let speaker = if self.muted || self.volume == 0. {
+            Icon::VolumeOff
+        } else if self.volume < 0.5 {
+            Icon::VolumeDown
+        } else {
+            Icon::VolumeUp
+        };
+        let mut volume =
+            el().size(28., 28.)
+                .on_hover_change(|s: &mut ShellView, on, _| {
+                    if let Some(v) = s.media() {
+                        v.popover = on;
+                    }
+                })
+                .child(
+                    Self::icon_button(speaker, if self.muted { "Unmute" } else { "Mute" })
+                        .on_press(|s: &mut ShellView| {
+                            s.change_audio(None);
+                            if let Some(v) = s.media() {
+                                v.popover = true;
+                            }
+                        }),
+                );
         if self.popover {
-            r = r.child(
-                el().absolute(80., -42.)
-                    .size(154., 38.)
-                    .center()
+            let y = 8. + 88. * (1. - self.volume);
+            volume = volume.child(
+                el().absolute(-3., -118.)
+                    .size(34., 118.)
                     .radius(RADIUS)
                     .fill(C::srgb(POPOVER))
-                    .on_press(|_: &mut ShellView| {})
-                    .child(widgets::slider(
-                        132.,
-                        self.volume,
-                        |s: &mut ShellView, x| s.change_audio(Some(x)),
-                    )),
-            )
+                    .border(1., wash(BORDER))
+                    .child(el().absolute(15., 15.).size(4., 88.).fill(C::srgb(CONTROL)))
+                    .child(
+                        el().absolute(15., y + 7.)
+                            .size(4., 96. - y)
+                            .fill(C::srgb(ACCENT)),
+                    )
+                    .child(
+                        el().absolute(10., y)
+                            .size(14., 14.)
+                            .radius(7.)
+                            .fill(C::srgb(ACCENT)),
+                    )
+                    .key("media-volume")
+                    .drag_threshold(0.)
+                    .on_drag(|s: &mut ShellView, d, _| {
+                        s.change_audio(Some(((103. - d.y) / 88.).clamp(0., 1.)))
+                    }),
+            );
         }
-        r
+        row()
+            .center_y()
+            .gap(4.)
+            .child(Self::icon_button(play, title).on_press(ShellView::toggle_play))
+            .child(volume)
     }
     pub fn view(&self, s: &ShellView, w: f32, h: f32) -> El {
         let c = s
@@ -594,7 +634,7 @@ impl PlayerView {
             .px(INSET)
             .gap(GAP)
             .center_y()
-            .child(button("Back", Ghost, ShellView::close_media))
+            .child(Self::back_button())
             .child(
                 col()
                     .grow(1.)
@@ -602,7 +642,7 @@ impl PlayerView {
                     .child(
                         label({
                             let mut info = if c.size_bytes > 0 {
-                                format_bytes(c.size_bytes)
+                                format!("{:.1} MB", c.size_bytes as f64 / 1048576.)
                             } else {
                                 c.path.clone()
                             };
@@ -644,7 +684,7 @@ impl PlayerView {
             (Icon::Edit, "Rename"),
             (Icon::Delete, "Delete"),
         ] {
-            let action = s.action_button(c, icon, name, icon == Icon::Cut);
+            let action = s.action_button(c, icon, name, false);
             footer = footer.child(match icon {
                 Icon::Cut => action
                     .fill(C::srgb(CONTROL))
@@ -660,15 +700,15 @@ impl PlayerView {
             .on_press(|_: &mut ShellView| {})
             .child(header)
             .child(self.video(&self.pixels).h(height))
-            .child(widgets::slider(
-                width,
+            .child(row().w_full().center().child(widgets::slider(
+                (width - 2. * INSET).max(14.),
                 self.pos as f32 / self.duration.max(1) as f32,
                 |s: &mut ShellView, x| {
                     if let Some(v) = &mut s.player {
                         v.seek((x * v.duration as f32) as u64)
                     }
                 },
-            ))
+            )))
             .child(footer);
         col()
             .center()
@@ -745,21 +785,5 @@ impl ShellView {
             _ => return self.trimmer.as_mut().is_some_and(|t| t.key(k)),
         }
         true
-    }
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const KB: f64 = 1e3;
-    const MB: f64 = 1e6;
-    const GB: f64 = 1e9;
-    let n = bytes as f64;
-    if n >= GB {
-        format!("{:.2} GB", n / GB)
-    } else if n >= MB {
-        format!("{} MB", (n / MB).round().max(1.0) as u64)
-    } else if n >= KB {
-        format!("{} KB", (n / KB).round().max(1.0) as u64)
-    } else {
-        format!("{bytes} B")
     }
 }

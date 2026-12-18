@@ -296,14 +296,15 @@ impl ShellView {
         let mut b = row()
             .role("button")
             .center()
-            .h(28.)
+            .h(24.)
+            .border(1., rgba(BORDER))
             .radius(4.)
             .hover_fill(C::srgb(CONTROL_HOVER))
             .gap(6.);
         b = if wide {
             b.px(8.).child(label(title))
         } else {
-            b.w(28.)
+            b.w(24.)
                 .child(icon.render(15., if icon == Icon::Delete { DANGER } else { TEXT }))
         };
         if icon != Icon::Share || !c.uploading {
@@ -440,6 +441,7 @@ impl ShellView {
             let mut actions = row()
                 .w(w)
                 .px(5.)
+                .gap(4.)
                 .center_y()
                 .child(self.action_button(c, Icon::Share, self.share_spec(c).0, true))
                 .child(el().grow(1.));

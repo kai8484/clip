@@ -1,7 +1,7 @@
 use crate::{
     modals::ConfirmAction,
     player_view::{rgba, wash, PlayerView},
-    shell::{button, label, ShellView},
+    shell::{label, ShellView},
     theme::*,
     widgets::{self, Button::*, ButtonSize::Regular},
 };
@@ -175,35 +175,45 @@ impl TrimmerView {
         ] {
             track = track.child(el().absolute(left, 0.).size(width.max(0.), 46.).fill(color))
         }
-        track
-            .key("trim-track")
-            .drag_threshold(0.)
-            .on_drag(move |s: &mut ShellView, d, _| {
-                let Some(t) = &mut s.trimmer else { return };
-                if t.busy() || t.meta.is_none() {
-                    return;
-                }
-                if d.phase == Phase::Down {
-                    let da = (d.x - a).abs();
-                    let db = (d.x - b).abs();
-                    d.data = if da.min(db) > 9. {
-                        0.
-                    } else if da < db {
-                        -1.
-                    } else {
-                        1.
-                    };
-                }
-                t.player.dragging = d.phase != Phase::Up;
-                let ms = ((d.x / d.w).clamp(0., 1.) * t.player.duration as f32).round() as u64;
-                t.adjust(d.data as i8, ms)
-            })
+        let mut labels = el().size(w, 20.);
+        if self.meta.is_some() {
+            let left = a.min((w - 132.).max(0.));
+            let right = (b - 66.).max(left + 66.);
+            for (x, ms) in [(left, self.start), (right, self.end)] {
+                labels = labels.child(label(stamp(ms)).absolute(x, 0.).color(C::srgb(MUTED)));
+            }
+        }
+        col()
+            .w_full()
+            .child(labels)
+            .child(track.key("trim-track").drag_threshold(0.).on_drag(
+                move |s: &mut ShellView, d, _| {
+                    let Some(t) = &mut s.trimmer else { return };
+                    if t.busy() || t.meta.is_none() {
+                        return;
+                    }
+                    if d.phase == Phase::Down {
+                        let da = (d.x - a).abs();
+                        let db = (d.x - b).abs();
+                        d.data = if da.min(db) > 9. {
+                            0.
+                        } else if da < db {
+                            -1.
+                        } else {
+                            1.
+                        };
+                    }
+                    t.player.dragging = d.phase != Phase::Up;
+                    let ms = ((d.x / d.w).clamp(0., 1.) * t.player.duration as f32).round() as u64;
+                    t.adjust(d.data as i8, ms)
+                },
+            ))
     }
     pub fn view(&self, w: f32) -> El {
         let v = &self.player;
         let mut header = row().w_full().h(46.).px(INSET).gap(GAP).center_y();
         if !self.busy() {
-            header = header.child(button("Back", Ghost, ShellView::close_media))
+            header = header.child(PlayerView::back_button())
         }
         header = header
             .child(label(&v.clip.display_name).truncate_fade())
@@ -254,9 +264,7 @@ impl TrimmerView {
                 .child(el().grow(1.))
                 .child(
                     label(format!(
-                        "In {}    Out {}    Length {}",
-                        stamp(self.start),
-                        stamp(self.end),
+                        "Length {}",
                         stamp(self.end.saturating_sub(self.start))
                     ))
                     .truncate(),
