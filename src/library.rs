@@ -796,7 +796,7 @@ fn nv12_to_rgb(y: &[u8], uv: &[u8], w: usize, h: usize, stride: usize) -> Result
 
 /// BT.709 limited-range luma/chroma to RGB.
 #[inline]
-fn yuv_to_rgb(luma: u8, cb: u8, cr: u8) -> [u8; 3] {
+pub(crate) fn yuv_to_rgb(luma: u8, cb: u8, cr: u8) -> [u8; 3] {
     let luma = 298 * (i32::from(luma) - 16).max(0) + 128;
     let (cb, cr) = (i32::from(cb) - 128, i32::from(cr) - 128);
     [

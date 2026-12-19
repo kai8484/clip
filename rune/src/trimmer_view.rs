@@ -5,24 +5,33 @@ use crate::{
     theme::*,
     widgets::{self, Button::*, ButtonSize::Regular},
 };
-use clip::{
-    trim::{stream_previews_paced, stream_previews_with_meta, DecodedFrame, PreviewSpec, TimelineMeta},
-};
+use clip::trim::{decode_filmstrip, DecodedFrame, FilmstripFrame, TimelineMeta};
 use rune::{col, el, row, Color as C, El, Key, Phase, Pixels};
-use std::{path::PathBuf, sync::{atomic::{AtomicBool, Ordering}, Arc}, thread::JoinHandle};
-use std::{cell::Cell, time::{Duration, Instant}};
+use std::{
+    cell::Cell,
+    path::PathBuf,
+    sync::atomic::Ordering,
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-        WindowsAndMessaging::{WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY},
+        WindowsAndMessaging::{
+            KillTimer, SetTimer, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+            WM_NCDESTROY, WM_TIMER,
+        },
     },
 };
 
 // Rune invalidates the view even when an on_drag callback returns early.
-// Filter only active timeline moves on the window thread, before dispatch.
+// Coalesce active timeline moves to at most 60 Hz with a trailing timer flush.
+const DRAG_TIMER_ID: usize = 0x5452;
 thread_local! {
     static LAST_MOVE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static PENDING_MOVE: Cell<Option<(WPARAM, LPARAM)>> = const { Cell::new(None) };
+    static TIMER_ARMED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) fn install_drag_filter(hwnd: HWND) {
@@ -34,15 +43,41 @@ unsafe extern "system" fn filter_move(
 ) -> LRESULT {
     match msg {
         WM_MOUSEMOVE if key.0 & 1 != 0 => {
-            if let Some(last) = LAST_MOVE.get() {
-                if last.elapsed() < Duration::from_millis(16) {
-                    return LRESULT(0);
+            if LAST_MOVE.get().is_some_and(|last| last.elapsed() < Duration::from_millis(16)) {
+                PENDING_MOVE.set(Some((key, pos)));
+                if !TIMER_ARMED.get() {
+                    let _ = SetTimer(hwnd, DRAG_TIMER_ID, 16, None);
+                    TIMER_ARMED.set(true);
                 }
-                LAST_MOVE.set(Some(Instant::now()));
+                return LRESULT(0);
             }
+            if TIMER_ARMED.replace(false) {
+                let _ = KillTimer(hwnd, DRAG_TIMER_ID);
+            }
+            PENDING_MOVE.set(None);
+            LAST_MOVE.set(Some(Instant::now()));
         }
-        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED => LAST_MOVE.set(None),
+        WM_TIMER if key.0 == DRAG_TIMER_ID => {
+            let _ = KillTimer(hwnd, DRAG_TIMER_ID);
+            TIMER_ARMED.set(false);
+            if let Some((mk, mp)) = PENDING_MOVE.take() {
+                LAST_MOVE.set(Some(Instant::now()));
+                return DefSubclassProc(hwnd, WM_MOUSEMOVE, mk, mp);
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            if TIMER_ARMED.replace(false) {
+                let _ = KillTimer(hwnd, DRAG_TIMER_ID);
+            }
+            PENDING_MOVE.set(None);
+            LAST_MOVE.set(None);
+        }
         WM_NCDESTROY => {
+            if TIMER_ARMED.replace(false) {
+                let _ = KillTimer(hwnd, DRAG_TIMER_ID);
+            }
+            PENDING_MOVE.set(None);
             LAST_MOVE.set(None);
             let _ = RemoveWindowSubclass(hwnd, Some(filter_move), id);
         }
@@ -58,22 +93,20 @@ pub struct TrimmerView {
     meta: Option<TimelineMeta>,
     start: u64,
     end: u64,
-    scrub: Vec<Pixels>,
-    samples: usize,
-    preview_index: Option<usize>,
     film: Vec<Pixels>,
     preview: Option<JoinHandle<()>>,
-    dragging: Arc<AtomicBool>,
     progress: Option<(bool, f32)>,
 }
 impl Drop for TrimmerView {
     fn drop(&mut self) {
         self.player.stop.store(true, Ordering::Relaxed);
+        self.player.wake();
     }
 }
 
-fn pixels(f: DecodedFrame) -> Pixels {
-    Pixels::from_rgba(f.width, f.height, rgba(f).bgra)
+fn pixels(f: FilmstripFrame) -> Pixels {
+    let frame = DecodedFrame { width: f.width, height: f.height, pts_ms: 0, bgra: f.bgra };
+    Pixels::from_rgba(frame.width, frame.height, rgba(frame).bgra)
 }
 fn stamp(t: u64) -> String {
     format!("{}:{:02}.{:03}", t / 60000, t / 1000 % 60, t % 1000)
@@ -87,102 +120,70 @@ impl TrimmerView {
             player,
             start: 0,
             meta: None,
-            scrub: vec![],
-            samples: 0,
-            preview_index: None,
             film: vec![],
             preview: None,
-            dragging: Arc::default(),
             progress: None,
         };
         let Some(handle) = s.handle.clone() else {
-            let spec = PreviewSpec::scrub(12, 160);
-            if let Err(e) = stream_previews_with_meta(
+            let result = decode_filmstrip(
                 &path,
-                spec,
+                12,
+                160,
                 |meta| {
-                    view.end = meta.duration_ms;
+                    if view.end == 0 {
+                        view.end = meta.duration_ms;
+                    }
+                    view.player.duration = meta.duration_ms;
                     view.meta = Some(meta);
                 },
-                |batch| {
-                    view.film.extend(batch.into_iter().map(pixels));
-                    true
-                },
-            ) {
-                eprintln!("Filmstrip unavailable: {e}");
+                || false,
+            );
+            match result {
+                Ok(frames) => view.film = frames.into_iter().map(pixels).collect(),
+                Err(e) => eprintln!("Filmstrip unavailable: {e}"),
             }
             return view;
         };
-        let dragging = view.dragging.clone();
         let preview = std::thread::spawn(move || {
             let publish = |f: Box<dyn FnOnce(&mut TrimmerView) + Send>| {
                 let stop = stop.clone();
                 handle.update(move |s, _| {
                     if !stop.load(Ordering::Relaxed) {
                         if let Some(t) = &mut s.trimmer {
-                            f(t)
+                            f(t);
                         }
                     }
                 })
             };
-            let load = || -> Result<(), String> {
-                if stop.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                // The standard 16:9 video fits the 410px editor well at 730x410
-                // after even rounding. SurfaceFit handles other aspect ratios.
-                let spec = PreviewSpec::scrub(64, 730).with_filmstrip(12, 160);
-                let on_meta = |meta: TimelineMeta| publish(Box::new(move |t| {
-                    if t.end == 0 {
-                        t.end = meta.duration_ms;
-                    }
-                    t.samples = spec.samples(meta.duration_ms, meta.width, meta.height);
-                    t.player.duration = meta.duration_ms;
-                    t.meta = Some(meta);
-                    t.player.range(t.start, t.end)
-                }));
-                // Keep filling the cache during a cold drag, but spread the
-                // decoder work across frames. Release restores full speed.
-                let before_target = || {
-                    if dragging.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(32));
-                    }
-                    !stop.load(Ordering::Relaxed)
-                };
-                let result = stream_previews_paced(&path, spec, on_meta, before_target, |batch| {
-                    if stop.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    let frames: Vec<_> = batch.into_iter().map(pixels).collect();
+            let result = decode_filmstrip(
+                &path,
+                12,
+                160,
+                |meta| {
                     publish(Box::new(move |t| {
-                        t.scrub.extend(frames);
-                        if t.player.dragging {
-                            t.select_preview();
+                        if t.end == 0 {
+                            t.end = meta.duration_ms;
                         }
+                        t.player.duration = meta.duration_ms;
+                        t.meta = Some(meta);
+                        t.player.range(t.start, t.end);
                     }));
-                    true
-                })?;
-                let film = result
-                    .filmstrip
-                    .into_iter()
-                    .map(|f| {
-                        pixels(DecodedFrame {
-                            width: f.width,
-                            height: f.height,
-                            bgra: f.bgra,
-                            pts_ms: 0,
-                        })
-                    })
-                    .collect();
-                publish(Box::new(move |t| t.film = film));
-                Ok(())
-            };
-            if let Err(e) = load() {
-                handle.update(move |s, _| {
-                    if !stop.load(Ordering::Relaxed) {
-                        s.error = Some(e)
-                    }
-                })
+                },
+                || stop.load(Ordering::Relaxed),
+            );
+            match result {
+                Ok(frames) => {
+                    let film: Vec<_> = frames.into_iter().map(pixels).collect();
+                    publish(Box::new(move |t| t.film = film));
+                }
+                Err(e) => {
+                    let stop = stop.clone();
+                    handle.update(move |s, _| {
+                        if !stop.load(Ordering::Relaxed) {
+                            s.error = Some(e)
+                        }
+                    });
+                }
             }
         });
         view.preview = Some(preview);
@@ -195,31 +196,17 @@ impl TrimmerView {
         let Some(meta) = &self.meta else { return };
         let duration = meta.duration_ms;
         self.player.pause();
-        let target = match which {
-            -1 => {
-                self.start = ms.min(self.end.saturating_sub(MIN_MS));
-                self.start
-            }
-            1 => {
-                self.end = ms.max(self.start + MIN_MS).min(duration);
-                self.end
-            }
-            _ => ms.min(duration),
-        };
-        if self.player.dragging {
-            self.player.pos = target;
-            self.select_preview();
+        let target = if which == -1 {
+            self.start = ms.min(self.end.saturating_sub(MIN_MS));
+            self.start
+        } else if which == 1 {
+            self.end = ms.max(self.start + MIN_MS).min(duration);
+            self.end
         } else {
-            // Keep the displayed sample until this generation's exact frame arrives.
-            self.player.range(self.start, self.end);
-            self.player.seek(target);
-        }
-    }
-    fn select_preview(&mut self) {
-        // Samples are centered in equal-duration bins. Use the full planned
-        // count so incoming batches never rescale the timeline under the cursor.
-        let bin = self.player.pos * self.samples as u64 / self.player.duration.max(1);
-        self.preview_index = self.scrub.len().checked_sub(1).map(|last| last.min(bin as usize));
+            ms.min(duration)
+        };
+        self.player.range(self.start, self.end);
+        self.player.seek(target);
     }
     pub fn key(&mut self, k: &Key) -> bool {
         let Some(m) = &self.meta else { return false };
@@ -238,7 +225,6 @@ impl TrimmerView {
             }
             _ => return false,
         }
-        self.preview_index = None;
         true
     }
     fn timeline(&self, w: f32) -> El {
@@ -291,7 +277,6 @@ impl TrimmerView {
                         };
                     }
                     t.player.dragging = d.phase != Phase::Up;
-                    t.dragging.store(t.player.dragging, Ordering::Relaxed);
                     let ms = ((d.x / d.w).clamp(0., 1.) * t.player.duration as f32).round() as u64;
                     t.adjust(d.data as i8, ms)
                 }),
@@ -299,11 +284,6 @@ impl TrimmerView {
     }
     pub fn view(&self, w: f32) -> El {
         let v = &self.player;
-        let frame = if v.dragging || v.seeking {
-            self.preview_index.and_then(|i| self.scrub.get(i)).unwrap_or(&v.pixels)
-        } else {
-            &v.pixels
-        };
         let mut header = row().w_full().h(46.).px(INSET).gap(GAP).center_y();
         if !self.busy() {
             header = header.child(PlayerView::back_button())
@@ -374,7 +354,7 @@ impl TrimmerView {
             .w_full()
             .grow(1.)
             .child(header)
-            .child(v.video(frame).h(0.).min_h(0.))
+            .child(v.video(&v.pixels).h(0.).min_h(0.))
             .child(self.timeline(w))
             .child(footer)
     }
@@ -421,6 +401,6 @@ impl ShellView {
                     }
                 }
             },
-        )
+        );
     }
 }
