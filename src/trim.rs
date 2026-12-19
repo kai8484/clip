@@ -410,16 +410,17 @@ pub struct StreamedPreviews {
 
 /// Scrub frames are queued in batches of this many so the UI can start scrubbing before the
 /// whole pass finishes without paying a channel round-trip per frame.
-const SCRUB_BATCH: usize = 12;
+const SCRUB_BATCH: usize = 4;
 
-/// How many scrub frames a clip gets: about 16.7 fps (one every 60 ms), at least 24 and never
-/// more than `max_frames`, so a 7 s clip samples ~116, a 15 s clip hits the cap, and a 30 s clip
-/// still gets ~7 fps.
-fn scrub_frame_count(duration_ms: u64, max_frames: usize) -> usize {
-    if max_frames == 0 {
-        return 0;
+impl PreviewSpec {
+    /// Number of midpoint samples shared by the decoder and the timeline index.
+    /// Bound RGBA storage even for portrait recordings.
+    #[must_use]
+    pub fn samples(self, duration_ms: u64, width: u32, height: u32) -> usize {
+        let (w, h) = fit(width, height, self.scrub_width.max(self.filmstrip_width).max(2));
+        let bytes = (w as usize * h as usize * 4).max(1);
+        self.scrub_count.min(96 * 1024 * 1024 / bytes).min((duration_ms / 60).max(24) as usize)
     }
-    ((duration_ms / 60) as usize).clamp(24.min(max_frames), max_frames)
 }
 
 /// `count` evenly spaced sample times across the clip.
@@ -538,7 +539,7 @@ impl Pass {
             cells: sample_times(spec.filmstrip_count, duration_ms),
             cell_i: 0,
             filmstrip: Vec::with_capacity(spec.filmstrip_count),
-            scrub: sample_times(scrub_frame_count(duration_ms, spec.scrub_count), duration_ms),
+            scrub: sample_times(spec.samples(duration_ms, width, height), duration_ms),
             scrub_i: 0,
             batch: Vec::with_capacity(SCRUB_BATCH),
         }
@@ -1459,6 +1460,16 @@ fn read_pcm(r: &IMFSourceReader) -> Result<Option<PcmChunk>, String> {
 #[expect(clippy::unwrap_used, reason = "tests assert on fallible filesystem setup")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrub_samples_respect_count_and_rgba_budget() {
+        let spec = PreviewSpec::scrub(64, 832).with_filmstrip(12, 160);
+        assert_eq!(spec.samples(16_042, 1280, 720), 64);
+        assert_eq!(spec.samples(1000, 1280, 720), 24);
+        let (w, h) = fit(720, 1280, 832);
+        let n = spec.samples(60_000, 720, 1280);
+        assert!(n > 0 && n * w as usize * h as usize * 4 <= 96 * 1024 * 1024);
+    }
 
     #[test]
     fn preview_targets_merge_scrub_and_filmstrip_in_order() {

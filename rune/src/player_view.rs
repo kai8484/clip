@@ -423,16 +423,13 @@ impl Output {
             let Some((generation, f)) = latest.lock().unwrap().take() else {
                 return;
             };
-            // During a fast drag the decoder may always be one seek behind.
-            // Show its newest frame without moving the pointer's target. Once
-            // released, only the final generation can update the preview.
-            if v.dragging || generation == v.generation {
-                if !editor || (!v.dragging && !v.seeking) {
+            // The editor owns the preview during a drag. Discard late playback
+            // frames and let only the release seek replace the cached image.
+            if !v.dragging && generation == v.generation {
+                if !editor || !v.seeking {
                     v.pos = f.pts_ms;
                 }
-                if generation == v.generation {
-                    v.seeking = false;
-                }
+                v.seeking = false;
                 v.opening = false;
                 let old = v.pixels.replace(f.width, f.height, f.bgra);
                 *spare.lock().unwrap() = old;

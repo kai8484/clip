@@ -17,7 +17,9 @@ pub struct TrimmerView {
     meta: Option<TimelineMeta>,
     start: u64,
     end: u64,
-    drag_target: Option<u64>,
+    scrub: Vec<Pixels>,
+    samples: usize,
+    preview_index: Option<usize>,
     film: Vec<Pixels>,
     preview: Option<JoinHandle<()>>,
     progress: Option<(bool, f32)>,
@@ -43,7 +45,9 @@ impl TrimmerView {
             player,
             start: 0,
             meta: None,
-            drag_target: None,
+            scrub: vec![],
+            samples: 0,
+            preview_index: None,
             film: vec![],
             preview: None,
             progress: None,
@@ -81,16 +85,29 @@ impl TrimmerView {
                 if stop.load(Ordering::Relaxed) {
                     return Ok(());
                 }
+                let spec = PreviewSpec::scrub(64, 832).with_filmstrip(12, 160);
                 let on_meta = |meta: TimelineMeta| publish(Box::new(move |t| {
                     if t.end == 0 {
                         t.end = meta.duration_ms;
                     }
+                    t.samples = spec.samples(meta.duration_ms, meta.width, meta.height);
                     t.player.duration = meta.duration_ms;
                     t.meta = Some(meta);
                     t.player.range(t.start, t.end)
                 }));
-                let spec = PreviewSpec::scrub(0, 160).with_filmstrip(12, 160);
-                let result = stream_previews_with_meta(&path, spec, on_meta, |_| true)?;
+                let result = stream_previews_with_meta(&path, spec, on_meta, |batch| {
+                    if stop.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    let frames: Vec<_> = batch.into_iter().map(pixels).collect();
+                    publish(Box::new(move |t| {
+                        t.scrub.extend(frames);
+                        if t.player.dragging {
+                            t.select_preview();
+                        }
+                    }));
+                    true
+                })?;
                 let film = result
                     .filmstrip
                     .into_iter()
@@ -135,16 +152,26 @@ impl TrimmerView {
             }
             _ => ms.min(duration),
         };
-        // Pointer-up normally repeats the last move. Keep its decoded frame
-        // (or outstanding seek) instead of restarting the decoder.
-        if self.drag_target != Some(target) {
+        if self.player.dragging {
+            self.player.pos = target;
+            self.select_preview();
+        } else {
+            // Keep the displayed sample until this generation's exact frame arrives.
             self.player.range(self.start, self.end);
             self.player.seek(target);
         }
-        self.drag_target = self.player.dragging.then_some(target);
+    }
+    fn select_preview(&mut self) {
+        // Samples are centered in equal-duration bins. Use the full planned
+        // count so incoming batches never rescale the timeline under the cursor.
+        let bin = self.player.pos * self.samples as u64 / self.player.duration.max(1);
+        self.preview_index = self.scrub.len().checked_sub(1).map(|last| last.min(bin as usize));
     }
     pub fn key(&mut self, k: &Key) -> bool {
         let Some(m) = &self.meta else { return false };
+        if self.player.dragging {
+            return false;
+        }
         let pos = self.player.pos;
         match k {
             Key::Text(x) if x.eq_ignore_ascii_case("i") => self.adjust(-1, pos),
@@ -157,6 +184,7 @@ impl TrimmerView {
             }
             _ => return false,
         }
+        self.preview_index = None;
         true
     }
     fn timeline(&self, w: f32) -> El {
@@ -215,6 +243,11 @@ impl TrimmerView {
     }
     pub fn view(&self, w: f32) -> El {
         let v = &self.player;
+        let frame = if v.dragging || v.seeking {
+            self.preview_index.and_then(|i| self.scrub.get(i)).unwrap_or(&v.pixels)
+        } else {
+            &v.pixels
+        };
         let mut header = row().w_full().h(46.).px(INSET).gap(GAP).center_y();
         if !self.busy() {
             header = header.child(PlayerView::back_button())
@@ -285,7 +318,7 @@ impl TrimmerView {
             .w_full()
             .grow(1.)
             .child(header)
-            .child(v.video(&v.pixels).h(0.).min_h(0.))
+            .child(v.video(frame).h(0.).min_h(0.))
             .child(self.timeline(w))
             .child(footer)
     }
