@@ -9,8 +9,9 @@ use clip::{
     app::clips::ClipEntry,
     mf::RATE,
     trim::{
-        nv12_to_rgba_into, AdvanceOutcome, ClipPlayerReader, DecodedFrame, ScanOutcome,
-        WasapiAudioOut,
+        filmstrip_cell_rgba, filmstrip_targets, nv12_to_rgba_into, AdvanceOutcome,
+        ClipPlayerReader, DecodedFrame, ScanOutcome, WasapiAudioOut, FILMSTRIP_CELLS,
+        FILMSTRIP_WIDTH,
     },
 };
 use rune::{col, el, row, AppHandle, Color as C, El, Key, Pixels};
@@ -28,6 +29,14 @@ const AUDIO_HEADROOM_MS: f64 = 60.;
 /// Display-ready 730x410 RGBA cache: 128 frames is ~146 MiB, capped at 150 MiB.
 const FRAME_CACHE_CAPACITY: usize = 128;
 const FRAME_CACHE_MAX_BYTES: usize = 150 * 1024 * 1024;
+/// Shared playback width for the clip player and the trimmer (730x410 at 16:9).
+const PLAYER_WIDTH: u32 = 730;
+/// Let the first frame settle before warming the cache in the background.
+const PREFETCH_IDLE_DELAY: Duration = Duration::from_millis(1200);
+/// Yield between warmed cache steps so background warming stays gentle.
+const PREFETCH_STEP_PAUSE: Duration = Duration::from_millis(6);
+/// Give the UI thread room between progressive filmstrip cells.
+const FILMSTRIP_STEP_PAUSE: Duration = Duration::from_millis(2);
 
 #[derive(Clone, Copy)]
 enum PlaybackCommand {
@@ -44,6 +53,7 @@ struct SeekSlot {
     latest_gen: u64,
     pinned: (u64, u64),
     cmd_pending: bool,
+    filmstrip_requested: bool,
 }
 
 type SeekCondvar = Arc<(Mutex<SeekSlot>, Condvar)>;
@@ -662,7 +672,7 @@ impl Player {
             self.next = read_next_nv12(reader, engine, tx)?;
         }
         if now_ms >= self.out_ms || self.next.is_none() {
-            if tx.editor {
+            if tx.editor.load(Ordering::Relaxed) {
                 let gen = tx.latest_gen.load(Ordering::Relaxed);
                 match engine.execute_seek(self.in_ms, gen, reader, self, tx)? {
                     SeekResult::Cancelled => return Ok(()),
@@ -815,22 +825,54 @@ fn read_next_nv12(
     Ok(Some(NextFrame { pts_ms, width, height, rgba }))
 }
 
+/// Progressive filmstrip decoded on the player's own reader: no second SourceReader, no full
+/// clip decode pass, just one keyframe per timeline cell.
+struct FilmstripJob {
+    targets: Vec<u64>,
+    next: usize,
+}
+
+impl FilmstripJob {
+    fn new(duration_ms: u64) -> Self {
+        Self { targets: filmstrip_targets(FILMSTRIP_CELLS, duration_ms), next: 0 }
+    }
+}
+
+fn filmstrip_step(
+    job: &mut FilmstripJob,
+    reader: &mut ClipPlayerReader,
+    engine: &mut SeekEngine,
+    tx: &Output,
+) -> Result<bool, String> {
+    let Some(&target) = job.targets.get(job.next) else {
+        return Ok(false);
+    };
+    let index = job.next;
+    let mut decoded = reader.seek_keyframe_nv12(target)?;
+    if decoded.is_none() && target > 0 {
+        decoded = reader.seek_keyframe_nv12(0)?;
+    }
+    // The filmstrip moved the shared reader outside the seek engine's bookkeeping.
+    engine.cursor_pts_ms = None;
+    engine.gop_key_pts_ms = None;
+    engine.invalidate_prefetch();
+    job.next += 1;
+    if let Some((frame, _is_key)) = decoded {
+        let (width, height, rgba) = filmstrip_cell_rgba(&frame, FILMSTRIP_WIDTH);
+        let pixels = Pixels::from_rgba(width, height, rgba);
+        tx.trimmer_update(move |t| t.set_filmstrip_cell(index, pixels));
+    }
+    Ok(true)
+}
+
 fn run_player(path: &Path, rx: &Receiver<PlaybackCommand>, tx: &Output, stop: &AtomicBool) {
-    let mut reader = match if tx.editor {
-        ClipPlayerReader::open_editor(path, 730)
-    } else {
-        ClipPlayerReader::open_scaled(path, 720)
-    } {
+    let mut reader = match ClipPlayerReader::open_scaled(path, PLAYER_WIDTH) {
         Ok(reader) => reader,
         Err(e) => {
             tx.fail(e);
             return;
         }
     };
-    let mut audio = reader
-        .has_audio()
-        .then(|| WasapiAudioOut::new().ok())
-        .flatten();
     let duration = reader.duration_ms();
     let mut player = Player::new(duration);
     let mut engine = SeekEngine::new(duration, reader.fps());
@@ -839,7 +881,11 @@ fn run_player(path: &Path, rx: &Receiver<PlaybackCommand>, tx: &Output, stop: &A
         tx.fail(e);
     }
 
+    // Audio output is opened only when playback actually starts: paused trimmer opens do not
+    // pay for a WASAPI endpoint.
+    let mut audio: Option<WasapiAudioOut> = None;
     let mut idle_since: Option<Instant> = None;
+    let mut filmstrip: Option<FilmstripJob> = None;
     while !stop.load(Ordering::Relaxed) {
         let mut exit = false;
         let mut active = false;
@@ -847,6 +893,12 @@ fn run_player(path: &Path, rx: &Receiver<PlaybackCommand>, tx: &Output, stop: &A
             match rx.try_recv() {
                 Ok(cmd) => {
                     active = true;
+                    if matches!(cmd, PlaybackCommand::Play)
+                        && audio.is_none()
+                        && reader.has_audio()
+                    {
+                        audio = WasapiAudioOut::new().ok();
+                    }
                     match player.apply(cmd, &mut reader, &mut audio, &mut engine, tx) {
                         Ok(true) => {}
                         Ok(false) => {
@@ -934,6 +986,44 @@ fn run_player(path: &Path, rx: &Receiver<PlaybackCommand>, tx: &Output, stop: &A
             idle_since = None;
         }
 
+        // The trimmer's filmstrip rides the player's reader, one keyframe per cell, published
+        // immediately. It preempts background cache warming and pauses automatically on play/seek.
+        if !player.playing {
+            let requested = {
+                let (lock, _) = &*tx.seek;
+                let mut slot = lock.lock().unwrap();
+                std::mem::replace(&mut slot.filmstrip_requested, false)
+            };
+            if requested {
+                let meta = reader.timeline_meta();
+                filmstrip = Some(FilmstripJob::new(meta.duration_ms));
+                tx.trimmer_update(move |t| t.apply_meta(meta));
+                idle_since = None;
+            }
+            if let Some(job) = filmstrip.as_mut() {
+                match filmstrip_step(job, &mut reader, &mut engine, tx) {
+                    Ok(true) => {
+                        if job.next >= job.targets.len() {
+                            filmstrip = None;
+                            idle_since = Some(Instant::now());
+                        } else {
+                            std::thread::sleep(FILMSTRIP_STEP_PAUSE);
+                        }
+                        continue;
+                    }
+                    Ok(false) => {
+                        filmstrip = None;
+                        idle_since = Some(Instant::now());
+                    }
+                    Err(e) => {
+                        clip::log::log(&format!("filmstrip: {e}"));
+                        filmstrip = None;
+                        idle_since = Some(Instant::now());
+                    }
+                }
+            }
+        }
+
         let idle = {
             let (lock, _) = &*tx.seek;
             let slot = lock.lock().unwrap();
@@ -943,9 +1033,12 @@ fn run_player(path: &Path, rx: &Receiver<PlaybackCommand>, tx: &Output, stop: &A
             idle_since = None;
         } else {
             let since = *idle_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= Duration::from_millis(700) {
+            if since.elapsed() >= PREFETCH_IDLE_DELAY {
                 match engine.prefetch_step(&mut reader, tx) {
-                    Ok(true) => continue,
+                    Ok(true) => {
+                        std::thread::sleep(PREFETCH_STEP_PAUSE);
+                        continue;
+                    }
                     Ok(false) => {}
                     Err(e) => {
                         engine.prefetch_done = true;
@@ -993,7 +1086,7 @@ struct PendingFrame {
 
 struct Output {
     handle: AppHandle<ShellView>,
-    editor: bool,
+    editor: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     seek: SeekCondvar,
     latest_gen: Arc<AtomicU64>,
@@ -1007,6 +1100,16 @@ impl Output {
             if !stop.load(Ordering::Relaxed) {
                 if let Some(v) = s.media() {
                     f(v)
+                }
+            }
+        })
+    }
+    fn trimmer_update(&self, f: impl FnOnce(&mut TrimmerView) + Send + 'static) {
+        let stop = self.stop.clone();
+        self.handle.update(move |s, _| {
+            if !stop.load(Ordering::Relaxed) {
+                if let Some(t) = s.trimmer.as_mut() {
+                    f(t)
                 }
             }
         })
@@ -1069,7 +1172,7 @@ impl Output {
         }
         let latest = self.latest.clone();
         let spare = self.spare.clone();
-        let editor = self.editor;
+        let editor = self.editor.clone();
         self.update(move |v| {
             let Some(pf) = latest.lock().unwrap().take() else {
                 return;
@@ -1081,7 +1184,9 @@ impl Output {
                 return;
             }
             v.displayed_gen = pf.generation;
-            if v.playing || (!editor && pf.generation == v.generation) {
+            if v.playing
+                || (!editor.load(Ordering::Relaxed) && pf.generation == v.generation)
+            {
                 v.pos = pf.pts_ms;
             }
             if pf.generation == v.generation {
@@ -1119,6 +1224,7 @@ pub struct PlayerView {
     error: Option<String>,
     tx: Sender<PlaybackCommand>,
     pub stop: Arc<AtomicBool>,
+    editor: Arc<AtomicBool>,
     seek_slot: SeekCondvar,
     latest_gen: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
@@ -1144,9 +1250,11 @@ impl PlayerView {
                 latest_gen: 0,
                 pinned: (0, duration),
                 cmd_pending: false,
+                filmstrip_requested: editor,
             }),
             Condvar::new(),
         ));
+        let editor_flag = Arc::new(AtomicBool::new(editor));
         let mut v = Self {
             duration,
             clip,
@@ -1165,14 +1273,14 @@ impl PlayerView {
             error: None,
             tx,
             stop: stop.clone(),
+            editor: editor_flag.clone(),
             seek_slot: seek_slot.clone(),
             latest_gen: latest_gen.clone(),
             thread: None,
         };
         let Some(handle) = s.handle.clone() else {
             v.opening = false;
-            let poster_width = if editor { 730 } else { 720 };
-            match ClipPlayerReader::poster_scaled(Path::new(&v.clip.path), poster_width) {
+            match ClipPlayerReader::poster_scaled(Path::new(&v.clip.path), PLAYER_WIDTH) {
                 Ok((duration, frame)) => {
                     v.duration = duration;
                     v.pixels = Pixels::from_rgba(frame.width, frame.height, rgba(frame).bgra)
@@ -1183,7 +1291,7 @@ impl PlayerView {
         };
         let output = Output {
             handle,
-            editor,
+            editor: editor_flag,
             stop: stop.clone(),
             seek: seek_slot,
             latest_gen: latest_gen.clone(),
@@ -1207,6 +1315,19 @@ impl PlayerView {
         self.send(PlaybackCommand::Stop);
         self.playing = false;
         self.thread.take()
+    }
+    /// Turns an already playing clip-viewer worker into the trimmer's paused editor without
+    /// opening a second SourceReader: pause, rewind to the opening frame and request the
+    /// progressive filmstrip on the same reader.
+    pub fn enter_editor(&mut self) {
+        self.editor.store(true, Ordering::Relaxed);
+        self.pause();
+        self.last_requested_ms = None;
+        if let Ok(mut slot) = self.seek_slot.0.lock() {
+            slot.filmstrip_requested = true;
+        }
+        self.wake();
+        self.seek(0);
     }
     pub fn wake(&self) {
         if let Ok(mut slot) = self.seek_slot.0.lock() {
@@ -1442,9 +1563,12 @@ impl PlayerView {
             });
         }
         let card = col()
+            .key("player-card")
             .size(width, height + 122.)
             .radius(RADIUS)
             .fill(C::srgb(SURFACE))
+            .border(1., wash(OVERLAY_BORDER))
+            .shadow(8., 24., wash(OVERLAY_SHADOW))
             .on_press(|_: &mut ShellView| {})
             .child(header)
             .child(self.video(&self.pixels).h(height))
@@ -1458,11 +1582,7 @@ impl PlayerView {
                 },
             )))
             .child(footer);
-        col()
-            .center()
-            .fill(wash(OVERLAY))
-            .on_press(ShellView::close_media)
-            .child(card)
+        crate::shell::media_overlay(w, h, card)
     }
 }
 pub fn wash(c: u32) -> C {
@@ -1473,9 +1593,13 @@ pub fn clock(t: u64) -> String {
 }
 impl ShellView {
     pub fn close_media(&mut self) {
+        let had_media = self.player.is_some() || self.trimmer.is_some();
         self.player = None;
         if !self.trimmer.as_ref().is_some_and(|t| t.busy()) {
             self.trimmer = None
+        }
+        if had_media && self.player.is_none() && self.trimmer.is_none() {
+            self.clips.restore_scroll = true;
         }
     }
     pub fn open_player(&mut self, c: ClipEntry) {
@@ -1485,12 +1609,19 @@ impl ShellView {
         self.player = Some(PlayerView::new(self, c, false))
     }
     pub fn open_trim(&mut self, c: ClipEntry) {
-        // The static renderer already has the opening frame at editor resolution.
-        // Live playback owns a worker with a different output destination.
-        let poster = self.player.take().filter(|v| {
-            self.handle.is_none() && v.clip.path == c.path && v.pos == 0 && v.error.is_none()
-        });
-        let player = poster.unwrap_or_else(|| PlayerView::new(self, c, true));
+        // Reuse the clip viewer's live worker (same SourceReader, cache and decode thread) when
+        // trimming the clip that is already open; only open a fresh editor worker otherwise.
+        let reuse = self
+            .player
+            .take()
+            .filter(|v| v.clip.path == c.path && v.error.is_none());
+        let player = match reuse {
+            Some(mut v) => {
+                v.enter_editor();
+                v
+            }
+            None => PlayerView::new(self, c, true),
+        };
         self.trimmer = Some(TrimmerView::new(self, player))
     }
     fn media(&mut self) -> Option<&mut PlayerView> {

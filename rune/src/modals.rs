@@ -52,23 +52,18 @@ impl Dialog {
             .on_press(|_: &mut ShellView| {});
         let (action, kind) = match &self.body {
             Body::Rename(m) => {
-                let input = rune::text_input(&m.edit, style(FS_MD))
-                    .key("rename-input")
-                    .placeholder("Clip name", C::srgb(MUTED))
-                    .radius(RADIUS)
-                    .border(1., rgba(BORDER))
-                    .focus_ring(1., -1., rgba(FOCUS_BORDER))
-                    .focus_ring_always()
-                    .grow(1.)
-                    .h(32.)
-                    .px(8.)
-                    .fill(C::srgb(CONTROL))
-                    .color(C::srgb(TEXT))
-                    .on_edit_opt(|s: &mut ShellView| match &mut s.dialog.as_mut()?.body {
-                        Body::Rename(m) => Some(&mut m.edit),
-                        _ => None,
-                    })
-                    .on_submit(|s: &mut ShellView, _| s.submit());
+                let input = widgets::single_line_input(
+                    rune::text_input(&m.edit, style(FS_MD))
+                        .key("rename-input")
+                        .placeholder("Clip name", C::srgb(MUTED)),
+                )
+                .grow(1.)
+                .h(32.)
+                .on_edit_opt(|s: &mut ShellView| match &mut s.dialog.as_mut()?.body {
+                    Body::Rename(m) => Some(&mut m.edit),
+                    _ => None,
+                })
+                .on_submit(|s: &mut ShellView, _| s.submit());
                 let mut field = row().w_full().gap(6.).center_y().child(input);
                 if !m.ext.is_empty() {
                     field = field.child(widgets::badge(&format!(".{}", m.ext), MUTED))

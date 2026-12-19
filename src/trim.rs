@@ -1164,11 +1164,70 @@ impl Pass {
     }
 }
 
+/// Number of filmstrip cells the trimmer timeline renders.
+pub const FILMSTRIP_CELLS: usize = 12;
+/// Widest filmstrip cell decoded for the trimmer timeline.
+pub const FILMSTRIP_WIDTH: u32 = 160;
+
+/// `count` evenly spaced sample times across the clip, from early to late.
+#[must_use]
+pub fn filmstrip_targets(count: usize, duration_ms: u64) -> Vec<u64> {
+    sample_times(count, duration_ms)
+}
+
+/// Decodes up to `count` evenly spaced filmstrip cells at most `max_width` pixels wide,
+/// publishing each cell through `on_cell` as soon as it has decoded.
+///
+/// Each target seeks straight to its keyframe and reads one frame (no GOP walk), so the
+/// first cell is available immediately and a pass costs at most one decoded frame per cell.
+/// Returning `false` from `on_cell` stops the pass.
+///
+/// # Errors
+/// Fails when the clip cannot be decoded.
+pub fn stream_filmstrip(
+    path: &Path,
+    count: usize,
+    max_width: u32,
+    on_meta: impl FnOnce(TimelineMeta),
+    mut on_cell: impl FnMut(usize, FilmstripFrame) -> bool,
+    cancel: impl Fn() -> bool,
+) -> Result<(), String> {
+    let _mf = Mf::init();
+    let (probe, reader) = library::probe_with_decode(path, library::Decode::Native).map_err(|e| e.to_string())?;
+    on_meta(timeline(&probe, &reader));
+    if count == 0 {
+        return Ok(());
+    }
+    let width = max_width.max(2);
+    let (w, h) = fit(probe.width, probe.height, width);
+    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+        return Err("Invalid filmstrip dimensions".into());
+    }
+    let duration_ms = ms_of(probe.duration.max(0));
+    let targets = sample_times(count, duration_ms);
+    let mut video = Nv12Reader::from_reader(reader, &probe, width)?;
+    for (index, &t) in targets.iter().enumerate() {
+        if cancel() {
+            break;
+        }
+        video.seek(ticks_of(t))?;
+        let mut decoded = video.next_frame()?;
+        if decoded.is_none() && t > 0 {
+            video.seek(0)?;
+            decoded = video.next_frame()?;
+        }
+        let Some((frame, _is_key)) = decoded else { continue };
+        if !on_cell(index, filmstrip_cell(&frame)) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Decodes up to `count` evenly spaced filmstrip cells at most `max_width` pixels wide.
 ///
-/// Each target seeks straight to its keyframe and reads one frame (no GOP walk); when a seek
-/// lands on the same frame as the previous cell (e.g. a clip with a single keyframe) it switches
-/// to one sequential pass over all targets. CPU-only, zero VRAM.
+/// Each target seeks straight to its keyframe and reads one frame (no GOP walk), so the
+/// strip costs at most one decoded frame per cell. CPU-only, zero VRAM.
 ///
 /// # Errors
 /// Fails when the clip cannot be decoded.
@@ -1179,58 +1238,48 @@ pub fn decode_filmstrip(
     on_meta: impl FnOnce(TimelineMeta),
     cancel: impl Fn() -> bool,
 ) -> Result<Vec<FilmstripFrame>, String> {
-    let _mf = Mf::init();
-    let (probe, reader) = library::probe_with_decode(path, library::Decode::Native).map_err(|e| e.to_string())?;
-    on_meta(timeline(&probe, &reader));
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let width = max_width.max(2);
-    let (w, h) = fit(probe.width, probe.height, width);
-    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
-        return Err("Invalid filmstrip dimensions".into());
-    }
-    let duration_ms = ms_of(probe.duration.max(0));
-    let targets = sample_times(count, duration_ms);
-    let mut video = Nv12Reader::from_reader(reader, &probe, width)?;
     let mut frames = Vec::with_capacity(count);
-    let mut sequential = false;
-    for &t in &targets {
-        if cancel() {
-            return Ok(frames);
-        }
-        video.seek(ticks_of(t))?;
-        let mut decoded = video.next_frame()?;
-        if decoded.is_none() && t > 0 {
-            video.seek(0)?;
-            decoded = video.next_frame()?;
-        }
-        let Some((frame, _is_key)) = decoded else { continue };
-        if frames.last().is_some_and(|f| f.time_ms == frame.pts_ms) {
-            frames.clear();
-            sequential = true;
-            break;
-        }
-        frames.push(filmstrip_cell(&frame));
-    }
-    if sequential {
-        video.seek(0)?;
-        let mut cursor = None;
-        for &t in &targets {
-            if cancel() {
-                return Ok(frames);
-            }
-            match video.advance_to(t, cursor, &cancel)? {
-                AdvanceOutcome::Frame { frame, .. } => {
-                    cursor = Some(frame.pts_ms);
-                    frames.push(filmstrip_cell(&frame));
-                }
-                AdvanceOutcome::Cancelled { .. } => return Ok(frames),
-                AdvanceOutcome::Eof => break,
-            }
-        }
-    }
+    stream_filmstrip(
+        path,
+        count,
+        max_width,
+        on_meta,
+        |_, frame| {
+            frames.push(frame);
+            true
+        },
+        cancel,
+    )?;
     Ok(frames)
+}
+
+/// Downscales one decoded NV12 frame to a filmstrip cell and converts it to RGBA8.
+#[must_use]
+pub fn filmstrip_cell_rgba(frame: &Nv12Frame, max_width: u32) -> (u32, u32, Vec<u8>) {
+    let (w, h) = fit(frame.width, frame.height, max_width.max(2));
+    let sw = frame.width as usize;
+    let sh = frame.height as usize;
+    let y_len = sw.saturating_mul(sh);
+    let uv_len = sw.saturating_mul(sh.div_ceil(2));
+    let mut data = Vec::new();
+    if y_len > 0
+        && frame.data.len() >= y_len.saturating_add(uv_len)
+    {
+        let (y, uv) = frame.data.split_at(y_len);
+        downscale_nv12_into(
+            &mut data,
+            y,
+            sw,
+            &uv[..uv_len],
+            sw,
+            frame.width,
+            frame.height,
+            w,
+            h,
+        );
+    }
+    let cell = Nv12Frame { pts_ms: frame.pts_ms, width: w, height: h, data };
+    (w, h, nv12_to_rgba_vec(&cell))
 }
 
 fn filmstrip_cell(frame: &Nv12Frame) -> FilmstripFrame {
@@ -1436,6 +1485,27 @@ impl ClipPlayerReader {
     #[must_use]
     pub fn fps(&self) -> f32 {
         self.video.fps
+    }
+
+    /// Timeline metadata for a trimmer sharing this playback reader.
+    #[must_use]
+    pub fn timeline_meta(&self) -> TimelineMeta {
+        TimelineMeta {
+            duration_ms: self.duration_ms,
+            width: self.video.src_w,
+            height: self.video.src_h,
+            fps: self.video.fps,
+            has_audio: self.video.has_audio,
+        }
+    }
+
+    /// Seeks the video stream to `ms` and returns just the first keyframe frame there.
+    ///
+    /// # Errors
+    /// Fails when the decoder rejects the position or the frame.
+    pub fn seek_keyframe_nv12(&mut self, ms: u64) -> Result<Option<(Nv12Frame, bool)>, String> {
+        self.seek_video_only(ms)?;
+        self.read_video_frame_nv12()
     }
 
     /// Reads the next frame in presentation order as NV12 plus whether it was a keyframe.
@@ -2243,6 +2313,27 @@ mod tests {
         let (w, h) = fit(720, 1280, 832);
         let n = spec.samples(60_000, 720, 1280);
         assert!(n > 0 && n * w as usize * h as usize * 4 <= 96 * 1024 * 1024);
+    }
+
+    #[test]
+    fn filmstrip_targets_are_ordered_and_bounded() {
+        let targets = filmstrip_targets(FILMSTRIP_CELLS, 10_000);
+        assert_eq!(targets.len(), FILMSTRIP_CELLS);
+        assert!(targets.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(targets[0], 10_000 / (2 * FILMSTRIP_CELLS as u64));
+        assert_eq!(*targets.last().unwrap(), 10_000 * 23 / 24);
+    }
+
+    #[test]
+    fn filmstrip_cell_rgba_downscales_nv12() {
+        let (sw, sh) = (4u32, 4u32);
+        let mut data = vec![16u8; (sw * sh) as usize];
+        data.extend(std::iter::repeat_n(128u8, (sw * sh / 2) as usize));
+        let frame = Nv12Frame { pts_ms: 7, width: sw, height: sh, data };
+        let (w, h, rgba) = filmstrip_cell_rgba(&frame, 2);
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(rgba.len(), 2 * 2 * 4);
+        assert!(rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
     }
 
     #[test]

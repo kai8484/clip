@@ -7,7 +7,7 @@ use crate::{
     widgets::{self, Button::*},
 };
 use clip::app::clips::{ClipEntry, ClipUploadStateEvent};
-use rune::{col, el, row, Color as C, El, Pixels, ScrollSpec, Tx};
+use rune::{col, el, row, Color as C, El, Pixels, ScrollPos, ScrollSpec, Tx};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
@@ -16,6 +16,19 @@ const GALLERY: &rune::Icon = &rune::Icon {
     view: 24.,
     body: r#"<path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" d="M4 3h16q2 0 2 2v14q0 2-2 2H4q-2 0-2-2V5q0-2 2-2ZM2 17l6-6 5 5 3-3 6 6M17 8a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z"/>"#,
 };
+
+/// Human-readable binary size shared by the gallery cards and toolbar summary.
+pub(crate) fn fmt_size(bytes: u64) -> String {
+    const MB: f64 = 1024. * 1024.;
+    let mb = bytes as f64 / MB;
+    if mb >= 1024. {
+        format!("{:.2} GB", mb / 1024.)
+    } else if mb >= 100. {
+        format!("{mb:.0} MB")
+    } else {
+        format!("{mb:.1} MB")
+    }
+}
 
 enum Preview {
     Loading,
@@ -34,6 +47,10 @@ pub struct ClipsView {
     visible: HashSet<String>,
     workers: usize,
     copied: Option<(String, std::time::Instant)>,
+    /// Gallery scroll offset captured while no clip view covers the page.
+    scroll_y: f32,
+    /// Set when a clip view closes so the still-mounted gallery restores `scroll_y`.
+    pub(crate) restore_scroll: bool,
 }
 fn key(c: &ClipEntry) -> String {
     let mut key = String::with_capacity(c.path.len() + 32);
@@ -105,11 +122,14 @@ impl ClipsView {
         }
         self.items = items;
     }
-    pub fn upload(&mut self, event: ClipUploadStateEvent) {
+    /// Applies an upload state event and reports whether the clip just finished uploading to R2.
+    pub fn upload(&mut self, event: ClipUploadStateEvent) -> bool {
+        let uploaded = !event.uploading && event.uploaded_url.is_some();
         if let Some(c) = self.items.iter_mut().find(|c| c.path == event.path) {
             c.uploading = event.uploading;
             c.uploaded_url = event.uploaded_url
         }
+        uploaded
     }
     pub fn clear(&mut self) {
         self.selected.clear();
@@ -401,7 +421,7 @@ impl ShellView {
             );
         }
         let mut meta = String::with_capacity(40);
-        write!(meta, "{:.1} MB", c.size_bytes as f64 / 1048576.).unwrap();
+        meta.push_str(&fmt_size(c.size_bytes));
         if let Some(height) = c.height {
             write!(meta, " · {}p", if height == 1088 { 1080 } else { height }).unwrap()
         }
@@ -521,7 +541,21 @@ impl ShellView {
             .h(0.)
             .grow(1.)
             .w_full()
-            .scroll(ScrollSpec::default());
+            .scroll(ScrollSpec::default())
+            .on_scroll_offset_state(|s: &mut ShellView, pos: ScrollPos, tx: &mut Tx| {
+                if s.player.is_none() && s.trimmer.is_none() {
+                    s.clips.scroll_y = pos.offset[1];
+                }
+                tx.live_only();
+            })
+            .on_layout_tx(|s: &mut ShellView, _, tx: &mut Tx| {
+                if s.clips.restore_scroll {
+                    s.clips.restore_scroll = false;
+                    tx.scroll_to_instant("clips", 0., s.clips.scroll_y);
+                } else {
+                    tx.live_only();
+                }
+            });
         let mut grid = col().key("grid-page").w_full().padding(PAGE_PAD).gap(8.);
         for chunk in self.clips.items.chunks(3) {
             let mut line = row().gap(8.);

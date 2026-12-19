@@ -1,5 +1,5 @@
 use crate::{
-    clips_view::ClipsView,
+    clips_view::{fmt_size, ClipsView},
     icons::Icon,
     modals::{ConfirmAction, Dialog},
     theme::*,
@@ -243,9 +243,10 @@ impl ShellView {
             .h(TOOLBAR_HEIGHT)
             .border_sides([0., 0., 1., 0.], rgba(BORDER))
             .w_full()
-            .px(INSET)
+            .px(PAGE_PAD)
+            .py(8.)
             .gap(8.)
-            .center_y();
+            .items_center();
         let g = &self.clips;
         let state = self.state.as_ref();
         let running = state.is_some_and(|s| s.status.is_running());
@@ -264,7 +265,9 @@ impl ShellView {
         } else {
             (MUTED, "Paused")
         };
-        bar = bar
+        let mut status_group = row()
+            .items_center()
+            .gap(8.)
             .child(el().size(7., 7.).radius(4.).fill(C::srgb(color)))
             .child(label(status).font(weighted(FS_SM, 600.)));
         if !setup {
@@ -280,17 +283,19 @@ impl ShellView {
                     }
                 }
             };
-            bar = bar.child(if running {
+            status_group = status_group.child(if running {
                 widgets::switch(enabled, true, false, move |s, _| change(s))
             } else {
                 sized_button("Start recorder", Primary, Toolbar, false, change)
             })
         }
-        bar = bar.child(el().grow(1.));
+        bar = bar.child(status_group).child(el().grow(1.));
         let count = g.items.len();
         if g.selecting {
             let n = g.selected.len();
-            return bar
+            let actions = row()
+                .items_center()
+                .gap(8.)
                 .child(sized_button(
                     &format!("Delete ({n})"),
                     DestructiveGhost,
@@ -316,25 +321,33 @@ impl ShellView {
                     false,
                     |s: &mut Self| s.clips.clear(),
                 ));
+            return bar.child(actions);
         }
-        bar.child(widgets::card_subtitle(format!(
-            "{count} {}",
-            if count == 1 { "clip" } else { "clips" }
-        )))
-        .child(sized_button(
-            "Select clips",
-            Secondary,
-            Toolbar,
-            count == 0,
-            |s: &mut Self| s.clips.selecting = true,
-        ))
-        .child(sized_button(
-            "Open folder",
-            Secondary,
-            Toolbar,
-            false,
-            Self::open_folder,
-        ))
+        let mut summary = format!("{count} {}", if count == 1 { "clip" } else { "clips" });
+        if count > 0 {
+            let total_bytes: u64 = g.items.iter().map(|c| c.size_bytes).sum();
+            summary.push_str(" · ");
+            summary.push_str(&fmt_size(total_bytes));
+        }
+        let actions = row()
+            .items_center()
+            .gap(8.)
+            .child(widgets::card_subtitle(summary))
+            .child(sized_button(
+                "Select clips",
+                Secondary,
+                Toolbar,
+                count == 0,
+                |s: &mut Self| s.clips.selecting = true,
+            ))
+            .child(sized_button(
+                "Open folder",
+                Secondary,
+                Toolbar,
+                false,
+                Self::open_folder,
+            ));
+        bar.child(actions)
     }
     pub fn open_folder(&mut self) {
         if let Some(c) = &self.core {
@@ -396,11 +409,7 @@ impl ShellView {
             .h_full()
             .fill(C::srgb(BG))
             .child(self.titlebar());
-        root = if let Some(c) = &self.trimmer {
-            root.child(c.view(w))
-        } else if self.player.is_some() {
-            root
-        } else if self.tab == 0 {
+        root = if self.tab == 0 {
             root.child(self.toolbar()).child(self.gallery(w))
         } else if self.tab == 1 {
             root.child(self.settings_view(w))
@@ -431,11 +440,18 @@ impl ShellView {
                 );
             }
         }
-        if let Some(c) = &self.player {
+        if let Some(t) = &self.trimmer {
+            let area_h = h - TITLEBAR_HEIGHT;
+            let card_w = (w - 2. * PAGE_PAD).max(1.);
+            let card_h = (area_h - 2. * PAGE_PAD).max(1.);
+            root = root.child(
+                media_overlay(w, area_h, t.view(card_w, card_h))
+                    .absolute(0., TITLEBAR_HEIGHT),
+            );
+        } else if let Some(c) = &self.player {
             root = root.child(
                 c.view(self, w, h - TITLEBAR_HEIGHT)
-                    .absolute(0., TITLEBAR_HEIGHT)
-                    .size(w, h - TITLEBAR_HEIGHT),
+                    .absolute(0., TITLEBAR_HEIGHT),
             )
         }
         if let Some(menu) = self.context_menu(w, h) {
@@ -509,6 +525,15 @@ impl ShellView {
     }
 }
 
+pub(crate) fn media_overlay(w: f32, h: f32, card: El) -> El {
+    col()
+        .key("media-overlay")
+        .size(w, h)
+        .center()
+        .fill(rgba(OVERLAY))
+        .on_press(ShellView::close_media)
+        .child(card)
+}
 fn max_window_height() -> f32 {
     use windows::Win32::{
         Foundation::{POINT, RECT},

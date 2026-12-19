@@ -1,5 +1,5 @@
 use crate::{icons::Icon, theme::*};
-use rune::{col, el, row, text, Color, El, TextEdit};
+use rune::{col, el, row, text, Align, Color, El, TextEdit};
 use std::rc::Rc;
 use Color as C;
 
@@ -276,17 +276,22 @@ pub fn dropdown<S: 'static>(
     list
 }
 
-pub fn text_input<S: 'static>(edit: &TextEdit, access: fn(&mut S) -> &mut TextEdit) -> El {
-    rune::text_input(edit, style(FS_MD))
-        .on_edit(access)
+/// Shared single-line input chrome: fixed-height box with vertically centred text, placeholder,
+/// caret and selection (`align_y`), and no focus ring so the resting `BORDER` stays constant.
+pub fn single_line_input(e: El) -> El {
+    e.single_line()
+        .align_y(Align::Center)
+        .no_focus_ring()
         .border(1., rgba(BORDER))
-        .focus_ring(1., -1., rgba(FOCUS_BORDER))
-        .focus_ring_always()
         .color(C::srgb(TEXT))
         .fill(C::srgb(CONTROL))
         .px(8.)
         .h(30.)
         .radius(RADIUS)
+}
+
+pub fn text_input<S: 'static>(edit: &TextEdit, access: fn(&mut S) -> &mut TextEdit) -> El {
+    single_line_input(rune::text_input(edit, style(FS_MD))).on_edit(access)
 }
 
 pub fn reveal_button<S: 'static>(shown: bool, press: impl Fn(&mut S) + 'static) -> El {

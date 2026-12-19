@@ -55,7 +55,11 @@ impl AppSink for RuneSink {
         self.0.update(|s, _| s.refresh())
     }
     fn emit_clip_upload_state(&self, ev: ClipUploadStateEvent) {
-        self.0.update(move |s, _| s.clips.upload(ev))
+        self.0.update(move |s, _| {
+            if s.clips.upload(ev) {
+                s.refresh_cloud()
+            }
+        })
     }
     fn emit_update_status(&self, status: update::UpdateStatus) {
         self.0.update(move |s, _| s.update = Some(status))
@@ -249,6 +253,7 @@ fn main() {
     };
     let mut shell = ShellView::new(core.clone(), handle.clone(), state, tray);
     shell.refresh();
+    // Fetch R2 stats once at startup when configured; headless tooling shells are skipped.
     shell.refresh_cloud();
     let app = app.with_state(shell);
     if let Some(ev) = show_event {

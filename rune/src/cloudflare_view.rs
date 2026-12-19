@@ -19,6 +19,8 @@ pub struct CloudflareView {
     stats: Option<R2Stats>,
     busy: Option<&'static str>,
     message: Option<String>,
+    /// A refresh was requested while another cloud task was still running.
+    refresh_pending: bool,
     revision: u64,
 }
 fn size(n: u64) -> String {
@@ -62,18 +64,29 @@ impl ShellView {
                 .single_line()
                 .with_input_budget(InputBudget::chars(200));
         }
-        if self.cloud.busy.is_none() {
+        // Show the stats cached at app load (or by an earlier fetch); only fetch when none exist.
+        if self.cloud.stats.is_none() && self.cloud.busy.is_none() {
             self.refresh_cloud()
         }
     }
+    /// Fetches R2 storage stats now, queued behind the current cloud task if one is running.
     pub fn refresh_cloud(&mut self) {
+        if self.core.is_none() || self.handle.is_none() {
+            return;
+        }
         if !self
             .config
             .as_ref()
             .is_some_and(|c| c.has_share_key() && !c.share_url.is_empty())
         {
+            self.cloud.refresh_pending = false;
             return;
         }
+        if self.cloud.busy.is_some() {
+            self.cloud.refresh_pending = true;
+            return;
+        }
+        self.cloud.refresh_pending = false;
         self.cloud_task(
             "Checking connection…",
             |c| c.get_r2_stats(),
@@ -100,6 +113,10 @@ impl ShellView {
                 Ok(v) => done(s, v),
                 Err(e) => s.cloud.message = Some(e),
             }
+            if s.cloud.refresh_pending {
+                s.cloud.refresh_pending = false;
+                s.refresh_cloud();
+            }
         })
     }
     fn credentials(
@@ -111,6 +128,7 @@ impl ShellView {
         self.cloud.stats = None;
         self.cloud.busy = Some("Saving…");
         self.cloud.message = None;
+        self.cloud.refresh_pending = false;
         let Some(handle) = self.handle.clone() else {
             return;
         };
@@ -206,7 +224,9 @@ impl ShellView {
         let saved = cfg.has_share_key();
         let configured = saved && !cfg.share_url.is_empty();
         let busy = d.busy.is_some();
-        let loading = d.busy == Some("Checking connection…");
+        let checking = d.busy == Some("Checking connection…");
+        let loading = checking && d.stats.is_none();
+        let refreshing = checking && d.stats.is_some();
         let muted = Color::srgb(MUTED);
         let line = || row().w_full().center_y().gap(GAP);
         let group = || col().w_full().gap(CARD_GAP);
@@ -248,28 +268,23 @@ impl ShellView {
             group().child(card_subtitle("Upload key")).child(
                 line()
                     .child(
-                        rune::secret_input(&d.key, style(FS_MD))
-                            .on_secret_edit(|s: &mut Self| &mut s.cloud.key)
-                            .placeholder(
-                                if saved {
-                                    "Configured (enter a new key to replace)"
-                                } else {
-                                    "Secret upload key"
-                                },
-                                muted,
-                            )
-                            .on_focus_lost(|s: &mut Self, _| s.save_key())
-                            .on_submit(|s: &mut Self, _| s.save_key())
-                            .w(0.)
-                            .min_w(0.)
-                            .grow(1.)
-                            .h(30.)
-                            .px(8.)
-                            .radius(RADIUS)
-                            .border(1., rgba(BORDER))
-                            .focus_ring(1., -1., rgba(FOCUS_BORDER))
-                            .fill(Color::srgb(CONTROL))
-                            .color(Color::srgb(TEXT)),
+                        widgets::single_line_input(
+                            rune::secret_input(&d.key, style(FS_MD))
+                                .on_secret_edit(|s: &mut Self| &mut s.cloud.key)
+                                .placeholder(
+                                    if saved {
+                                        "Configured (enter a new key to replace)"
+                                    } else {
+                                        "Secret upload key"
+                                    },
+                                    muted,
+                                )
+                                .on_focus_lost(|s: &mut Self, _| s.save_key())
+                                .on_submit(|s: &mut Self, _| s.save_key()),
+                        )
+                        .w(0.)
+                        .min_w(0.)
+                        .grow(1.),
                     )
                     .child(widgets::reveal_button(
                         d.key.is_revealed(),
@@ -327,7 +342,7 @@ impl ShellView {
         if let Some(m) = &d.message {
             page = page.child(button(m, Ghost, |s| s.cloud.message = None))
         }
-        if let Some(status) = d.busy.filter(|_| !loading) {
+        if let Some(status) = d.busy.filter(|_| !loading && !refreshing) {
             page = page.child(card_subtitle(status));
         }
         let owner = d.stats.as_ref().is_some_and(|st| st.role == Role::Owner);
@@ -375,7 +390,7 @@ impl ShellView {
                             .child(el().grow(1.))
                             .child(card_subtitle(summary))
                             .child(sized_button(
-                                if loading { "Refreshing…" } else { "Refresh" },
+                                if loading || refreshing { "Refreshing…" } else { "Refresh" },
                                 Secondary,
                                 Xs,
                                 busy || !configured,

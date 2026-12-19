@@ -5,13 +5,15 @@ use crate::{
     theme::*,
     widgets::{self, Button::*, ButtonSize::Regular},
 };
-use clip::trim::{decode_filmstrip, DecodedFrame, FilmstripFrame, TimelineMeta};
+use clip::trim::{
+    decode_filmstrip, DecodedFrame, FilmstripFrame, TimelineMeta, FILMSTRIP_CELLS,
+    FILMSTRIP_WIDTH,
+};
 use rune::{col, el, row, Color as C, El, Key, Phase, Pixels};
 use std::{
     cell::Cell,
     path::PathBuf,
     sync::atomic::Ordering,
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
 use windows::Win32::{
@@ -93,8 +95,8 @@ pub struct TrimmerView {
     meta: Option<TimelineMeta>,
     start: u64,
     end: u64,
-    film: Vec<Pixels>,
-    preview: Option<JoinHandle<()>>,
+    /// Fixed timeline slots; each fills in as the player worker decodes its filmstrip cell.
+    film: Vec<Option<Pixels>>,
     progress: Option<(bool, f32)>,
 }
 impl Drop for TrimmerView {
@@ -112,81 +114,48 @@ fn stamp(t: u64) -> String {
     format!("{}:{:02}.{:03}", t / 60000, t / 1000 % 60, t % 1000)
 }
 impl TrimmerView {
+    pub(crate) fn apply_meta(&mut self, meta: TimelineMeta) {
+        if self.end == 0 {
+            self.end = meta.duration_ms;
+        }
+        self.player.duration = meta.duration_ms;
+        self.meta = Some(meta);
+        self.player.range(self.start, self.end);
+    }
+    pub(crate) fn set_filmstrip_cell(&mut self, index: usize, cell: Pixels) {
+        if let Some(slot) = self.film.get_mut(index) {
+            *slot = Some(cell);
+        }
+    }
     pub fn new(s: &ShellView, player: PlayerView) -> Self {
         let path = PathBuf::from(&player.clip.path);
-        let stop = player.stop.clone();
         let mut view = Self {
             end: 0,
             player,
             start: 0,
             meta: None,
-            film: vec![],
-            preview: None,
+            film: vec![None; FILMSTRIP_CELLS],
             progress: None,
         };
-        let Some(handle) = s.handle.clone() else {
-            let result = decode_filmstrip(
-                &path,
-                12,
-                160,
-                |meta| {
-                    if view.end == 0 {
-                        view.end = meta.duration_ms;
-                    }
-                    view.player.duration = meta.duration_ms;
-                    view.meta = Some(meta);
-                },
-                || false,
-            );
-            match result {
-                Ok(frames) => view.film = frames.into_iter().map(pixels).collect(),
-                Err(e) => eprintln!("Filmstrip unavailable: {e}"),
-            }
+        if s.handle.is_some() {
+            // The player worker publishes metadata and each filmstrip cell on the shared reader.
             return view;
-        };
-        let preview = std::thread::spawn(move || {
-            let publish = |f: Box<dyn FnOnce(&mut TrimmerView) + Send>| {
-                let stop = stop.clone();
-                handle.update(move |s, _| {
-                    if !stop.load(Ordering::Relaxed) {
-                        if let Some(t) = &mut s.trimmer {
-                            f(t);
-                        }
-                    }
-                })
-            };
-            let result = decode_filmstrip(
-                &path,
-                12,
-                160,
-                |meta| {
-                    publish(Box::new(move |t| {
-                        if t.end == 0 {
-                            t.end = meta.duration_ms;
-                        }
-                        t.player.duration = meta.duration_ms;
-                        t.meta = Some(meta);
-                        t.player.range(t.start, t.end);
-                    }));
-                },
-                || stop.load(Ordering::Relaxed),
-            );
-            match result {
-                Ok(frames) => {
-                    let film: Vec<_> = frames.into_iter().map(pixels).collect();
-                    publish(Box::new(move |t| t.film = film));
-                }
-                Err(e) => {
-                    let stop = stop.clone();
-                    handle.update(move |s, _| {
-                        if !stop.load(Ordering::Relaxed) {
-                            s.error = Some(e)
-                        }
-                    });
+        }
+        let result = decode_filmstrip(
+            &path,
+            FILMSTRIP_CELLS,
+            FILMSTRIP_WIDTH,
+            |meta| view.apply_meta(meta),
+            || false,
+        );
+        match result {
+            Ok(frames) => {
+                for (index, frame) in frames.into_iter().take(FILMSTRIP_CELLS).enumerate() {
+                    view.film[index] = Some(pixels(frame));
                 }
             }
-        });
-        view.preview = Some(preview);
+            Err(e) => eprintln!("Filmstrip unavailable: {e}"),
+        }
         view
     }
     pub fn busy(&self) -> bool {
@@ -232,33 +201,32 @@ impl TrimmerView {
         true
     }
     fn timeline(&self, w: f32) -> El {
-        let x = |ms: u64| w * ms as f32 / self.player.duration.max(1) as f32;
+        // The track is inset from the card edges; drive every timeline position and the drag
+        // coordinate mapping from this exact track width so markers stay under the pointer.
+        let track_w = (w - 2. * INSET).max(1.);
+        let x = |ms: u64| track_w * ms as f32 / self.player.duration.max(1) as f32;
         let (a, b) = (
             x(self.start),
-            if self.meta.is_none() { w } else { x(self.end) },
+            if self.meta.is_none() { track_w } else { x(self.end) },
         );
-        let mut track = row().size(w, 46.).fill(C::srgb(CONTROL));
-        for p in &self.film {
-            track = track.child(el().size(w / self.film.len() as f32, 46.).pixels(p))
+        let mut track = row().size(track_w, 46.).fill(C::srgb(CONTROL));
+        let cell_w = track_w / self.film.len().max(1) as f32;
+        for slot in &self.film {
+            track = track.child(match slot {
+                Some(p) => el().size(cell_w, 46.).pixels(p),
+                None => el().size(cell_w, 46.),
+            });
         }
         for (left, width, color) in [
             (0., a, wash(TRACK_DIM)),
-            (b, w - b, wash(TRACK_DIM)),
+            (b, track_w - b, wash(TRACK_DIM)),
             ((a - 4.).max(0.), 8., C::srgb(ACCENT)),
-            ((b - 4.).min(w - 8.).max(0.), 8., C::srgb(ACCENT)),
-            (x(self.player.pos).min(w - 2.), 2., C::srgb(LIVE)),
+            ((b - 4.).min(track_w - 8.).max(0.), 8., C::srgb(ACCENT)),
+            (x(self.player.pos).min(track_w - 2.), 2., C::srgb(LIVE)),
         ] {
             track = track.child(el().absolute(left, 0.).size(width.max(0.), 46.).fill(color))
         }
-        let mut labels = el().size(w, 20.);
-        if self.meta.is_some() {
-            let left = a.min((w - 132.).max(0.));
-            let right = (b - 66.).max(left + 66.);
-            for (x, ms) in [(left, self.start), (right, self.end)] {
-                labels = labels.child(label(stamp(ms)).absolute(x, 0.).color(C::srgb(MUTED)));
-            }
-        }
-        col().w_full().child(labels).child(
+        col().w_full().px(INSET).child(
             track
                 .key("trim-track")
                 .cursor(rune::Cursor::Pointer)
@@ -281,12 +249,13 @@ impl TrimmerView {
                         };
                     }
                     t.player.dragging = d.phase != Phase::Up;
-                    let ms = ((d.x / d.w).clamp(0., 1.) * t.player.duration as f32).round() as u64;
+                    let ms =
+                        ((d.x / track_w).clamp(0., 1.) * t.player.duration as f32).round() as u64;
                     t.adjust(d.data as i8, ms)
                 }),
         )
     }
-    pub fn view(&self, w: f32) -> El {
+    pub fn view(&self, w: f32, h: f32) -> El {
         let v = &self.player;
         let mut header = row().w_full().h(46.).px(INSET).gap(GAP).center_y();
         if !self.busy() {
@@ -330,13 +299,6 @@ impl TrimmerView {
                 .child(v.controls())
                 .child(label(stamp(v.pos)))
                 .child(el().grow(1.))
-                .child(
-                    label(format!(
-                        "Length {}",
-                        stamp(self.end.saturating_sub(self.start))
-                    ))
-                    .truncate(),
-                )
                 .child(widgets::sized_button(
                     "Save as copy",
                     Secondary,
@@ -355,8 +317,13 @@ impl TrimmerView {
                 ));
         }
         col()
-            .w_full()
-            .grow(1.)
+            .key("trimmer-card")
+            .size(w, h)
+            .radius(RADIUS)
+            .fill(C::srgb(SURFACE))
+            .border(1., wash(OVERLAY_BORDER))
+            .shadow(8., 24., wash(OVERLAY_SHADOW))
+            .on_press(|_: &mut ShellView| {})
             .child(header)
             .child(v.video(&v.pixels).h(0.).min_h(0.))
             .child(self.timeline(w))
@@ -376,7 +343,7 @@ impl ShellView {
         let c = t.player.clip.clone();
         let path = c.path.clone();
         t.progress = Some((replace, 0.));
-        let threads = [t.player.shutdown(), t.preview.take()];
+        let threads = [t.player.shutdown()];
 
         self.clip_job(
             move |core| {

@@ -20,8 +20,6 @@ pub const DANGER_SOLID_HOVER: u32 = 0xF25A5A;
 /// `--danger-hover`: the translucent red wash behind destructive ghost buttons.
 pub const DANGER_HOVER: u32 = 0xEF444424;
 pub const BORDER: u32 = 0xFFFFFF1A;
-/// Border of a focused text input.
-pub const FOCUS_BORDER: u32 = 0xE4E4E7AA;
 pub const LIVE: u32 = 0x34D399;
 pub const CLOSE_HOVER: u32 = 0xE81123;
 
@@ -30,6 +28,10 @@ pub const TRACK_DIM: u32 = 0x09090BD0;
 
 /// Modal scrim: 62% black, matching `--ui-overlay`.
 pub const OVERLAY: u32 = 0x0000009E;
+/// Subtle drop shadow under an elevated clip-view card floating over the gallery.
+pub const OVERLAY_SHADOW: u32 = 0x00000099;
+/// Border of an elevated clip-view card above the dimmed gallery.
+pub const OVERLAY_BORDER: u32 = 0xFFFFFF2E;
 
 // ---- type scale ---------------------------------------------------------------------------
 
