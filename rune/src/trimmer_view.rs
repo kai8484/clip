@@ -183,11 +183,12 @@ impl TrimmerView {
                 labels = labels.child(label(stamp(ms)).absolute(x, 0.).color(C::srgb(MUTED)));
             }
         }
-        col()
-            .w_full()
-            .child(labels)
-            .child(track.key("trim-track").drag_threshold(0.).on_drag(
-                move |s: &mut ShellView, d, _| {
+        col().w_full().child(labels).child(
+            track
+                .key("trim-track")
+                .cursor(rune::Cursor::Pointer)
+                .drag_threshold(0.)
+                .on_drag(move |s: &mut ShellView, d, _| {
                     let Some(t) = &mut s.trimmer else { return };
                     if t.busy() || t.meta.is_none() {
                         return;
@@ -206,8 +207,8 @@ impl TrimmerView {
                     t.player.dragging = d.phase != Phase::Up;
                     let ms = ((d.x / d.w).clamp(0., 1.) * t.player.duration as f32).round() as u64;
                     t.adjust(d.data as i8, ms)
-                },
-            ))
+                }),
+        )
     }
     pub fn view(&self, w: f32) -> El {
         let v = &self.player;

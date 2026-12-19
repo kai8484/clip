@@ -560,11 +560,15 @@ impl ShellView {
                 )),
         );
         col().grow(1.).w_full().scroll(ScrollSpec::default()).child(
-            row()
-                .gap(CARD_GAP)
-                .padding(PAGE_PAD)
-                .child(left)
-                .child(right),
+            self.measure_page(
+                row()
+                    .key("settings-page")
+                    .gap(CARD_GAP)
+                    .padding(PAGE_PAD)
+                    .child(left)
+                    .child(right),
+                0,
+            ),
         )
     }
 }

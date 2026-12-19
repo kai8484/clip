@@ -211,9 +211,8 @@ impl ShellView {
         let line = || row().w_full().center_y().gap(GAP);
         let group = || col().w_full().gap(CARD_GAP);
         let mut page = col()
-            .grow(1.)
+            .key("cloud-page")
             .w_full()
-            .scroll(ScrollSpec::default())
             .padding(PAGE_PAD)
             .gap(CARD_GAP);
         if !configured {
@@ -271,11 +270,8 @@ impl ShellView {
                             .fill(Color::srgb(CONTROL))
                             .color(Color::srgb(TEXT)),
                     )
-                    .child(sized_button(
-                        if d.key.is_revealed() { "Hide" } else { "Show" },
-                        Ghost,
-                        Xs,
-                        false,
+                    .child(widgets::reveal_button(
+                        d.key.is_revealed(),
                         |s: &mut Self| {
                             s.cloud.key.toggle_visibility();
                         },
@@ -519,6 +515,10 @@ impl ShellView {
                 |s: &mut Self| s.confirm(ConfirmAction::Purge(PurgeScope::All)),
             ))
         }
-        page.child(clear)
+        col()
+            .grow(1.)
+            .w_full()
+            .scroll(ScrollSpec::default())
+            .child(self.measure_page(page.child(clear), 0))
     }
 }

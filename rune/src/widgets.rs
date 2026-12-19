@@ -77,9 +77,13 @@ pub fn sized_button<S: 'static>(
         b = b.border(1., rgba(BORDER))
     }
     if disabled {
-        b.disabled(true).opacity(0.5)
+        b.disabled(true)
+            .cursor(rune::Cursor::NotAllowed)
+            .opacity(0.45)
     } else {
-        b.hover_fill(hover).on_press(press)
+        b.cursor(rune::Cursor::Pointer)
+            .hover_fill(hover)
+            .on_press(press)
     }
 }
 
@@ -109,9 +113,14 @@ pub fn switch<S: 'static>(
         .radius(h)
         .fill(C::srgb(if on { ACCENT } else { CONTROL }));
     track = if disabled {
-        track.disabled(true).opacity(0.5)
+        track
+            .disabled(true)
+            .cursor(rune::Cursor::NotAllowed)
+            .opacity(0.45)
     } else {
-        track.on_press(move |s: &mut S| change(s, !on))
+        track
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut S| change(s, !on))
     };
     if on {
         track = track.child(el().w(w - h))
@@ -122,6 +131,7 @@ pub fn switch<S: 'static>(
 pub fn checkbox<S: 'static>(on: bool, change: impl Fn(&mut S, bool) + 'static) -> El {
     let b = el()
         .role("checkbox")
+        .cursor(rune::Cursor::Pointer)
         .size(16., 16.)
         .center()
         .radius(RADIUS)
@@ -157,12 +167,15 @@ pub fn segmented_control<S: 'static>(
             .child(
                 text(label.to_string())
                     .font(weighted(FS_SM, 500.))
-                    .color(C::srgb(if i == selected { TEXT } else { MUTED })),
+                    .color(C::srgb(if i == selected { TEXT } else { MUTED }))
+                    .group_color(C::srgb(TEXT)),
             );
         group = group.child(if i == selected {
             item.fill(C::srgb(CONTROL_HOVER))
         } else {
-            item.hover_fill(C::srgb(CONTROL_HOVER))
+            item.cursor(rune::Cursor::Pointer)
+                .hover_group()
+                .hover_fill(C::srgb(CONTROL_HOVER))
                 .on_press(move |s: &mut S| f(s, i))
         });
     }
@@ -204,9 +217,13 @@ pub fn slider_with_state<S: 'static>(
                 .fill(C::srgb(CONTROL)),
         );
     if disabled {
-        return rail.disabled(true).opacity(0.5);
+        return rail
+            .disabled(true)
+            .cursor(rune::Cursor::NotAllowed)
+            .opacity(0.45);
     }
-    rail.drag_threshold(0.)
+    rail.cursor(rune::Cursor::Pointer)
+        .drag_threshold(0.)
         .on_drag(move |s: &mut S, d, _| change(s, ((d.x - 7.) / (d.w - 14.).max(1.)).clamp(0., 1.)))
 }
 
@@ -234,12 +251,27 @@ pub fn dropdown<S: 'static>(
         let change = Rc::new(change);
         for (i, label) in labels.iter().enumerate() {
             let f = change.clone();
-            list = list.child(button(label, Button::Ghost, move |s: &mut S| {
-                let d = access(s);
-                d.open = false;
-                d.selected = i;
-                f(s, i)
-            }))
+            list = list.child(
+                row()
+                    .h(28.)
+                    .px(8.)
+                    .center_y()
+                    .cursor(rune::Cursor::Pointer)
+                    .hover_group()
+                    .hover_fill(C::srgb(CONTROL_HOVER))
+                    .child(
+                        text(label.to_string())
+                            .font(style(FS_SM))
+                            .color(C::srgb(if i == state.selected { TEXT } else { MUTED }))
+                            .group_color(C::srgb(TEXT)),
+                    )
+                    .on_press(move |s: &mut S| {
+                        let d = access(s);
+                        d.open = false;
+                        d.selected = i;
+                        f(s, i)
+                    }),
+            )
         }
     }
     list
@@ -258,6 +290,22 @@ pub fn text_input<S: 'static>(edit: &TextEdit, access: fn(&mut S) -> &mut TextEd
         .radius(RADIUS)
 }
 
+pub fn reveal_button<S: 'static>(shown: bool, press: impl Fn(&mut S) + 'static) -> El {
+    row()
+        .role("button")
+        .cursor(rune::Cursor::Pointer)
+        .hover_group()
+        .px(8.)
+        .center()
+        .child(
+            text(if shown { "Hide" } else { "Show" })
+                .font(weighted(FS_CAP, 500.))
+                .color(C::srgb(MUTED))
+                .group_color(C::srgb(TEXT)),
+        )
+        .on_press(press)
+}
+
 pub fn masked_input<S: 'static>(edit: &SecretInput, access: fn(&mut S) -> &mut SecretInput) -> El {
     row()
         .gap(4.)
@@ -273,13 +321,9 @@ pub fn masked_input<S: 'static>(edit: &SecretInput, access: fn(&mut S) -> &mut S
                 .h(30.)
                 .radius(RADIUS),
         )
-        .child(button(
-            if edit.is_revealed() { "Hide" } else { "Show" },
-            Button::Ghost,
-            move |s: &mut S| {
-                access(s).toggle_visibility();
-            },
-        ))
+        .child(reveal_button(edit.is_revealed(), move |s: &mut S| {
+            access(s).toggle_visibility();
+        }))
 }
 
 pub fn tooltip(child: El, label: &str) -> El {

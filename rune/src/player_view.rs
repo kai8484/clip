@@ -535,6 +535,7 @@ impl PlayerView {
             .center()
             .fill(C::srgb(SURFACE_DEEP))
             .pixels_fit(p, rune::SurfaceFit::Fit)
+            .cursor(rune::Cursor::Pointer)
             .on_press(ShellView::toggle_play);
         if let Some(e) = &self.error {
             area = area.child(label(e).color(C::srgb(DANGER)))
@@ -549,11 +550,15 @@ impl PlayerView {
     fn icon_button(icon: Icon, title: &str) -> El {
         widgets::tooltip(
             el().role("button")
+                .cursor(rune::Cursor::Pointer)
                 .size(28., 28.)
                 .center()
                 .radius(4.)
+                .fill(C::srgb(CONTROL))
+                .border(1., crate::theme::rgba(BORDER))
+                .hover_border(crate::theme::rgba(0xFFFFFF2E))
                 .hover_fill(C::srgb(CONTROL_HOVER))
-                .child(icon.render(16., TEXT)),
+                .child(icon.render(16., MUTED)),
             title,
         )
     }
@@ -607,6 +612,7 @@ impl PlayerView {
                             .fill(C::srgb(ACCENT)),
                     )
                     .key("media-volume")
+                    .cursor(rune::Cursor::Pointer)
                     .drag_threshold(0.)
                     .on_drag(|s: &mut ShellView, d, _| {
                         s.change_audio(Some(((103. - d.y) / 88.).clamp(0., 1.)))

@@ -28,6 +28,8 @@ pub struct ShellView {
     pub settings: crate::settings_view::SettingsView,
     pub cloud: crate::cloudflare_view::CloudflareView,
     tab: usize,
+    page_height: f32,
+    fitted_height: Option<f32>,
     revision: u64,
 }
 pub fn label(s: impl Into<String>) -> El {
@@ -172,6 +174,7 @@ impl ShellView {
                     }
                     s.cancel_capture();
                     s.tab = i;
+                    s.page_height = 0.;
                     if i == 1 {
                         s.load_mics()
                     } else if i == 2 {
@@ -200,16 +203,24 @@ impl ShellView {
             el().size(28., 28.)
                 .radius(RADIUS)
                 .center()
+                .cursor(rune::Cursor::Pointer)
+                .hover_group()
                 .hover_fill(C::srgb(CONTROL_HOVER))
-                .child(Icon::Minimize.render(15., TEXT))
+                .child(Icon::Minimize.render(15., MUTED).group_color(C::srgb(TEXT)))
                 .on_press(|_: &mut Self, tx: &mut Tx| tx.minimize()),
         )
         .child(
             el().size(28., 28.)
                 .radius(RADIUS)
                 .center()
+                .cursor(rune::Cursor::Pointer)
+                .hover_group()
                 .hover_fill(C::srgb(CLOSE_HOVER))
-                .child(Icon::Close.render(15., TEXT))
+                .child(
+                    Icon::Close
+                        .render(15., MUTED)
+                        .group_color(C::srgb(ON_DANGER)),
+                )
                 .on_press(|s: &mut Self| {
                     if s.tray.is_some() {
                         if let Some(h) = &s.handle {
@@ -327,6 +338,19 @@ impl ShellView {
             c.open_folder()
         }
     }
+    // Measure the natural page inside its scroll viewport, including page padding.
+    pub(crate) fn measure_page(&self, page: El, rows: usize) -> El {
+        page.on_layout(move |s: &mut Self, rect| {
+            let height = rect[3];
+            s.page_height = if rows > 2 {
+                let pitch = (height - 2. * PAGE_PAD + 8.) / rows as f32;
+                2. * pitch - 8. + 2. * PAGE_PAD
+            } else {
+                height
+            };
+        })
+    }
+
     pub fn view(&self, cx: &mut Cx<Self>) -> El {
         cx.reduced_motion(true);
         let (w, h) = cx.window_size();
@@ -349,6 +373,30 @@ impl ShellView {
         } else {
             root.child(self.cloud_view())
         };
+        if self.dialog.is_none() && (self.trimmer.is_some() || self.page_height > 0.) {
+            let height = if self.trimmer.is_some() {
+                WINDOW_HEIGHT
+            } else {
+                TITLEBAR_HEIGHT + self.page_height + if self.tab == 0 { TOOLBAR_HEIGHT } else { 0. }
+            };
+            let target = height.clamp(WINDOW_MIN_HEIGHT, max_window_height());
+            if self
+                .fitted_height
+                .is_none_or(|last| (target - last).abs() >= 0.5)
+            {
+                root = root.child(
+                    el().absolute(0., 0.)
+                        .size(1., 1.)
+                        .key(format!("fit-{target}"))
+                        .on_layout_tx(move |s: &mut Self, _, tx| {
+                            s.fitted_height = Some(target);
+                            if (target - h).abs() >= 0.5 {
+                                tx.resize_window_instant((WINDOW_WIDTH, target));
+                            }
+                        }),
+                );
+            }
+        }
         if let Some(c) = &self.player {
             root = root.child(
                 c.view(self, w, h - TITLEBAR_HEIGHT)
@@ -401,5 +449,41 @@ impl ShellView {
             return false;
         }
         true
+    }
+}
+
+fn max_window_height() -> f32 {
+    use windows::Win32::{
+        Foundation::{POINT, RECT},
+        Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY},
+        UI::{
+            HiDpi::GetDpiForWindow,
+            Input::KeyboardAndMouse::GetActiveWindow,
+            WindowsAndMessaging::{FindWindowW, GetWindowRect},
+        },
+    };
+    unsafe {
+        let mut hwnd = GetActiveWindow();
+        if hwnd.is_invalid() {
+            hwnd =
+                FindWindowW(None, &windows::core::HSTRING::from(crate::TITLE)).unwrap_or_default();
+        }
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rect);
+        let center = POINT {
+            x: (rect.left + rect.right) / 2,
+            y: (rect.top + rect.bottom) / 2,
+        };
+        let monitor = MonitorFromPoint(center, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return f32::INFINITY;
+        }
+        let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+        ((info.rcMonitor.bottom - info.rcMonitor.top) as f32 * 96. / dpi - 80.)
+            .max(WINDOW_MIN_HEIGHT)
     }
 }

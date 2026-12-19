@@ -299,16 +299,37 @@ impl ShellView {
             .h(24.)
             .border(1., rgba(BORDER))
             .radius(4.)
-            .hover_fill(C::srgb(CONTROL_HOVER))
+            .fill(C::srgb(CONTROL))
             .gap(6.);
         b = if wide {
             b.grow(1.).px(8.).child(label(title))
         } else {
-            b.w(24.)
-                .child(icon.render(15., if icon == Icon::Delete { DANGER } else { TEXT }))
+            b.w(24.).hover_group().child(
+                icon.render(15., if icon == Icon::Delete { DANGER } else { MUTED })
+                    .group_color(C::srgb(if icon == Icon::Delete {
+                        DANGER
+                    } else if self.player.is_some() {
+                        MUTED
+                    } else {
+                        TEXT
+                    })),
+            )
         };
         if icon != Icon::Share || !c.uploading {
-            b = b.on_press(move |s: &mut Self, tx: &mut Tx| s.action(&path, icon, tx))
+            b = if icon == Icon::Delete {
+                b.hover_fill(rgba(DANGER_HOVER))
+                    .hover_border(rgba(0xEF444447))
+            } else if wide {
+                b.hover_fill(C::srgb(CONTROL_HOVER))
+            } else {
+                b.hover_fill(C::srgb(CONTROL_HOVER))
+                    .hover_border(rgba(0xFFFFFF2E))
+            };
+            b = b
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut Self, tx: &mut Tx| s.action(&path, icon, tx))
+        } else {
+            b = b.cursor(rune::Cursor::NotAllowed).opacity(0.45);
         }
         widgets::tooltip(b, title)
     }
@@ -330,15 +351,17 @@ impl ShellView {
             _ => thumb.child(label("Loading…").color(C::srgb(MUTED))),
         };
         if hovered && !g.selecting {
-            thumb = thumb.child(
-                el().absolute(w / 2. - 20., h / 2. - 20.)
-                    .size(40., 40.)
-                    .border(1., rgba(BORDER))
-                    .center()
-                    .radius(20.)
-                    .fill(C::srgb(BG).alpha(0.8))
-                    .child(Icon::Play.render(22., TEXT)),
-            )
+            thumb = thumb
+                .child(el().absolute(0., 0.).size(w, h).fill(rgba(0x09090B4D)))
+                .child(
+                    el().absolute(w / 2. - 20., h / 2. - 20.)
+                        .size(40., 40.)
+                        .border(1., rgba(BORDER))
+                        .center()
+                        .radius(20.)
+                        .fill(rgba(0x09090BC0))
+                        .child(Icon::Play.render(22., TEXT)),
+                )
         }
         if let Some(ms) = c.duration_ms {
             let duration = clip::ui_kit::theme::fmt_secs((ms / 1000) as u32);
@@ -371,6 +394,7 @@ impl ShellView {
         let hover = p.clone();
         let menu = p.clone();
         let thumb = thumb
+            .cursor(rune::Cursor::Pointer)
             .on_hover_change(move |s: &mut Self, on, _| {
                 if on {
                     s.clips.hover = Some(hover.clone())
@@ -439,16 +463,10 @@ impl ShellView {
             })
             .child(body);
         if !g.selecting {
-            let mut actions = row()
-                .w(w)
-                .px(8.)
-                .pb(8.)
-                .gap(4.)
-                .center_y()
-                .child(
-                    self.action_button(c, Icon::Share, self.share_spec(c).0, true)
-                        .grow(1.),
-                );
+            let mut actions = row().w(w).px(8.).pb(8.).gap(4.).center_y().child(
+                self.action_button(c, Icon::Share, self.share_spec(c).0, true)
+                    .grow(1.),
+            );
             for (icon, title) in [
                 (Icon::Cut, "Trim"),
                 (Icon::FolderOpen, "View in File Explorer"),
@@ -469,28 +487,32 @@ impl ShellView {
                 .map(|s| s.hotkey_label.as_str())
                 .filter(|v| !v.is_empty())
                 .unwrap_or("F9");
-            return col()
-                .padding(PAGE_PAD)
-                .grow(1.)
-                .w_full()
-                .center()
-                .gap(GAP)
-                .child(rune::icon(GALLERY, 32.).color(C::srgb(MUTED)))
-                .child(label("No clips yet").font(style(FS_TITLE)))
-                .child(widgets::card_subtitle(format!(
-                    "Press {hotkey} while in a game to save a clip"
-                )))
-                .child(button("Open clips folder", Secondary, Self::open_folder));
+            return col().grow(1.).w_full().center().child(
+                self.measure_page(
+                    col()
+                        .key("empty-page")
+                        .padding(PAGE_PAD)
+                        .w_full()
+                        .center()
+                        .gap(GAP)
+                        .child(rune::icon(GALLERY, 32.).color(C::srgb(MUTED)))
+                        .child(label("No clips yet").font(style(FS_TITLE)))
+                        .child(widgets::card_subtitle(format!(
+                            "Press {hotkey} while in a game to save a clip"
+                        )))
+                        .child(button("Open clips folder", Secondary, Self::open_folder)),
+                    0,
+                ),
+            );
         }
         let w = (width - PAGE_PAD * 2. - 16.) / 3.;
-        let mut grid = col()
+        let viewport = col()
             .key("clips")
             .h(0.)
             .grow(1.)
             .w_full()
-            .padding(PAGE_PAD)
-            .gap(8.)
             .scroll(ScrollSpec::default());
+        let mut grid = col().key("grid-page").w_full().padding(PAGE_PAD).gap(8.);
         for chunk in self.clips.items.chunks(3) {
             let mut line = row().gap(8.);
             for c in chunk {
@@ -498,7 +520,7 @@ impl ShellView {
             }
             grid = grid.child(line)
         }
-        grid
+        viewport.child(self.measure_page(grid, self.clips.items.len().div_ceil(3)))
     }
     pub fn context_menu(&self, w: f32, h: f32) -> Option<El> {
         let (path, x, y) = self.clips.menu.as_ref()?;
@@ -541,7 +563,12 @@ impl ShellView {
                 (Icon::FolderOpen, "View in File Explorer"),
                 (Icon::Edit, "Rename"),
             ] {
-                menu = menu.child(self.action_button(c, icon, title, true).w_full())
+                menu = menu.child(
+                    self.action_button(c, icon, title, true)
+                        .w_full()
+                        .fill(C::TRANSPARENT)
+                        .border(0., C::TRANSPARENT),
+                )
             }
             menu = menu.child(el().w_full().h(1.).fill(rgba(BORDER))).child(
                 button("Delete", DestructiveGhost, Self::delete_selected)

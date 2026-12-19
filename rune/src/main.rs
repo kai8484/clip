@@ -91,13 +91,13 @@ fn main() {
     );
     theme::register_fonts(&mut spec);
     spec.on_key = Some(ShellView::key);
-    spec.min_size = Some((780., theme::WINDOW_MIN_HEIGHT));
+    spec.min_size = Some((theme::WINDOW_WIDTH, theme::WINDOW_MIN_HEIGHT));
     let app = App::new(spec)
         .on_close(|s, _| {
             s.cancel_capture();
             s.close_media()
         })
-        .window_options(WindowOptions::default().borderless(true));
+        .window_options(WindowOptions::default().borderless(true).resizable(false));
     // Tooling must never acquire the instance mutex, relocate the binary or start recording.
     if std::env::args().skip(1).any(|a| {
         matches!(
