@@ -91,7 +91,8 @@ This file defines the UI/UX and visual design principles for `clip` across its G
 ## 6. Agent Workflow & Gotchas
 
 ### Process & Binary
-- For local iteration, use `cargo build --profile fast -p clip-gpui` (outputs `target/fast/clip.exe` — skips thin LTO and uses incremental builds for ~3–5s rebuilds). Reserve `--release` (`target/release/clip.exe`) for final shipping builds.
+- After each app task or change, close any running `clip.exe`, run `cargo +1.99.1 build --release -p clip-rune` from `Z:\other shit\Downloads\clip\src`, then copy `target\release\clip-rune.exe` to `Z:\other shit\Downloads\clip\clip.exe` so the updated app is ready to view.
+- For GPUI-only local iteration, use `cargo build --profile fast -p clip-gpui` (outputs `target/fast/clip.exe` — skips thin LTO and uses incremental builds for ~3–5s rebuilds). Reserve `--release` (`target/release/clip.exe`) for final shipping builds.
 - Always stop the running process before building or launching (a stale process blocks single-instance startup and locks the binary):
   ```powershell
   Stop-Process -Name clip -Force -ErrorAction SilentlyContinue

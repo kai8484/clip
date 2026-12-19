@@ -363,7 +363,7 @@ impl ShellView {
                 }
                 use windows::Win32::{
                     Graphics::Dwm::{
-                        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
+                        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
                     },
                     UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId},
                 };
@@ -374,7 +374,7 @@ impl ShellView {
                     let mut pid = 0;
                     GetWindowThreadProcessId(hwnd, Some(&mut pid));
                     if pid == std::process::id() {
-                        let corners = DWMWCP_ROUNDSMALL;
+                        let corners = DWMWCP_ROUND;
                         let _ = DwmSetWindowAttribute(
                             hwnd,
                             DWMWA_WINDOW_CORNER_PREFERENCE,
