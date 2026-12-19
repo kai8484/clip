@@ -6,10 +6,51 @@ use crate::{
     widgets::{self, Button::*, ButtonSize::Regular},
 };
 use clip::{
-    trim::{stream_previews_with_meta, DecodedFrame, PreviewSpec, TimelineMeta},
+    trim::{stream_previews_paced, stream_previews_with_meta, DecodedFrame, PreviewSpec, TimelineMeta},
 };
 use rune::{col, el, row, Color as C, El, Key, Phase, Pixels};
-use std::{path::PathBuf, sync::atomic::Ordering, thread::JoinHandle};
+use std::{path::PathBuf, sync::{atomic::{AtomicBool, Ordering}, Arc}, thread::JoinHandle};
+use std::{cell::Cell, time::{Duration, Instant}};
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    UI::{
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::{WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY},
+    },
+};
+
+// Rune invalidates the view even when an on_drag callback returns early.
+// Filter only active timeline moves on the window thread, before dispatch.
+thread_local! {
+    static LAST_MOVE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+pub(crate) fn install_drag_filter(hwnd: HWND) {
+    unsafe { let _ = SetWindowSubclass(hwnd, Some(filter_move), 1, 0); }
+}
+
+unsafe extern "system" fn filter_move(
+    hwnd: HWND, msg: u32, key: WPARAM, pos: LPARAM, id: usize, _: usize,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE if key.0 & 1 != 0 => {
+            if let Some(last) = LAST_MOVE.get() {
+                if last.elapsed() < Duration::from_millis(16) {
+                    return LRESULT(0);
+                }
+                LAST_MOVE.set(Some(Instant::now()));
+            }
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED => LAST_MOVE.set(None),
+        WM_NCDESTROY => {
+            LAST_MOVE.set(None);
+            let _ = RemoveWindowSubclass(hwnd, Some(filter_move), id);
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, key, pos)
+}
+
 const MIN_MS: u64 = 200;
 
 pub struct TrimmerView {
@@ -22,6 +63,7 @@ pub struct TrimmerView {
     preview_index: Option<usize>,
     film: Vec<Pixels>,
     preview: Option<JoinHandle<()>>,
+    dragging: Arc<AtomicBool>,
     progress: Option<(bool, f32)>,
 }
 impl Drop for TrimmerView {
@@ -50,6 +92,7 @@ impl TrimmerView {
             preview_index: None,
             film: vec![],
             preview: None,
+            dragging: Arc::default(),
             progress: None,
         };
         let Some(handle) = s.handle.clone() else {
@@ -70,6 +113,7 @@ impl TrimmerView {
             }
             return view;
         };
+        let dragging = view.dragging.clone();
         let preview = std::thread::spawn(move || {
             let publish = |f: Box<dyn FnOnce(&mut TrimmerView) + Send>| {
                 let stop = stop.clone();
@@ -85,7 +129,9 @@ impl TrimmerView {
                 if stop.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                let spec = PreviewSpec::scrub(64, 832).with_filmstrip(12, 160);
+                // The standard 16:9 video fits the 410px editor well at 730x410
+                // after even rounding. SurfaceFit handles other aspect ratios.
+                let spec = PreviewSpec::scrub(64, 730).with_filmstrip(12, 160);
                 let on_meta = |meta: TimelineMeta| publish(Box::new(move |t| {
                     if t.end == 0 {
                         t.end = meta.duration_ms;
@@ -95,7 +141,15 @@ impl TrimmerView {
                     t.meta = Some(meta);
                     t.player.range(t.start, t.end)
                 }));
-                let result = stream_previews_with_meta(&path, spec, on_meta, |batch| {
+                // Keep filling the cache during a cold drag, but spread the
+                // decoder work across frames. Release restores full speed.
+                let before_target = || {
+                    if dragging.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(32));
+                    }
+                    !stop.load(Ordering::Relaxed)
+                };
+                let result = stream_previews_paced(&path, spec, on_meta, before_target, |batch| {
                     if stop.load(Ordering::Relaxed) {
                         return false;
                     }
@@ -225,6 +279,7 @@ impl TrimmerView {
                         return;
                     }
                     if d.phase == Phase::Down {
+                        LAST_MOVE.set(Some(Instant::now()));
                         let da = (d.x - a).abs();
                         let db = (d.x - b).abs();
                         d.data = if da.min(db) > 9. {
@@ -236,6 +291,7 @@ impl TrimmerView {
                         };
                     }
                     t.player.dragging = d.phase != Phase::Up;
+                    t.dragging.store(t.player.dragging, Ordering::Relaxed);
                     let ms = ((d.x / d.w).clamp(0., 1.) * t.player.duration as f32).round() as u64;
                     t.adjust(d.data as i8, ms)
                 }),

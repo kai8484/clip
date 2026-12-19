@@ -473,6 +473,21 @@ pub fn stream_previews_with_meta(
     path: &Path,
     spec: PreviewSpec,
     on_meta: impl FnOnce(TimelineMeta),
+    on_scrub: impl FnMut(Vec<DecodedFrame>) -> bool,
+) -> Result<StreamedPreviews, String> {
+    stream_previews_paced(path, spec, on_meta, || true, on_scrub)
+}
+
+/// Allow the editor to pace or cancel the worker between preview targets.
+/// Returning false from either callback ends the pass.
+///
+/// # Errors
+/// Fails when the clip cannot be decoded.
+pub fn stream_previews_paced(
+    path: &Path,
+    spec: PreviewSpec,
+    on_meta: impl FnOnce(TimelineMeta),
+    mut before_target: impl FnMut() -> bool,
     mut on_scrub: impl FnMut(Vec<DecodedFrame>) -> bool,
 ) -> Result<StreamedPreviews, String> {
     let _mf = Mf::init();
@@ -501,6 +516,9 @@ pub fn stream_previews_with_meta(
         };
     let mut pass = Pass::new((w, h), spec, duration_ms);
     while let Some(target) = pass.next_target() {
+        if !before_target() {
+            return Ok(StreamedPreviews { filmstrip: pass.finish(), duration_ms });
+        }
         let Some(frame) = next(ticks_of(target))? else { break };
         let Some(batch) = pass.push(ms_of(frame.pts), frame.bgra) else { continue };
         if !on_scrub(batch) {

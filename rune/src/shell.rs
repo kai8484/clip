@@ -377,6 +377,7 @@ impl ShellView {
                     let mut pid = 0;
                     GetWindowThreadProcessId(hwnd, Some(&mut pid));
                     if pid == std::process::id() {
+                        crate::trimmer_view::install_drag_filter(hwnd);
                         let corners = DWMWCP_ROUND;
                         let _ = DwmSetWindowAttribute(
                             hwnd,
