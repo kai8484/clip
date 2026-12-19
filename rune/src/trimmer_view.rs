@@ -23,6 +23,12 @@ pub struct TrimmerView {
     preview: Option<JoinHandle<()>>,
     progress: Option<(bool, f32)>,
 }
+impl Drop for TrimmerView {
+    fn drop(&mut self) {
+        self.player.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 fn pixels(f: DecodedFrame) -> Pixels {
     Pixels::from_rgba(f.width, f.height, rgba(f).bgra)
 }
@@ -82,7 +88,7 @@ impl TrimmerView {
                     t.meta = Some(meta);
                     t.player.range(t.start, t.end)
                 }));
-                let spec = PreviewSpec::scrub(200, 960).with_filmstrip(12, 160);
+                let spec = PreviewSpec::scrub(60, 480).with_filmstrip(12, 160);
                 let result = stream_previews(&path, spec, |batch| {
                     if stop.load(Ordering::Relaxed) {
                         return false;

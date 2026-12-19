@@ -101,7 +101,7 @@ pub fn open_folder(dir: &std::path::Path) {
     let _ = std::process::Command::new(explorer).arg(dir).spawn();
 }
 
-fn explorer_exe() -> Option<std::path::PathBuf> {
+pub(crate) fn explorer_exe() -> Option<std::path::PathBuf> {
     use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
     let mut buf = [0u16; 260];
     let n = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;

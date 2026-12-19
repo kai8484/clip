@@ -30,8 +30,6 @@ pub const TRACK_DIM: u32 = 0x09090BD0;
 
 /// Modal scrim: 62% black, matching `--ui-overlay`.
 pub const OVERLAY: u32 = 0x0000009E;
-/// Text selection wash inside inputs.
-pub const SELECTION: u32 = 0xE4E4E733;
 
 // ---- type scale ---------------------------------------------------------------------------
 
@@ -55,8 +53,6 @@ pub const WINDOW_MIN_HEIGHT: f32 = 240.0;
 
 // ---- fonts --------------------------------------------------------------------------------
 
-/// Shown when the bundled face cannot be registered.
-pub const FALLBACK_FONT_FAMILY: &str = "Segoe UI";
 /// Family name the bundled Google Sans variable font declares (`name` id 1/16).
 ///
 /// The shipped face is the 18pt optical size of the variable font, which is part of the family

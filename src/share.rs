@@ -336,7 +336,7 @@ impl Worker {
             http_err("send request", WinHttpSendRequest(req.0, None, None, 0, total_len, 0))?;
             write_body(req.0, body)?;
             http_err("receive response", WinHttpReceiveResponse(req.0, std::ptr::null_mut()))?;
-            Ok(Reply { status: status_of(req.0)?, body: read_body(req.0) })
+            Ok(Reply { status: status_of(req.0)?, body: read_body(req.0)? })
         }
     }
 
@@ -409,7 +409,8 @@ fn status_of(req: *mut c_void) -> Res<u32> {
     Ok(status)
 }
 
-fn read_body(req: *mut c_void) -> String {
+fn read_body(req: *mut c_void) -> Res<String> {
+    const MAX_BODY: usize = 16 * 1024 * 1024;
     let mut bytes = Vec::new();
     loop {
         let mut available = 0u32;
@@ -418,6 +419,9 @@ fn read_body(req: *mut c_void) -> String {
             break;
         }
         let start = bytes.len();
+        if available as usize > MAX_BODY - start {
+            return Err("Share response exceeds 16 MiB.".into());
+        }
         bytes.resize(start + available as usize, 0);
         let mut read = 0u32;
         // SAFETY: the tail of `bytes` is reserved for `available` bytes of response data.
@@ -428,7 +432,7 @@ fn read_body(req: *mut c_void) -> String {
         }
         bytes.truncate(start + read as usize);
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 // ---- upload --------------------------------------------------------------------------------
@@ -474,7 +478,11 @@ pub fn upload_clip(base_url: &str, upload_key: &str, clip_path: &Path, meta: &Sh
         headers.push("X-Clip-Has-Thumb: 1".to_string());
     }
 
-    let reply = worker.send(w!("PUT"), &format!("/upload/{slug}.mp4"), &headers, Body::File(clip_path))?;
+    let reply = worker.send(w!("PUT"), &format!("/upload/{slug}.mp4"), &headers, Body::File(clip_path));
+    if has_thumb && !reply.as_ref().is_ok_and(|r| r.ok()) {
+        let _ = worker.send(w!("DELETE"), &format!("/admin/thumbnails/{slug}"), &[], Body::Empty);
+    }
+    let reply = reply?;
     let parsed: UploadReply = serde_json::from_str(&reply.body).unwrap_or_default();
     if matches!(reply.status, 401 | 403) {
         return Err("Upload rejected: check Upload key in the Cloudflare tab.".into());
@@ -1041,7 +1049,9 @@ mod tests {
         assert_eq!(hdrop_u32(bytes, 0), 20, "pFiles must point past the 20-byte header");
         let body = &bytes[20..bytes.len() - 4];
         let units: Vec<u16> = body
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16(&units).unwrap()
@@ -1404,7 +1414,7 @@ mod tests {
         let encoded = encode_invite_code("https://clips.example.com", "key").unwrap();
         let raw = encoded.strip_prefix("clip-cf:").unwrap();
         let mut padded = raw.to_string();
-        while padded.len() % 4 != 0 {
+        while !padded.len().is_multiple_of(4) {
             padded.push('=');
         }
         assert_eq!(

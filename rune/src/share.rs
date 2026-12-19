@@ -10,30 +10,29 @@ pub const COPIED_FEEDBACK: Duration = Duration::from_millis(1800);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ShareAction {
-    Busy,
     CopyFile,
     CopyLink,
     ShareLink,
 }
 
-/// Label, action and disabled flag of a clip's share button.
+/// Label, optional action of a clip's share button.
 pub fn share_spec(
     uploading: bool,
     share_configured: bool,
     copied_recently: bool,
     uploaded: bool,
-) -> (&'static str, ShareAction, bool) {
+) -> (&'static str, Option<ShareAction>) {
     if uploading {
-        return ("Uploading…", ShareAction::Busy, true);
+        return ("Uploading…", None);
     }
     if !share_configured {
-        return ("Copy file", ShareAction::CopyFile, false);
+        return ("Copy file", Some(ShareAction::CopyFile));
     }
     if uploaded && copied_recently {
-        return ("Link copied", ShareAction::CopyLink, false);
+        return ("Link copied", Some(ShareAction::CopyLink));
     }
     if uploaded {
-        return ("Copy link", ShareAction::CopyLink, false);
+        return ("Copy link", Some(ShareAction::CopyLink));
     }
-    ("Share link", ShareAction::ShareLink, false)
+    ("Share link", Some(ShareAction::ShareLink))
 }

@@ -361,6 +361,8 @@ pub fn save(cfg: &Config) -> std::io::Result<()> {
 
 /// Atomically writes `config.json` into an arbitrary data folder (used by the installer).
 pub fn save_to(dir: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
+    static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join("config.json.tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(cfg).unwrap_or_default())?;
@@ -393,8 +395,7 @@ mod tests {
 
     #[test]
     fn sanitize_forces_h264() {
-        let mut cfg = Config::default();
-        cfg.codec = VideoCodec::Hevc;
+        let mut cfg = Config { codec: VideoCodec::Hevc, ..Default::default() };
         cfg.sanitize();
         assert_eq!(cfg.codec, VideoCodec::H264);
     }

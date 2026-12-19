@@ -28,9 +28,9 @@ use crate::app::instance::{self, close_instance_mutex};
 use crate::app::keys::hotkey_name;
 use crate::app::state::{
     make_notify, wait_for_update_shutdown, FrontendConfig, MicDevice, RecorderState, RecorderStatus,
-    UpdateManagerState, WindowGeometry,
+    UpdateManagerState,
 };
-use crate::app::{autostart, install, update};
+use crate::app::{autostart, update};
 use crate::config::{self, CaptureMode, Config, GlobalAction};
 use crate::library;
 use crate::log::{app_dir, log};
@@ -741,7 +741,9 @@ impl SharedApp {
         }
         st.cfg.player_volume = vol;
         st.cfg.player_muted = muted;
-        let _ = crate::config::save(&st.cfg);
+        let cfg = st.cfg.clone();
+        drop(st);
+        let _ = crate::config::save(&cfg);
     }
 
     #[must_use]
@@ -853,7 +855,8 @@ impl SharedApp {
     pub fn reveal_clip(&self, path: &str) -> Result<(), String> {
         let output_dir = self.output_dir();
         let clip_path = resolve_clip_in_dir(&output_dir, path)?;
-        std::process::Command::new("explorer")
+        let explorer = crate::ui_kit::window::explorer_exe().ok_or("Could not locate File Explorer.")?;
+        std::process::Command::new(explorer)
             .raw_arg(format!("/select,\"{}\"", clip_path.display()))
             .spawn()
             .map(|_| ())
@@ -888,48 +891,6 @@ impl SharedApp {
         self.lock().cached.autostart = enabled;
         self.emit_state();
         enabled
-    }
-
-    /// Everything the install wizard's command does, except launching the installed copy and
-    /// exiting this one: the shell owns both. `Some((exe, dir))` means the shell has to launch the
-    /// installed executable and stop this process.
-    /// # Errors
-    /// Fails when the install folder is unusable or the executable cannot be copied.
-    pub fn install_app_core(
-        &self,
-        current_exe: &Path,
-        req: &InstallRequest,
-    ) -> Result<Option<Handoff>, String> {
-        let target = PathBuf::from(req.dir.trim());
-        let outcome = install::install_into(
-            current_exe,
-            &target,
-            install::InstallOptions { create_shortcut: req.shortcut, start_with_windows: req.start_with_windows },
-        )?;
-
-        if outcome.mode == install::InstallMode::Copied {
-            return Ok(Some((outcome.installed_exe, outcome.installed_dir)));
-        }
-
-        let cfg = {
-            let mut st = self.lock();
-            st.setup_pending = false;
-            st.cfg.clone_from(&outcome.config);
-            st.running = st.cfg.enabled;
-            st.cached.clips_count = count_clips(&outcome.clips_dir);
-            st.cached.autostart = autostart::enabled();
-            st.sync_tray();
-            st.cfg.clone()
-        };
-        self.spawn_hotkey_thread();
-        if cfg.enabled {
-            self.spawn_recorder_for(cfg);
-        }
-        log("clip installed & started");
-        self.emit_config_and_state();
-        // The setup path skipped the updater (nothing was installed yet); start it now.
-        self.spawn_update_checker();
-        Ok(None)
     }
 
     // ---- in-app updates ----
@@ -1026,9 +987,6 @@ impl SharedApp {
 
     fn auto_restart(&self, info: &update::UpdateInfo) -> Result<String, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        if matches!(info.checksum, update::Checksum::Inline(_)) {
-            return Err("Waiting for the clip.exe.sha256 release asset.".into());
-        }
         let bytes = update::download_verified(info, false)?;
         let shutdown = self.lock().updates.shutdown_handle();
         loop {
@@ -1126,42 +1084,7 @@ impl SharedApp {
     pub fn signal_update_shutdown(&self) {
         self.lock().updates.signal_shutdown();
     }
-
-    // ---- window placement, persisted by the shells ----
-
-    #[must_use]
-    pub fn window_state_path() -> PathBuf {
-        app_dir().join("window.json")
-    }
-
-    #[must_use]
-    pub fn load_window_geo() -> WindowGeometry {
-        std::fs::read_to_string(Self::window_state_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_default()
-    }
-
-    /// Atomic write (temp file + rename, like `clip::config::save_to`). Losing the saved placement
-    /// is never fatal, so failures are ignored. Callers skip it while setup is pending.
-    pub fn save_window_geo(geo: WindowGeometry) {
-        let path = Self::window_state_path();
-        let Some(dir) = path.parent() else { return };
-        if std::fs::create_dir_all(dir).is_err() {
-            return;
-        }
-        let tmp = dir.join("window.json.tmp");
-        let Ok(json) = serde_json::to_string_pretty(&geo) else {
-            return;
-        };
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
-    }
 }
-
-/// `(installed executable, working directory)` of a copy the shell has to launch.
-pub type Handoff = (PathBuf, PathBuf);
 
 /// Everything the gallery needs for one card: its cover PNG bytes and its metadata.
 pub type ClipPreviewPayload = (Option<Vec<u8>>, ClipPreview);
@@ -1196,13 +1119,6 @@ struct ConfigPlan {
     /// Hotkey message thread to wake for a re-registration.
     reload_tid: Option<u32>,
     dir_changed: bool,
-}
-
-/// What the install wizard collected, handed to [`SharedApp::install_app_core`].
-pub struct InstallRequest {
-    pub dir: String,
-    pub shortcut: bool,
-    pub start_with_windows: bool,
 }
 
 /// Runs `body` on a named background thread that owns its own [`SharedApp`] handle.

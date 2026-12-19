@@ -7,11 +7,10 @@ Captures in RAM on GPU (DXGI Desktop Duplication -> D3D11 NV12 -> Media Foundati
 ## Build
 
 ```bash
-cargo build --release --workspace
+cargo +1.99.1 build --release -p clip-rune
 ```
 
-Binary produced:
-- `clip.exe` — tray recorder and settings UI
+The build produces `target/release/clip-rune.exe`, the tray recorder and Rune settings UI. Releases ship it as `clip.exe`.
 
 Data, logs (`data/clip.log`), and saved clips live next to the executable.
 

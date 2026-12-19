@@ -116,10 +116,23 @@ fn wait_for_game(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify) -> std::
     }
 }
 
+// The recorder thread owns these across capture restarts. Recorder::drop joins it.
+#[derive(Default)]
+struct PendingSaves(Vec<std::thread::JoinHandle<()>>);
+
+impl Drop for PendingSaves {
+    fn drop(&mut self) {
+        for handle in self.0.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn thread_main(mut cfg: Config, rx: Receiver<Cmd>, notify: Notify) {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
+    let mut saves = PendingSaves::default();
     let mut target = None;
     loop {
         if cfg.capture_mode == CaptureMode::GamesOnly && target.is_none() {
@@ -128,7 +141,7 @@ fn thread_main(mut cfg: Config, rx: Receiver<Cmd>, notify: Notify) {
                 Err(WaitStop) => break,
             }
         }
-        match session(&mut cfg, &rx, &notify, target.take()) {
+        match session(&mut cfg, &rx, &notify, target.take(), &mut saves) {
             Ok(End::Stop) => break,
             Ok(End::Idle) => continue,
             Ok(End::Restart(m)) => target = Some(m),
@@ -293,13 +306,14 @@ fn drain_commands(
     t0: i64,
     frame_dur: i64,
     notify: &Notify,
+    saves: &mut PendingSaves,
 ) -> Option<End> {
     loop {
         match rx.try_recv() {
             Ok(Cmd::Stop) | Err(TryRecvError::Disconnected) => return Some(End::Stop),
             Ok(Cmd::Save) => {
                 let now = now_100ns() - t0;
-                if save_clip(cfg, buf, enc, au, now, frame_dur, notify) && cfg.sound_on_save {
+                if save_clip(cfg, buf, enc, au, now, frame_dur, notify, saves) && cfg.sound_on_save {
                     sound::play_saved(cfg.sound_volume);
                     au.masks.push((now, now + sound::SAVED_LEN + SOUND_LATENCY));
                 }
@@ -377,7 +391,7 @@ impl Cadence {
 }
 
 /// `restarted`: game monitor that triggered a restart (already opened at its resolution).
-fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Option<HMONITOR>) -> Result<End> {
+fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Option<HMONITOR>, saves: &mut PendingSaves) -> Result<End> {
     // Held for the session only: Media Foundation (and its thread pool) is idle while waiting for a game.
     let _mf = Mf::init();
     let fps = cfg.fps.max(1);
@@ -425,7 +439,7 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
     let mut out = Vec::new();
 
     loop {
-        if let Some(end) = drain_commands(cfg, rx, &mut buf, &enc, &mut au, t0, frame_dur, notify) {
+        if let Some(end) = drain_commands(cfg, rx, &mut buf, &enc, &mut au, t0, frame_dur, notify, saves) {
             return Ok(end);
         }
         let keep = cfg.seconds as i64 * 10_000_000;
@@ -877,6 +891,7 @@ fn save_clip(
     now: i64,
     frame_dur: i64,
     notify: &Notify,
+    saves: &mut PendingSaves,
 ) -> bool {
     let fail = |m: &str| {
         notify(Event::SaveFailed(m.into()));
@@ -901,7 +916,7 @@ fn save_clip(
             log("black clip: \"Games only\" mode did not detect a fullscreen game");
         }
     }
-    queue_clip(cfg, enc, pk, base, end, au, frame_dur, notify)
+    queue_clip(cfg, enc, pk, base, end, au, frame_dur, notify, saves)
 }
 
 /// Hands a finished packet list to the save thread: it claims the clip name, mixes audio and muxes.
@@ -914,6 +929,7 @@ fn queue_clip(
     au: &AudioState,
     frame_dur: i64,
     notify: &Notify,
+    saves: &mut PendingSaves,
 ) -> bool {
     let Some(video_type) = enc.type_blob() else { return false };
     // Cheap snapshots only: PCM windows, mixer settings, cue masks.
@@ -943,7 +959,11 @@ fn queue_clip(
         }
     });
     match spawn {
-        Ok(_) => true,
+        Ok(handle) => {
+            saves.0.retain(|h| !h.is_finished());
+            saves.0.push(handle);
+            true
+        }
         Err(e) => {
             notify(Event::SaveFailed(format!("couldn't start the save thread: {e}")));
             false

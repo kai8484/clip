@@ -926,6 +926,9 @@ async function handleAdmin(request, env, ctx, url) {
     }
     return adminDeleteClips(env, ctx, url, auth);
   }
+  if (path.startsWith("/admin/thumbnails/") && request.method === "DELETE") {
+    return adminDeleteClip(env, ctx, url, auth, path.slice("/admin/thumbnails/".length), true);
+  }
   if (path.startsWith("/admin/clips/")) {
     if (request.method !== "DELETE") {
       return methodNotAllowed("DELETE");
@@ -1090,7 +1093,7 @@ async function adminDeleteClips(env, ctx, url, auth) {
 
 // Deletes one clip's video and thumbnail. Friends may only remove objects they own; the owner may
 // remove any clip.
-async function adminDeleteClip(env, ctx, url, auth, rawSlug) {
+async function adminDeleteClip(env, ctx, url, auth, rawSlug, thumbnailOnly = false) {
   let slug;
   try {
     slug = decodeURIComponent(rawSlug);
@@ -1102,7 +1105,7 @@ async function adminDeleteClip(env, ctx, url, auth, rawSlug) {
   }
 
   const keys = (await listAllObjects(env))
-    .filter((obj) => obj.key === `${slug}.mp4` || obj.key === `${slug}.png`)
+    .filter((obj) => (!thumbnailOnly && obj.key === `${slug}.mp4`) || obj.key === `${slug}.png`)
     .filter((obj) => auth.role === "owner" || objectOwner(obj) === auth.ownerId)
     .map((obj) => obj.key);
 

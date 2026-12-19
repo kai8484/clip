@@ -599,7 +599,7 @@ impl PlayerView {
                 .child(
                     Self::icon_button(speaker, if self.muted { "Unmute" } else { "Mute" })
                         .on_press(|s: &mut ShellView| {
-                            s.change_audio(None);
+                            s.change_audio(None, true);
                             if let Some(v) = s.media() {
                                 v.popover = true;
                             }
@@ -629,7 +629,10 @@ impl PlayerView {
                     .cursor(rune::Cursor::Pointer)
                     .drag_threshold(0.)
                     .on_drag(|s: &mut ShellView, d, _| {
-                        s.change_audio(Some(((103. - d.y) / 88.).clamp(0., 1.)))
+                        s.change_audio(
+                            Some(((103. - d.y) / 88.).clamp(0., 1.)),
+                            d.phase == rune::Phase::Up,
+                        )
                     }),
             );
         }
@@ -769,7 +772,7 @@ impl ShellView {
             }
         }
     }
-    fn change_audio(&mut self, volume: Option<f32>) {
+    fn change_audio(&mut self, volume: Option<f32>, persist: bool) {
         let Some(v) = self.media() else { return };
         if let Some(x) = volume {
             v.volume = x;
@@ -781,6 +784,9 @@ impl ShellView {
             }
         }
         v.audio();
+        if !persist {
+            return;
+        }
         let (x, m) = (v.volume, v.muted);
         if let Some(core) = &self.core {
             core.set_player_audio(x, m)
@@ -793,7 +799,7 @@ impl ShellView {
         match k {
             Key::Escape => self.close_media(),
             Key::Text(x) if x == " " => self.toggle_play(),
-            Key::Text(x) if x.eq_ignore_ascii_case("m") => self.change_audio(None),
+            Key::Text(x) if x.eq_ignore_ascii_case("m") => self.change_audio(None, true),
             Key::Left | Key::Right if self.player.is_some() => {
                 let v = self.player.as_mut().unwrap();
                 v.seek(if *k == Key::Left {

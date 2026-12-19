@@ -36,8 +36,6 @@ icons! {
  Pause => "M5 2v12M11 2v12",
  Close => "M3 3l10 10M13 3L3 13",
  Minimize => "M2 8h12",
- Refresh => "M14 7a6 6 0 1 0-1 5M14 2v5H9",
  Check => "M2 8l4 4 8-9",
- Copy => "M6 6h8v8H6Z M3 10H2V2h8v1",
  Share => "M8 10V1M4 5l4-4 4 4M3 8H2v6h12V8h-1"
 }

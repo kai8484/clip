@@ -749,8 +749,7 @@ fn github_digest_does_not_bypass_sidecar_verification() {
 
 #[test]
 fn pending_save_alone_delays_restart() {
-    let mut activity = UpdateActivity::default();
-    activity.saves = 1;
+    let mut activity = UpdateActivity { saves: 1, ..Default::default() };
     assert!(!activity.claim_restart());
     activity.saves = 0;
     assert!(activity.claim_restart());

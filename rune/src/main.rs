@@ -98,7 +98,11 @@ fn main() {
     let app = App::new(spec)
         .on_close(|s, _| {
             s.cancel_capture();
-            s.close_media()
+            s.close_media();
+            s.max_height.take();
+            if let Some(core) = &s.core {
+                core.release_idle_gpu();
+            }
         })
         .window_options(WindowOptions::default().borderless(true).resizable(false));
     // Tooling must never acquire the instance mutex, relocate the binary or start recording.

@@ -680,7 +680,7 @@ mod tests {
         downmix_to_stereo(&src, &weights, &mut out);
 
         let mut want = Vec::new();
-        for f in src.chunks_exact(6) {
+        for f in src.as_chunks::<6>().0 {
             let (mut l, mut r) = (0.0f32, 0.0f32);
             for (x, (gl, gr)) in f.iter().zip(&weights) {
                 l += x * gl;

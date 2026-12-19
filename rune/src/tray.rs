@@ -50,7 +50,7 @@ pub fn create(
         // Run recorder and shutdown actions on the thread that acquired the instance mutex.
         let core = core.clone();
         let window = h.clone();
-        h.update(move |_, _| {
+        h.update(move |shell, _| {
             let id = match event {
                 TrayEvent::Activate { .. } => "open",
                 TrayEvent::Menu(ref id) => id.as_str(),
@@ -69,6 +69,10 @@ pub fn create(
                     cfg.sanitize();
                     let _ = config::save(&cfg);
                     core.apply_config(cfg, None);
+                }
+                "exit" if core.lock().running => {
+                    window.open();
+                    shell.confirm(crate::modals::ConfirmAction::Quit);
                 }
                 "exit" => core.shutdown_core(),
                 _ => {}

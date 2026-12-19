@@ -1,5 +1,5 @@
 use crate::{icons::Icon, theme::*};
-use rune::{col, el, row, text, Color, El, SecretInput, TextEdit};
+use rune::{col, el, row, text, Color, El, TextEdit};
 use std::rc::Rc;
 use Color as C;
 
@@ -30,7 +30,6 @@ pub enum Button {
     Ghost,
     DestructiveGhost,
     SolidDanger,
-    Danger,
 }
 pub enum ButtonSize {
     Regular,
@@ -58,7 +57,7 @@ pub fn sized_button<S: 'static>(
         Button::Primary => (C::srgb(ACCENT), C::srgb(ACCENT_HOVER), BG),
         Button::Secondary => (C::srgb(CONTROL), C::srgb(CONTROL_HOVER), TEXT),
         Button::Ghost => (C::TRANSPARENT, C::srgb(CONTROL_HOVER), MUTED),
-        Button::DestructiveGhost | Button::Danger => (C::TRANSPARENT, rgba(DANGER_HOVER), DANGER),
+        Button::DestructiveGhost => (C::TRANSPARENT, rgba(DANGER_HOVER), DANGER),
         Button::SolidDanger => (C::srgb(DANGER), C::srgb(DANGER_SOLID_HOVER), ON_DANGER),
     };
     let mut b = row()
@@ -304,26 +303,6 @@ pub fn reveal_button<S: 'static>(shown: bool, press: impl Fn(&mut S) + 'static) 
                 .group_color(C::srgb(TEXT)),
         )
         .on_press(press)
-}
-
-pub fn masked_input<S: 'static>(edit: &SecretInput, access: fn(&mut S) -> &mut SecretInput) -> El {
-    row()
-        .gap(4.)
-        .child(
-            rune::secret_input(edit, style(FS_MD))
-                .on_secret_edit(access)
-                .border(1., rgba(BORDER))
-                .focus_ring(1., -1., rgba(FOCUS_BORDER))
-                .focus_ring_always()
-                .color(C::srgb(TEXT))
-                .fill(C::srgb(CONTROL))
-                .px(8.)
-                .h(30.)
-                .radius(RADIUS),
-        )
-        .child(reveal_button(edit.is_revealed(), move |s: &mut S| {
-            access(s).toggle_visibility();
-        }))
 }
 
 pub fn tooltip(child: El, label: &str) -> El {

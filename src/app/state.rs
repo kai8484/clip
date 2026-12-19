@@ -1,7 +1,5 @@
-//! Pure application state: serializable payloads shared with the UI, window geometry, the update
+//! Pure application state: serializable payloads shared with the UI, the update
 //! manager and the small helpers computed from [`Config`].
-//!
-//! No Tauri types live here, so both the Tauri shell and a future GPUI shell can use them.
 
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -147,16 +145,6 @@ impl FrontendConfig {
     pub fn audio_enabled(&self, channel: AudioChannel) -> bool {
         self.audio_channels.contains(channel)
     }
-}
-
-/// Placement of the `main` window plus the last fitted content height, persisted in
-/// `data\window.json` so the window reopens where it was closed and is pre-sized before it is
-/// ever shown.
-#[derive(Default, Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct WindowGeometry {
-    pub x: Option<i32>,
-    pub y: Option<i32>,
-    pub clips_height: Option<f64>,
 }
 
 /// Update state shared by the background checker, the commands and the webview.

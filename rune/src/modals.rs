@@ -94,7 +94,6 @@ impl Dialog {
                     ConfirmAction::Quit => (
                         "Quit clip?",
                         concat!(
-                            "Recording stops and everything closes.\n\n",
                             "Recording stops and this window closes. Anything you haven't saved as a clip yet is lost.\n\n",
                             "If you only want to close the window, use the X: clip keeps recording in the background."
                         ).into(),

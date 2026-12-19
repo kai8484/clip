@@ -215,7 +215,7 @@ impl ShellView {
             ))
         }
     }
-    pub(crate) fn share_spec(&self, c: &ClipEntry) -> (&'static str, ShareAction, bool) {
+    pub(crate) fn share_spec(&self, c: &ClipEntry) -> (&'static str, Option<ShareAction>) {
         share::share_spec(
             c.uploading,
             self.config
@@ -229,11 +229,10 @@ impl ShellView {
         )
     }
     fn share_clip(&mut self, c: ClipEntry) {
-        let action = self.share_spec(&c).1;
-        let path = c.path.clone();
-        if action == ShareAction::Busy {
+        let Some(action) = self.share_spec(&c).1 else {
             return;
-        }
+        };
+        let path = c.path.clone();
         self.clip_job(
             move |core| match action {
                 ShareAction::CopyFile => core.copy_clip_file(&c.path),
@@ -250,7 +249,6 @@ impl ShellView {
                         Err("Could not copy the link".into())
                     }
                 }),
-                ShareAction::Busy => Ok(()),
             },
             move |s, result| {
                 if let Err(e) = result {
@@ -302,7 +300,7 @@ impl ShellView {
             .fill(C::srgb(CONTROL))
             .gap(6.);
         b = if wide {
-            b.grow(1.).px(8.).child(label(title))
+            b.px(8.).child(label(title))
         } else {
             b.w(24.).hover_group().child(
                 icon.render(15., if icon == Icon::Delete { DANGER } else { MUTED })
@@ -556,8 +554,8 @@ impl ShellView {
                 (
                     Icon::Share,
                     match self.share_spec(c) {
-                        (_, ShareAction::ShareLink, _) => "Share & copy link",
-                        (title, _, _) => title,
+                        (_, Some(ShareAction::ShareLink)) => "Share & copy link",
+                        (title, _) => title,
                     },
                 ),
                 (Icon::FolderOpen, "View in File Explorer"),

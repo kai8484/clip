@@ -258,6 +258,7 @@ impl ShellView {
                                 },
                                 muted,
                             )
+                            .on_focus_lost(|s: &mut Self, _| s.save_key())
                             .on_submit(|s: &mut Self, _| s.save_key())
                             .w(0.)
                             .min_w(0.)

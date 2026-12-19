@@ -28,6 +28,7 @@ pub struct ShellView {
     pub settings: crate::settings_view::SettingsView,
     pub cloud: crate::cloudflare_view::CloudflareView,
     tab: usize,
+    pub(crate) max_height: std::cell::OnceCell<f32>,
     page_height: f32,
     fitted_height: Option<f32>,
     revision: u64,
@@ -155,6 +156,7 @@ impl ShellView {
                     }
                     s.cancel_capture();
                     s.tab = i;
+                    s.max_height.take();
                     s.page_height = 0.;
                     if i == 1 {
                         s.load_mics()
@@ -390,6 +392,8 @@ impl ShellView {
             .child(self.titlebar());
         root = if let Some(c) = &self.trimmer {
             root.child(c.view(w))
+        } else if self.player.is_some() {
+            root
         } else if self.tab == 0 {
             root.child(self.toolbar()).child(self.gallery(w))
         } else if self.tab == 1 {
@@ -403,7 +407,7 @@ impl ShellView {
             } else {
                 TITLEBAR_HEIGHT + self.page_height + if self.tab == 0 { TOOLBAR_HEIGHT } else { 0. }
             };
-            let target = height.clamp(WINDOW_MIN_HEIGHT, max_window_height());
+            let target = height.clamp(WINDOW_MIN_HEIGHT, *self.max_height.get_or_init(max_window_height));
             if self
                 .fitted_height
                 .is_none_or(|last| (target - last).abs() >= 0.5)
@@ -430,6 +434,29 @@ impl ShellView {
         }
         if let Some(menu) = self.context_menu(w, h) {
             root = root.child(menu)
+        }
+        if let Some(message) = &self.error {
+            root = root.child(
+                row()
+                    .absolute(0., TITLEBAR_HEIGHT)
+                    .w(w)
+                    .h(TOOLBAR_HEIGHT)
+                    .center_y()
+                    .px(INSET)
+                    .gap(GAP)
+                    .fill(C::srgb(SURFACE))
+                    .child(
+                        label(message)
+                            .color(C::srgb(DANGER))
+                            .min_w(0.)
+                            .grow(1.)
+                            .truncate()
+                            .help(message.clone()),
+                    )
+                    .child(sized_button("×", DestructiveGhost, Toolbar, false, |s: &mut Self| {
+                        s.error = None;
+                    })),
+            );
         }
         if let Some(dialog) = &self.dialog {
             root = root.child(dialog.render())
