@@ -356,6 +356,34 @@ impl ShellView {
         let (w, h) = cx.window_size();
         // Reduced motion still fades colours and opacity. Hover has its own curves.
         let mut root = col()
+            .key("shell-root")
+            .on_mount(|shell: &mut Self, _| {
+                if shell.handle.is_none() {
+                    return;
+                }
+                use windows::Win32::{
+                    Graphics::Dwm::{
+                        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
+                    },
+                    UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId},
+                };
+                let title = windows::core::HSTRING::from(crate::TITLE);
+                // Only style our own window. Older Windows versions ignore this preference.
+                unsafe {
+                    let Ok(hwnd) = FindWindowW(None, &title) else { return };
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid == std::process::id() {
+                        let corners = DWMWCP_ROUNDSMALL;
+                        let _ = DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_WINDOW_CORNER_PREFERENCE,
+                            std::ptr::from_ref(&corners).cast(),
+                            std::mem::size_of_val(&corners) as u32,
+                        );
+                    }
+                }
+            })
             .instant_changes()
             .instant_entrances()
             .motion(rune::Spring::NONE)
