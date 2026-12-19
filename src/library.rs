@@ -15,7 +15,7 @@ use windows::core::{Interface, GUID, HSTRING, PROPVARIANT};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11Multithread, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11CreateDevice, ID3D11Multithread, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
 };
 use windows::Win32::Media::MediaFoundation::{
@@ -262,8 +262,6 @@ pub(crate) unsafe fn reader(
 /// `ID3D11Multithread::SetMultithreadProtected` set, so decoders on any thread can share it.
 struct SharedMgr {
     mgr: IMFDXGIDeviceManager,
-    /// The device behind `mgr`, kept so callers can copy decoded textures into a staging texture.
-    device: ID3D11Device,
 }
 unsafe impl Send for SharedMgr {}
 
@@ -277,22 +275,13 @@ fn d3d_slot() -> &'static Mutex<Option<SharedMgr>> {
 
 /// Shared GPU device manager, created on first use.
 pub(crate) fn d3d_manager() -> Result<IMFDXGIDeviceManager> {
-    with_d3d(|shared| shared.mgr.clone())
-}
-
-/// The D3D11 device behind `d3d_manager`, for callers that read decoded textures back themselves.
-pub(crate) fn d3d_device() -> Result<ID3D11Device> {
-    with_d3d(|shared| shared.device.clone())
-}
-
-/// Runs `f` on the shared device and manager, creating them on first use.
-fn with_d3d<T>(f: impl FnOnce(&SharedMgr) -> T) -> Result<T> {
     let mut slot = d3d_slot().lock().unwrap_or_else(PoisonError::into_inner);
-    if slot.is_none() {
-        let (mgr, device) = unsafe { create_d3d_manager() }?;
-        *slot = Some(SharedMgr { mgr, device });
+    if let Some(shared) = slot.as_ref() {
+        return Ok(shared.mgr.clone());
     }
-    Ok(f(slot.as_ref().expect("slot filled just above")))
+    let mgr = unsafe { create_d3d_manager() }?;
+    *slot = Some(SharedMgr { mgr: mgr.clone() });
+    Ok(mgr)
 }
 
 /// Drops the cached device after a failed decode so a reset device or a driver restart recovers
@@ -311,7 +300,7 @@ pub fn release_d3d_manager() {
 }
 
 /// GPU device for Media Foundation: decode and scale without going through the CPU.
-unsafe fn create_d3d_manager() -> Result<(IMFDXGIDeviceManager, ID3D11Device)> {
+unsafe fn create_d3d_manager() -> Result<IMFDXGIDeviceManager> {
     let mut device = None;
     unsafe {
         D3D11CreateDevice(
@@ -334,7 +323,7 @@ unsafe fn create_d3d_manager() -> Result<(IMFDXGIDeviceManager, ID3D11Device)> {
     unsafe { MFCreateDXGIDeviceManager(&raw mut token, &raw mut mgr) }?;
     let mgr = mgr.ok_or_else(|| anyhow!("no DXGI device manager"))?;
     unsafe { mgr.ResetDevice(&device, token) }?;
-    Ok((mgr, device))
+    Ok(mgr)
 }
 
 pub(crate) unsafe fn seek(r: &IMFSourceReader, t: i64) -> Result<()> {

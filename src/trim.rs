@@ -2,39 +2,27 @@
 //! decoded video/audio reader for the in-app player, WASAPI playback output, and a frame-accurate
 //! H.264 + AAC export.
 //!
-//! Everything decodes through `IMFSourceReader`: playback asks the shared D3D11 device for
-//! hardware decode and reads each frame back through one reusable staging texture (falling back to
-//! CPU RGB32 whenever the driver refuses), previews decode CPU RGB32, and export decodes NV12 and
-//! encodes through `IMFSinkWriter`, reusing the D3D11 device manager the clip library already
-//! keeps: hardware H.264 encoders only take part when Media Foundation is allowed to use them.
+//! Playback decodes through a software Media Foundation reader into recycled BGRA buffers.
+//! Export can use the shared D3D11 manager for NV12 decode and H.264 encoding.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_STAGING,
-};
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_SAMPLE_DESC,
-};
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
 use windows::Win32::Media::MediaFoundation::{
-    eAVEncH264VProfile_High, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType,
+    eAVEncH264VProfile_High, IMFDXGIDeviceManager, IMFMediaType,
     IMFSample, IMFSinkWriter, IMFSourceReader, MFCreateAttributes, MFCreateMediaType,
     MFCreateSinkWriterFromURL, MFMediaType_Video, MFTranscodeContainerType_MPEG4,
     MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
     MF_E_TOPO_CODEC_NOT_FOUND, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
     MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_SA_D3D11_AWARE, MF_SA_D3D11_BINDFLAGS, MF_SINK_WRITER_D3D_MANAGER,
+    MF_SINK_WRITER_D3D_MANAGER,
     MF_SINK_WRITER_DISABLE_THROTTLING, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE, MF_TRANSCODE_CONTAINERTYPE,
@@ -188,23 +176,11 @@ struct BgraReader {
     /// frame pays for a per-pixel alpha fix (`None` until then).
     opaque: Option<bool>,
     spare: Vec<u8>,
-    /// Set while the decoder hands back D3D11 textures; `None` means samples arrive in system
-    /// memory (a CPU decoder, or a driver that refused D3D11 output).
-    staging: Option<Staging>,
 }
 
 impl BgraReader {
     /// Switches an open reader to RGB32 output at `w`x`h`.
     fn new(r: IMFSourceReader, w: u32, h: u32) -> Result<Self, String> {
-        Self::with_output(r, w, h, false)
-    }
-
-    /// Switches an open hardware reader to RGB32 output at `w`x`h`, asking for D3D11 textures.
-    fn new_hw(r: IMFSourceReader, w: u32, h: u32) -> Result<Self, String> {
-        Self::with_output(r, w, h, true)
-    }
-
-    fn with_output(r: IMFSourceReader, w: u32, h: u32, d3d: bool) -> Result<Self, String> {
         if w == 0 || h == 0 {
             return Err("The file has no decodable video.".into());
         }
@@ -215,13 +191,6 @@ impl BgraReader {
             t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(err)?;
             t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).map_err(err)?;
             t.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h)).map_err(err)?;
-            if d3d {
-                // Ask the reader for D3D11 textures instead of system-memory samples, so each
-                // frame is one `CopyResource` into a reusable staging texture rather than a fresh
-                // readback buffer the decoder has to allocate.
-                t.SetUINT32(&MF_SA_D3D11_AWARE, 1).map_err(err)?;
-                t.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_SHADER_RESOURCE.0 as u32).map_err(err)?;
-            }
             r.SetCurrentMediaType(VIDEO, None, &t).map_err(err)?;
         }
         let mut reader = Self {
@@ -231,12 +200,8 @@ impl BgraReader {
             stride: w.saturating_mul(4).cast_signed(),
             spare: Vec::new(),
             opaque: None,
-            staging: None,
         };
         reader.refresh()?;
-        if d3d && (reader.w, reader.h) == (w, h) {
-            reader.staging = Staging::new();
-        }
         Ok(reader)
     }
 
@@ -284,14 +249,7 @@ impl BgraReader {
             if pts < target {
                 continue;
             }
-            let (w, h) = (self.w, self.h);
-            let frame = self.staging.as_mut().and_then(|st| st.read(w, h, &sample, &mut self.opaque, &mut self.spare));
-            if frame.is_none() && self.staging.is_some() {
-                // System-memory samples after all: stop paying for the texture hand-off.
-                self.staging = None;
-            }
-            let bgra = frame
-                .or_else(|| sample_bgra(&sample, self.w, self.h, self.stride, &mut self.opaque, &mut self.spare))
+            let bgra = sample_bgra(&sample, self.w, self.h, self.stride, &mut self.opaque, &mut self.spare)
                 .ok_or_else(|| "decoded frame is shorter than its dimensions".to_string())?;
             return Ok(Some(Frame { pts, bgra }));
         }
@@ -325,101 +283,6 @@ fn sample_bgra(s: &IMFSample, w: u32, h: u32, stride: i32, opaque: &mut Option<b
     })
     .ok()?
     .flatten()
-}
-
-/// The single system-memory texture every GPU-decoded frame is copied into.
-///
-/// Media Foundation would otherwise hand back a fresh readback buffer per frame; copying into one
-/// staging texture this side owns keeps the per-frame work to a subresource copy and a map.
-struct Staging {
-    device: ID3D11Device,
-    ctx: ID3D11DeviceContext,
-    /// The reusable staging texture, with the `(width, height, format)` it was created for.
-    /// Decoders hand back `B8G8R8X8` for RGB32, which cannot be copied into a `B8G8R8A8` staging
-    /// texture, so the format follows whatever the first frame reports.
-    owned: Option<(ID3D11Resource, u32, u32, DXGI_FORMAT)>,
-}
-
-impl Staging {
-    fn new() -> Option<Self> {
-        let device = library::d3d_device().ok()?;
-        let ctx = unsafe { device.GetImmediateContext() }.ok()?;
-        Some(Self { device, ctx, owned: None })
-    }
-
-    /// Copies one decoded texture into the staging texture and reads it back as top-down BGRA.
-    /// `None` when the sample is not a D3D11 texture this can read, so the caller falls back to
-    /// system memory.
-    fn read(&mut self, w: u32, h: u32, sample: &IMFSample, opaque: &mut Option<bool>, spare: &mut Vec<u8>) -> Option<Vec<u8>> {
-        let buffer = unsafe { sample.GetBufferByIndex(0) }.ok()?;
-        let (texture, sub, desc) = dxgi_texture(&buffer)?;
-        if (desc.Width, desc.Height) != (w, h) {
-            // The texture disagrees with the negotiated type: leave it to the system-memory path.
-            return None;
-        }
-        let format = desc.Format;
-        let staging = self.staging(w, h, format)?;
-        unsafe { self.ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, &texture, sub, None) };
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        let map = unsafe { self.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped)) };
-        let row = w as usize * 4;
-        let pitch = mapped.RowPitch as usize;
-        let frame = (map.is_ok() && !mapped.pData.is_null() && pitch >= row).then(|| {
-            // SAFETY: `h` rows of at least `row` bytes are mapped for reading at `pData`.
-            let bgra = unsafe { copy_rows(mapped.pData.cast::<u8>(), pitch, row, h as usize, std::mem::take(spare)) };
-            finish_frame(bgra, opaque)
-        });
-        unsafe { self.ctx.Unmap(&staging, 0) };
-        frame
-    }
-
-    /// The staging texture for these frame dimensions, created once and reused.
-    fn staging(&mut self, w: u32, h: u32, format: DXGI_FORMAT) -> Option<ID3D11Resource> {
-        if let Some((texture, ow, oh, oformat)) = &self.owned {
-            if (*ow, *oh, *oformat) == (w, h, format) {
-                return Some(texture.clone());
-            }
-        }
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: w,
-            Height: h,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut texture = None;
-        unsafe { self.device.CreateTexture2D(&desc, None, Some(&raw mut texture)) }.ok()?;
-        let texture: ID3D11Resource = texture?.cast().ok()?;
-        self.owned = Some((texture.clone(), w, h, format));
-        Some(texture)
-    }
-}
-
-/// The D3D11 texture behind a Media Foundation buffer, the subresource holding the frame, and the
-/// texture's description (only `B8G8R8X8`/`B8G8R8A8` 4-byte formats can be read back as BGRA).
-fn dxgi_texture(buffer: &IMFMediaBuffer) -> Option<(ID3D11Resource, u32, D3D11_TEXTURE2D_DESC)> {
-    let dxgi = buffer.cast::<IMFDXGIBuffer>().ok()?;
-    let sub = unsafe { dxgi.GetSubresourceIndex() }.ok()?;
-    let mut raw = std::ptr::null_mut();
-    unsafe { dxgi.GetResource(&ID3D11Texture2D::IID, &raw mut raw) }.ok()?;
-    if raw.is_null() {
-        return None;
-    }
-    // SAFETY: `GetResource` returned an owned reference to the decoder's texture.
-    let texture = unsafe { ID3D11Texture2D::from_raw(raw) };
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    unsafe { texture.GetDesc(&raw mut desc) };
-    // Only the four-byte BGRA layouts `RGB32` decodes to can be read back as pixels.
-    match desc.Format {
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8X8_UNORM => {}
-        _ => return None,
-    }
-    Some((texture.cast().ok()?, sub, desc))
 }
 
 /// Forces opaque alpha on a frame, learning once whether the decoder already does it.
@@ -497,38 +360,14 @@ fn gpu_bgra(path: &Path, w: u32, h: u32) -> Option<BgraReader> {
     BgraReader::new(r, w, h).ok()
 }
 
-/// Opens a decoder for playback with hardware decode first.
-///
-/// The hardware path (`MF_SOURCE_READER_D3D_MANAGER` + `MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS`,
-/// both set by `library::reader`) runs the video decoder and the RGB32 conversion/scaling on the
-/// GPU instead of the CPU, which is what keeps a software H.264 decode from pinning two cores
-/// during playback. Any refusal — no D3D11 device, a driver that rejects the codec, or RGB32 output
-/// it will not produce — falls back to the CPU reader the preview passes use.
-fn open_bgra_hw(path: &Path, max_w: u32) -> Result<(BgraReader, Probe), String> {
-    if let Some(video) = gpu_bgra_hw(path, max_w) {
-        return Ok(video);
-    }
-    let (pr, r) = library::probe(path).map_err(|e| e.to_string())?;
+/// Keep playback in system memory, without the DXVA manager used for export.
+fn open_playback(path: &Path, max_w: u32) -> Result<(BgraReader, Probe), String> {
+    let (pr, r) = library::probe_with_decode(path, library::Decode::Scaled).map_err(|e| e.to_string())?;
     let (w, h) = fit(pr.width, pr.height, max_w.max(2));
     if w == 0 || h == 0 {
         return Err("The file has no decodable video.".into());
     }
     Ok((BgraReader::new(r, w, h)?, pr))
-}
-
-/// Hardware playback decode on the shared D3D11 device manager, `None` when it is unavailable.
-///
-/// `Decode::Scaled` asks for advanced video processing without the low-latency hint, which is the
-/// combination hardware decoders accept for frame-by-frame playback.
-fn gpu_bgra_hw(path: &Path, max_w: u32) -> Option<(BgraReader, Probe)> {
-    let mgr = library::d3d_manager().ok()?;
-    let r = unsafe { library::reader(path, library::Decode::Scaled, Some(&mgr)) }.ok()?;
-    let (pr, r) = library::probe_reader(r).ok()?;
-    let (w, h) = fit(pr.width, pr.height, max_w.max(2));
-    if w == 0 || h == 0 || pr.duration <= 0 {
-        return None;
-    }
-    Some((BgraReader::new_hw(r, w, h).ok()?, pr))
 }
 
 // --- Filmstrip & scrub previews ----------------------------------------------------------
@@ -806,16 +645,13 @@ impl ClipPlayerReader {
 
     /// Opens playback decoded at most `max_width` pixels wide, keeping the aspect ratio.
     ///
-    /// The size is applied to the reader's RGB32 output type, so the video processor scales
-    /// NV12 -> BGRA straight into a staging texture of that size: a caller showing the clip in a
-    /// narrow surface (the player modal) pays only for the pixels it can display in the per-frame
-    /// readback, the CPU row copy and the texture upload.
+    /// Media Foundation scales and converts to RGB32 at the display size before the row copy.
     ///
     /// # Errors
     /// Fails when the clip has no decodable video.
     pub fn open_scaled(path: &Path, max_width: u32) -> Result<Self, String> {
         let mf = Mf::init();
-        let (video, probe) = open_bgra_hw(path, max_width.clamp(2, PLAYER_MAX_WIDTH))?;
+        let (video, probe) = open_playback(path, max_width.clamp(2, PLAYER_MAX_WIDTH))?;
         Ok(Self { video, audio: audio_reader(path), duration_ms: ms_of(probe.duration), _mf: mf })
     }
 
