@@ -207,7 +207,22 @@ impl ShellView {
                 .hover_group()
                 .hover_fill(C::srgb(CONTROL_HOVER))
                 .child(Icon::Minimize.render(15., MUTED).group_color(C::srgb(TEXT)))
-                .on_press(|_: &mut Self, tx: &mut Tx| tx.minimize()),
+                .on_press(|s: &mut Self| {
+                    if s.handle.is_none() {
+                        return;
+                    }
+                    use windows::Win32::UI::{
+                        Input::KeyboardAndMouse::GetActiveWindow,
+                        WindowsAndMessaging::{ShowWindow, SW_MINIMIZE},
+                    };
+                    // The titlebar click runs on the active window's UI thread.
+                    unsafe {
+                        let hwnd = GetActiveWindow();
+                        if !hwnd.is_invalid() {
+                            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                        }
+                    }
+                }),
         )
         .child(
             el().size(28., 28.)

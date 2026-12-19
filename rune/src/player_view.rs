@@ -26,7 +26,7 @@ const AUDIO_HEADROOM_MS: f64 = 60.;
 enum PlaybackCommand {
     Play,
     Pause,
-    Seek(u64),
+    Seek(u64, u64),
     SetMuted(bool),
     SetVolume(f32),
     SetRange(u64, u64),
@@ -183,7 +183,9 @@ impl Player {
             }
             self.pause(audio);
             self.playhead_ms = self.duration_ms;
-            tx.update(|v| {
+            let generation = tx.generation.get();
+            tx.update(move |v| {
+                if v.dragging || generation != v.generation { return; }
                 v.playing = false;
                 v.pos = v.duration;
             });
@@ -222,7 +224,8 @@ impl Player {
         pending_seek: &mut Option<u64>,
     ) -> bool {
         match command {
-            PlaybackCommand::Seek(target) => {
+            PlaybackCommand::Seek(target, generation) => {
+                tx.generation.set(generation);
                 *pending_seek = Some(target);
             }
             PlaybackCommand::Play => {
@@ -380,7 +383,9 @@ struct Output {
     handle: AppHandle<ShellView>,
     editor: bool,
     stop: Arc<AtomicBool>,
-    latest: Arc<std::sync::Mutex<Option<DecodedFrame>>>,
+    // Stamp frames when the decoder consumes a seek, before the UI callback runs.
+    generation: std::cell::Cell<u64>,
+    latest: Arc<std::sync::Mutex<Option<(u64, DecodedFrame)>>>,
 }
 impl Output {
     fn update(&self, f: impl FnOnce(&mut PlayerView) + Send + 'static) {
@@ -395,6 +400,7 @@ impl Output {
     }
     fn fail(&self, e: String) {
         self.update(move |v| {
+            v.seeking = false;
             v.error = Some(e);
             v.playing = false
         })
@@ -402,15 +408,16 @@ impl Output {
     // Keep just the newest frame if the UI falls behind the decoder.
     fn frame(&self, f: DecodedFrame) {
         let f = rgba(f);
-        if self.latest.lock().unwrap().replace(f).is_some() {
+        if self.latest.lock().unwrap().replace((self.generation.get(), f)).is_some() {
             return;
         }
         let latest = self.latest.clone();
         self.update(move |v| {
-            let Some(f) = latest.lock().unwrap().take() else {
+            let Some((generation, f)) = latest.lock().unwrap().take() else {
                 return;
             };
-            if !v.dragging {
+            if !v.dragging && generation == v.generation {
+                v.seeking = false;
                 v.pos = f.pts_ms;
                 v.opening = false;
                 v.pixels.replace(f.width, f.height, f.bgra);
@@ -425,6 +432,8 @@ pub struct PlayerView {
     pub pos: u64,
     opening: bool,
     pub pixels: Pixels,
+    generation: u64,
+    pub seeking: bool,
     pub dragging: bool,
     playing: bool,
     volume: f32,
@@ -454,6 +463,8 @@ impl PlayerView {
             pos: 0,
             opening: true,
             pixels: Pixels::from_rgba(1, 1, vec![0; 4]),
+            generation: 0,
+            seeking: false,
             dragging: false,
             playing: false,
             volume,
@@ -483,6 +494,7 @@ impl PlayerView {
             handle,
             editor,
             stop: stop.clone(),
+            generation: Default::default(),
             latest: Default::default(),
         };
         let path = v.clip.path.clone();
@@ -514,7 +526,9 @@ impl PlayerView {
     }
     pub fn seek(&mut self, t: u64) {
         self.pos = t.min(self.duration);
-        self.send(PlaybackCommand::Seek(self.pos))
+        self.generation = self.generation.wrapping_add(1);
+        self.seeking = true;
+        self.send(PlaybackCommand::Seek(self.pos, self.generation))
     }
     pub fn pause(&mut self) {
         self.playing = false;

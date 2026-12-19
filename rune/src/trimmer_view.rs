@@ -234,7 +234,8 @@ impl TrimmerView {
             },
         );
         header = header.child(label(meta).color(C::srgb(MUTED)));
-        let p = if v.dragging {
+        // Keep the scrub preview until the decoder presents the released position.
+        let p = if v.dragging || v.seeking {
             self.scrub
                 .iter()
                 .min_by_key(|(t, _)| t.abs_diff(v.pos))
