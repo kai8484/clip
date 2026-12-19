@@ -897,6 +897,47 @@ impl ShareStore {
         removed
     }
 
+    /// The Worker's video HEAD checks R2 directly, including its expiry policy.
+    pub(crate) fn reconcile(&self, base: &str, key: &str) -> Res<usize> {
+        let worker = Worker::connect(base, key)?;
+        self.prune_missing(base, |slug| {
+            let slug = path_id(slug, "Clip slug")?;
+            let reply = worker.send(w!("HEAD"), &format!("/{slug}.mp4"), &[], Body::Empty)?;
+            match reply.status {
+                200 => Ok(false),
+                404 => Ok(true),
+                status => Err(format!("Could not verify shared clip (HTTP {status})")),
+            }
+        })
+    }
+
+    fn prune_missing(&self, base: &str, mut missing: impl FnMut(&str) -> Res<bool>) -> Res<usize> {
+        // Never hold the cache lock over HTTP. Commit only a successful scan and
+        // preserve uploads that replaced a record while the requests were running.
+        let slugs = self.with_records(|records| {
+            records.values()
+                .filter(|r| same_base(&r.base_url, base))
+                .map(|r| r.slug.clone())
+                .collect::<Vec<_>>()
+        });
+        let mut absent = std::collections::HashSet::new();
+        for slug in slugs {
+            if missing(&slug)? {
+                absent.insert(slug);
+            }
+        }
+        let removed = {
+            let mut records = self.records();
+            let before = records.len();
+            records.retain(|_, r| !absent.contains(&r.slug) || !same_base(&r.base_url, base));
+            before - records.len()
+        };
+        if removed > 0 {
+            self.persist();
+        }
+        Ok(removed)
+    }
+
     /// Forgets every cached upload pointing at `base_url`, e.g. after the bucket was wiped.
     /// Returns how many records were dropped so the caller can skip work when nothing matched.
     pub fn remove_for_base(&self, base_url: &str) -> usize {
@@ -1170,6 +1211,38 @@ mod tests {
         assert!(store.get_matching(clip, 1024, 1_700_000_000_001, base).is_none());
         assert!(store.get_matching(clip, 1024, 1_700_000_000_000, "https://other.example.com").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_only_removes_confirmed_missing_unchanged_uploads() {
+        let dir = test_store_dir("reconcile");
+        let path = dir.join("share-records.json");
+        let store = ShareStore::load(path.clone());
+        let base = "https://clips.example.com";
+        let other = "https://other.example.com";
+        for slug in ["gone", "live", "changed", "other"] {
+            let mut rec = sample_record(if slug == "other" { other } else { base });
+            rec.slug = slug.into();
+            store.record(Path::new(slug), rec);
+        }
+        let mut calls = 0;
+        assert!(store.prune_missing(base, |_| {
+            calls += 1;
+            if calls == 2 { Err("offline".into()) } else { Ok(true) }
+        }).is_err());
+        assert_eq!(store.with_records(HashMap::len), 4);
+        assert_eq!(store.prune_missing(base, |slug| {
+            if slug == "changed" {
+                store.record(Path::new(slug), sample_record(base));
+            }
+            Ok(slug != "live")
+        }), Ok(1));
+        let saved = ShareStore::load(path);
+        assert!(!matches(&saved, Path::new("gone"), base));
+        assert!(matches(&saved, Path::new("live"), base));
+        assert!(matches(&saved, Path::new("changed"), base));
+        assert!(matches(&saved, Path::new("other"), other));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

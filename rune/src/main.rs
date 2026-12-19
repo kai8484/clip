@@ -240,6 +240,7 @@ fn main() {
     };
     let mut shell = ShellView::new(core.clone(), handle.clone(), state, tray);
     shell.refresh();
+    shell.refresh_cloud();
     let app = app.with_state(shell);
     if let Some(ev) = show_event {
         let ev = ev.0 as usize;

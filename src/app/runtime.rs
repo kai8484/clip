@@ -579,7 +579,16 @@ impl SharedApp {
     /// Fails when the share target is unset or the Worker request fails.
     pub fn get_r2_stats(&self) -> Result<R2Stats, String> {
         let (share_url, share_key) = self.require_share_target()?;
-        share::fetch_r2_stats(&share_url, &share_key)
+        let stats = share::fetch_r2_stats(&share_url, &share_key)?;
+        let shares = self.lock().shares.clone();
+        let app = self.clone();
+        // Keep the storage panel responsive even for a large upload history.
+        std::thread::spawn(move || {
+            if shares.reconcile(&normalized_share_base(&share_url), &share_key).is_ok_and(|n| n > 0) {
+                app.emit_clips_changed();
+            }
+        });
+        Ok(stats)
     }
 
     /// # Errors

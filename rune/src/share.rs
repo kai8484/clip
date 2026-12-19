@@ -29,7 +29,7 @@ pub fn share_spec(
     if !share_configured {
         return ("Copy file", ShareAction::CopyFile, false);
     }
-    if copied_recently {
+    if uploaded && copied_recently {
         return ("Link copied", ShareAction::CopyLink, false);
     }
     if uploaded {
