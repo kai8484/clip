@@ -99,15 +99,19 @@ pub struct TimelineMeta {
 pub fn probe_timeline(path: &Path) -> Result<TimelineMeta, String> {
     let _mf = Mf::init();
     let (pr, r) = library::probe(path).map_err(|e| e.to_string())?;
+    Ok(timeline(&pr, &r))
+}
+
+fn timeline(pr: &Probe, r: &IMFSourceReader) -> TimelineMeta {
     let duration_ms = ms_of(pr.duration);
     let has_audio = unsafe { r.GetNativeMediaType(AUDIO, 0) }.is_ok();
-    Ok(TimelineMeta {
+    TimelineMeta {
         duration_ms,
         width: pr.width,
         height: pr.height,
-        fps: video_fps(&r),
+        fps: video_fps(r),
         has_audio,
-    })
+    }
 }
 
 /// `MF_MT_FRAME_RATE` of the native video type, falling back to 30 fps.
@@ -183,6 +187,7 @@ struct BgraReader {
     /// Whether the decoder already writes opaque alpha, resolved on the first frame so no later
     /// frame pays for a per-pixel alpha fix (`None` until then).
     opaque: Option<bool>,
+    spare: Vec<u8>,
     /// Set while the decoder hands back D3D11 textures; `None` means samples arrive in system
     /// memory (a CPU decoder, or a driver that refused D3D11 output).
     staging: Option<Staging>,
@@ -224,6 +229,7 @@ impl BgraReader {
             w,
             h,
             stride: w.saturating_mul(4).cast_signed(),
+            spare: Vec::new(),
             opaque: None,
             staging: None,
         };
@@ -255,6 +261,11 @@ impl BgraReader {
 
     /// Next decoded frame, or `None` at end of stream.
     fn next(&mut self) -> Result<Option<Frame>, String> {
+        self.next_at(i64::MIN)
+    }
+
+    // Decode dependencies in order but only materialize pixels for requested samples.
+    fn next_at(&mut self, target: i64) -> Result<Option<Frame>, String> {
         loop {
             let (mut flags, mut pts, mut sample) = (0u32, 0i64, None);
             unsafe {
@@ -270,14 +281,17 @@ impl BgraReader {
                 }
                 continue;
             };
+            if pts < target {
+                continue;
+            }
             let (w, h) = (self.w, self.h);
-            let frame = self.staging.as_mut().and_then(|st| st.read(w, h, &sample, &mut self.opaque));
+            let frame = self.staging.as_mut().and_then(|st| st.read(w, h, &sample, &mut self.opaque, &mut self.spare));
             if frame.is_none() && self.staging.is_some() {
                 // System-memory samples after all: stop paying for the texture hand-off.
                 self.staging = None;
             }
             let bgra = frame
-                .or_else(|| sample_bgra(&sample, self.w, self.h, self.stride, &mut self.opaque))
+                .or_else(|| sample_bgra(&sample, self.w, self.h, self.stride, &mut self.opaque, &mut self.spare))
                 .ok_or_else(|| "decoded frame is shorter than its dimensions".to_string())?;
             return Ok(Some(Frame { pts, bgra }));
         }
@@ -298,7 +312,7 @@ impl BgraReader {
 /// The frame goes straight into an exactly sized buffer (no zeroing pass) and rows are copied with
 /// `memcpy`, so the only per-pixel work left is the alpha fix — and `opaque` caches whether the
 /// decoder already writes `0xFF` alpha, which current video processors do, so most frames skip it.
-fn sample_bgra(s: &IMFSample, w: u32, h: u32, stride: i32, opaque: &mut Option<bool>) -> Option<Vec<u8>> {
+fn sample_bgra(s: &IMFSample, w: u32, h: u32, stride: i32, opaque: &mut Option<bool>, spare: &mut Vec<u8>) -> Option<Vec<u8>> {
     if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
         return None;
     }
@@ -306,7 +320,7 @@ fn sample_bgra(s: &IMFSample, w: u32, h: u32, stride: i32, opaque: &mut Option<b
     with_sample_bytes(s, |bytes| {
         let base = library::check_contiguous(bytes.as_ptr(), stride, bytes.len(), row, h as usize).ok()?;
         // SAFETY: `check_contiguous` verified every row fits in the locked buffer.
-        let bgra = unsafe { copy_rows(base, stride.unsigned_abs() as usize, row, h as usize) };
+        let bgra = unsafe { copy_rows(base, stride.unsigned_abs() as usize, row, h as usize, std::mem::take(spare)) };
         Some(finish_frame(bgra, opaque))
     })
     .ok()?
@@ -336,7 +350,7 @@ impl Staging {
     /// Copies one decoded texture into the staging texture and reads it back as top-down BGRA.
     /// `None` when the sample is not a D3D11 texture this can read, so the caller falls back to
     /// system memory.
-    fn read(&mut self, w: u32, h: u32, sample: &IMFSample, opaque: &mut Option<bool>) -> Option<Vec<u8>> {
+    fn read(&mut self, w: u32, h: u32, sample: &IMFSample, opaque: &mut Option<bool>, spare: &mut Vec<u8>) -> Option<Vec<u8>> {
         let buffer = unsafe { sample.GetBufferByIndex(0) }.ok()?;
         let (texture, sub, desc) = dxgi_texture(&buffer)?;
         if (desc.Width, desc.Height) != (w, h) {
@@ -352,7 +366,7 @@ impl Staging {
         let pitch = mapped.RowPitch as usize;
         let frame = (map.is_ok() && !mapped.pData.is_null() && pitch >= row).then(|| {
             // SAFETY: `h` rows of at least `row` bytes are mapped for reading at `pData`.
-            let bgra = unsafe { copy_rows(mapped.pData.cast::<u8>(), pitch, row, h as usize) };
+            let bgra = unsafe { copy_rows(mapped.pData.cast::<u8>(), pitch, row, h as usize, std::mem::take(spare)) };
             finish_frame(bgra, opaque)
         });
         unsafe { self.ctx.Unmap(&staging, 0) };
@@ -428,9 +442,10 @@ fn finish_frame(mut bgra: Vec<u8>, opaque: &mut Option<bool>) -> Vec<u8> {
 ///
 /// # Safety
 /// `base` must point at a readable region that holds all of those rows.
-unsafe fn copy_rows(base: *const u8, pitch: usize, row: usize, h: usize) -> Vec<u8> {
+unsafe fn copy_rows(base: *const u8, pitch: usize, row: usize, h: usize, mut out: Vec<u8>) -> Vec<u8> {
     let len = row * h;
-    let mut out: Vec<u8> = Vec::with_capacity(len);
+    out.clear();
+    out.reserve(len);
     // Raw writes into the spare capacity, then `set_len` only once every byte is initialised.
     let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
     if pitch == row {
@@ -464,6 +479,10 @@ fn force_opaque(bgra: &mut [u8]) {
 /// fall back the same way).
 fn open_bgra(path: &Path, max_w: u32) -> Result<(BgraReader, Probe), String> {
     let (pr, r) = library::probe(path).map_err(|e| e.to_string())?;
+    preview_reader(path, max_w, pr, r)
+}
+
+fn preview_reader(path: &Path, max_w: u32, pr: Probe, r: IMFSourceReader) -> Result<(BgraReader, Probe), String> {
     let (w, h) = fit(pr.width, pr.height, max_w.max(2));
     match BgraReader::new(r, w, h) {
         Ok(v) => Ok((v, pr)),
@@ -486,13 +505,13 @@ fn gpu_bgra(path: &Path, w: u32, h: u32) -> Option<BgraReader> {
 /// during playback. Any refusal — no D3D11 device, a driver that rejects the codec, or RGB32 output
 /// it will not produce — falls back to the CPU reader the preview passes use.
 fn open_bgra_hw(path: &Path, max_w: u32) -> Result<(BgraReader, Probe), String> {
+    if let Some(video) = gpu_bgra_hw(path, max_w) {
+        return Ok(video);
+    }
     let (pr, r) = library::probe(path).map_err(|e| e.to_string())?;
     let (w, h) = fit(pr.width, pr.height, max_w.max(2));
     if w == 0 || h == 0 {
         return Err("The file has no decodable video.".into());
-    }
-    if let Some(v) = gpu_bgra_hw(path, w, h) {
-        return Ok((v, pr));
     }
     Ok((BgraReader::new(r, w, h)?, pr))
 }
@@ -501,10 +520,15 @@ fn open_bgra_hw(path: &Path, max_w: u32) -> Result<(BgraReader, Probe), String> 
 ///
 /// `Decode::Scaled` asks for advanced video processing without the low-latency hint, which is the
 /// combination hardware decoders accept for frame-by-frame playback.
-fn gpu_bgra_hw(path: &Path, w: u32, h: u32) -> Option<BgraReader> {
+fn gpu_bgra_hw(path: &Path, max_w: u32) -> Option<(BgraReader, Probe)> {
     let mgr = library::d3d_manager().ok()?;
     let r = unsafe { library::reader(path, library::Decode::Scaled, Some(&mgr)) }.ok()?;
-    BgraReader::new_hw(r, w, h).ok()
+    let (pr, r) = library::probe_reader(r).ok()?;
+    let (w, h) = fit(pr.width, pr.height, max_w.max(2));
+    if w == 0 || h == 0 || pr.duration <= 0 {
+        return None;
+    }
+    Some((BgraReader::new_hw(r, w, h).ok()?, pr))
 }
 
 // --- Filmstrip & scrub previews ----------------------------------------------------------
@@ -596,14 +620,48 @@ fn downscale_bgra(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
 pub fn stream_previews(
     path: &Path,
     spec: PreviewSpec,
+    on_scrub: impl FnMut(Vec<DecodedFrame>) -> bool,
+) -> Result<StreamedPreviews, String> {
+    stream_previews_with_meta(path, spec, |_| {}, on_scrub)
+}
+
+/// Publish timeline metadata before decoding, using the same source reader for both.
+///
+/// # Errors
+/// Fails when the clip cannot be decoded.
+pub fn stream_previews_with_meta(
+    path: &Path,
+    spec: PreviewSpec,
+    on_meta: impl FnOnce(TimelineMeta),
     mut on_scrub: impl FnMut(Vec<DecodedFrame>) -> bool,
 ) -> Result<StreamedPreviews, String> {
     let _mf = Mf::init();
-    let (mut video, probe) = open_bgra(path, spec.scrub_width.max(spec.filmstrip_width).max(2))?;
+    let (probe, reader) = library::probe_with_decode(path, library::Decode::Native).map_err(|e| e.to_string())?;
+    on_meta(timeline(&probe, &reader));
+    let width = spec.scrub_width.max(spec.filmstrip_width).max(2);
     let duration_ms = ms_of(probe.duration.max(0));
-    let mut pass = Pass::new(video.size(), spec, duration_ms);
-    while !pass.done() {
-        let Some(frame) = video.next()? else { break };
+    let (w, h) = fit(probe.width, probe.height, width);
+    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+        return Err("Invalid preview dimensions".into());
+    }
+    type NextFrame = Box<dyn FnMut(i64) -> Result<Option<Frame>, String>>;
+    let mut next: NextFrame =
+        if let Ok(mut video) = unsafe { library::Video::from_reader_nv12(reader) } {
+            Box::new(move |target| {
+                video.preview_at(target, w as usize, h as usize)
+                    .map(|f| f.map(|(pts, bgra)| Frame { pts, bgra }))
+                    .map_err(|e| e.to_string())
+            })
+        } else {
+            let (mut video, _) = open_bgra(path, width)?;
+            if video.size() != (w, h) {
+                return Err("Unexpected preview dimensions".into());
+            }
+            Box::new(move |target| video.next_at(target))
+        };
+    let mut pass = Pass::new((w, h), spec, duration_ms);
+    while let Some(target) = pass.next_target() {
+        let Some(frame) = next(ticks_of(target))? else { break };
         let Some(batch) = pass.push(ms_of(frame.pts), frame.bgra) else { continue };
         if !on_scrub(batch) {
             return Ok(StreamedPreviews { filmstrip: pass.finish(), duration_ms });
@@ -647,9 +705,8 @@ impl Pass {
         }
     }
 
-    /// Whether the pass already collected everything it was asked for.
-    fn done(&self) -> bool {
-        self.cell_i >= self.cells.len() && self.scrub_i >= self.scrub.len()
+    fn next_target(&self) -> Option<u64> {
+        self.cells.get(self.cell_i).into_iter().chain(self.scrub.get(self.scrub_i)).copied().min()
     }
 
     /// Adds one decoded frame, returning a scrub batch when one is full.
@@ -711,6 +768,36 @@ pub struct ClipPlayerReader {
 }
 
 impl ClipPlayerReader {
+    /// Decode a poster at playback resolution without opening an audio stream.
+    ///
+    /// # Errors
+    /// Fails if the video cannot be opened or has no frames.
+    pub fn poster(path: &Path) -> Result<(u64, DecodedFrame), String> {
+        Self::poster_scaled(path, PLAYER_MAX_WIDTH)
+    }
+
+    /// Decode a poster at the display width.
+    ///
+    /// # Errors
+    /// Fails if the video cannot be opened or has no frames.
+    pub fn poster_scaled(path: &Path, max_width: u32) -> Result<(u64, DecodedFrame), String> {
+        let _mf = Mf::init();
+        // Avoid setting up a video processor for a single frame.
+        let (probe, reader) = library::probe(path).map_err(|e| e.to_string())?;
+        let (width, height) = fit(probe.width, probe.height, max_width.clamp(2, PLAYER_MAX_WIDTH));
+        if width > 0 && height > 0 && height <= MAX_DIM {
+            if let Ok(mut video) = unsafe { library::Video::from_reader_nv12(reader) } {
+                if let Ok(Some((pts, bgra))) = video.preview_at(i64::MIN, width as usize, height as usize) {
+                    return Ok((ms_of(probe.duration), DecodedFrame { width, height, pts_ms: ms_of(pts), bgra }));
+                }
+            }
+        }
+        let (mut video, probe) = open_bgra(path, max_width.clamp(2, PLAYER_MAX_WIDTH))?;
+        let (width, height) = video.size();
+        let frame = video.next()?.ok_or("No video frame")?;
+        Ok((ms_of(probe.duration), DecodedFrame { width, height, pts_ms: ms_of(frame.pts), bgra: frame.bgra }))
+    }
+
     /// # Errors
     /// Fails when the clip has no decodable video.
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -763,6 +850,11 @@ impl ClipPlayerReader {
     pub fn seek_preview(&mut self, ms: u64) -> Result<Option<DecodedFrame>, String> {
         self.video.seek(ticks_of(ms))?;
         self.read_video_frame()
+    }
+
+    /// Reuse the previous display allocation for the next decoded frame.
+    pub fn recycle_frame(&mut self, bytes: Vec<u8>) {
+        self.video.spare = bytes;
     }
 
     /// # Errors
@@ -1531,6 +1623,17 @@ fn read_pcm(r: &IMFSourceReader) -> Result<Option<PcmChunk>, String> {
 #[expect(clippy::unwrap_used, reason = "tests assert on fallible filesystem setup")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_targets_merge_scrub_and_filmstrip_in_order() {
+        let mut pass = Pass::new((2, 2), PreviewSpec::scrub(3, 2).with_filmstrip(1, 2), 600);
+        for target in [100, 300, 500] {
+            assert_eq!(pass.next_target(), Some(target));
+            let _ = pass.push(target, vec![0; 16]);
+        }
+        assert_eq!(pass.next_target(), None);
+        assert_eq!(pass.finish()[0].time_ms, 300);
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("clip-trim-test-{tag}-{}", std::process::id()));

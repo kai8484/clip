@@ -345,7 +345,16 @@ pub(crate) unsafe fn seek(r: &IMFSourceReader, t: i64) -> Result<()> {
 /// Metadata read through the probe reader, returned with that same open reader so the cover decode
 /// does not open the file a second time.
 pub(crate) fn probe(path: &Path) -> Result<(Probe, IMFSourceReader)> {
-    let r = unsafe { reader(path, Decode::Still, None) }?;
+    probe_with_decode(path, Decode::Still)
+}
+
+pub(crate) fn probe_with_decode(path: &Path, decode: Decode) -> Result<(Probe, IMFSourceReader)> {
+    let r = unsafe { reader(path, decode, None) }?;
+    probe_reader(r)
+}
+
+/// Read metadata on the same source reader that will decode the video.
+pub(crate) fn probe_reader(r: IMFSourceReader) -> Result<(Probe, IMFSourceReader)> {
     let duration = unsafe { r.GetPresentationAttribute(SOURCE, &MF_PD_DURATION) }
         .ok()
         .and_then(|p| u64::try_from(&p).ok())
@@ -454,7 +463,7 @@ fn fit(p: &Probe, w: u32) -> (u32, u32) {
     (w, h)
 }
 
-struct Video {
+pub(crate) struct Video {
     r: IMFSourceReader,
     w: u32,
     h: u32,
@@ -491,7 +500,7 @@ impl Video {
 
     /// Switches an already open reader to NV12 at the decoder's native size. No video processor and
     /// no frame-size request, so this works on codecs where the scaled RGB32 path fails.
-    unsafe fn from_reader_nv12(r: IMFSourceReader) -> Result<Video> {
+    pub(crate) unsafe fn from_reader_nv12(r: IMFSourceReader) -> Result<Video> {
         unsafe {
             r.SetStreamSelection(MF_SOURCE_READER_ANY_STREAM.0 as u32, false)?;
             r.SetStreamSelection(VIDEO, true)?;
@@ -595,6 +604,35 @@ impl Video {
 
     /// Converts a decoded NV12 sample into packed RGB8.
     fn to_rgb_nv12(&self, s: &IMFSample) -> Result<Cover> {
+        let rgb = self.with_nv12(s, nv12_to_rgb)?;
+        Ok((self.w, self.h, rgb))
+    }
+
+    /// Walk compressed frames sequentially, scaling only the requested samples.
+    pub(crate) fn preview_at(&mut self, target: i64, w: usize, h: usize) -> Result<Option<(i64, Vec<u8>)>> {
+        while let Some((pts, _, sample)) = self.next()? {
+            if pts < target {
+                continue;
+            }
+            let pixels = self.with_nv12(&sample, |y, uv, sw, sh, stride| {
+                let mut out = Vec::with_capacity(w * h * 4);
+                for row in 0..h {
+                    let sy = row * sh / h;
+                    for col in 0..w {
+                        let sx = col * sw / w;
+                        let i = sy / 2 * stride + (sx & !1);
+                        let [r, g, b] = yuv_to_rgb(y[sy * stride + sx], uv[i], uv[i + 1]);
+                        out.extend_from_slice(&[b, g, r, 255]);
+                    }
+                }
+                Ok(out)
+            })?;
+            return Ok(Some((pts, pixels)));
+        }
+        Ok(None)
+    }
+
+    fn with_nv12<T>(&self, s: &IMFSample, convert: impl FnOnce(&[u8], &[u8], usize, usize, usize) -> Result<T>) -> Result<T> {
         let (width, height) = checked_dim(self.w, self.h)?;
         // A bottom-up NV12 buffer would silently flip the image, so reject it instead.
         if self.stride <= 0 {
@@ -625,12 +663,11 @@ impl Video {
             unsafe {
                 let luma = std::slice::from_raw_parts(p, stride * height);
                 let chroma = std::slice::from_raw_parts(p.add(stride * height), need - stride * height);
-                nv12_to_rgb(luma, chroma, width, height, stride)
+                convert(luma, chroma, width, height, stride)
             }
         };
         let unlock = unsafe { b.Unlock() };
-        let rgb = converted.and_then(|rgb| unlock.map_err(anyhow::Error::from).map(|()| rgb))?;
-        Ok((self.w, self.h, rgb))
+        converted.and_then(|rgb| unlock.map_err(anyhow::Error::from).map(|()| rgb))
     }
 }
 

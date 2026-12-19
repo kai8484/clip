@@ -96,6 +96,9 @@ fn main() {
     spec.on_key = Some(ShellView::key);
     spec.min_size = Some((theme::WINDOW_WIDTH, theme::WINDOW_MIN_HEIGHT));
     let app = App::new(spec)
+        // Keep Rune's CPU painter for this 2D UI. An idle DX12 device can spin
+        // an AMD driver worker even when the window receives no redraws.
+        .cpu_first(rune::CpuFirst::Only)
         .on_close(|s, _| {
             s.cancel_capture();
             s.close_media();

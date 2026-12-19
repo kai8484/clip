@@ -9,6 +9,7 @@ use crate::{
 use clip::app::clips::{ClipEntry, ClipUploadStateEvent};
 use rune::{col, el, row, Color as C, El, Pixels, ScrollSpec, Tx};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 
 const GALLERY: &rune::Icon = &rune::Icon {
     name: "Gallery",
@@ -36,11 +37,13 @@ pub struct ClipsView {
     copied: Option<(String, std::time::Instant)>,
 }
 fn key(c: &ClipEntry) -> String {
-    format!("{}:{}:{}", c.path, c.modified_ms, c.size_bytes)
+    let mut key = String::with_capacity(c.path.len() + 32);
+    write!(key, "{}:{}:{}", c.path, c.modified_ms, c.size_bytes).unwrap();
+    key
 }
 impl ClipsView {
     pub fn headless(dir: &std::path::Path) -> Self {
-        use clip::app::clips::{read_clip_thumb, ShareSnapshot};
+        use clip::app::clips::ShareSnapshot;
         let library = ShareSnapshot {
             configured: false,
             base_url: String::new(),
@@ -50,42 +53,53 @@ impl ClipsView {
             shares: clip::share::ShareStore::load(clip::log::app_dir().join("shares.json")),
             uploads: Default::default(),
         };
-        let mut gallery = Self::default();
-        gallery.replace(library.scan_clips(dir));
-        // Tooling renders immediately, without a desktop event loop to publish previews.
-        for c in gallery.items.iter_mut().take(64) {
-            let preview = read_clip_thumb(c.path.as_ref(), &library.thumbs)
-                .ok()
-                .and_then(|(png, meta)| {
-                    c.duration_ms = Some(meta.duration_ms);
-                    c.height = Some(meta.height);
-                    let img = image::load_from_memory(&png?).ok()?.into_rgba8();
-                    Some(Preview::Ready(Pixels::from_rgba(
-                        img.width(),
-                        img.height(),
-                        img.into_raw(),
-                    )))
-                });
-            gallery.order.push_back(key(c));
-            gallery
-                .previews
-                .insert(key(c), preview.unwrap_or(Preview::Failed));
+        let mut gallery = Self { items: library.scan_clips(dir), ..Self::default() };
+        // Decode the first two rows concurrently, with at most three readers at a time.
+        let count = gallery.items.len().min(6);
+        for cards in gallery.items[..count].chunks_mut(3) {
+            std::thread::scope(|scope| {
+                let thumbs = &library.thumbs;
+                let jobs: Vec<_> = cards.iter_mut().map(|c| {
+                    scope.spawn(move || (key(c), Self::still(c, thumbs)))
+                }).collect();
+                for job in jobs {
+                    let (key, preview) = job.join().expect("thumbnail worker");
+                    gallery.order.push_back(key.clone());
+                    gallery.previews.insert(key, preview);
+                }
+            });
         }
         gallery
     }
 
+    fn still(c: &mut ClipEntry, thumbs: &clip::app::clips::ThumbStore) -> Preview {
+        clip::app::clips::read_clip_thumb(c.path.as_ref(), thumbs)
+            .ok()
+            .and_then(|(png, meta)| {
+                c.duration_ms = Some(meta.duration_ms);
+                c.height = Some(meta.height);
+                let img = image::load_from_memory_with_format(&png?, image::ImageFormat::Png).ok()?.into_rgba8();
+                Some(Preview::Ready(Pixels::from_rgba(img.width(), img.height(), img.into_raw())))
+            })
+            .unwrap_or(Preview::Failed)
+    }
+
     pub fn replace(&mut self, mut items: Vec<ClipEntry>) {
-        let paths: HashSet<_> = items.iter().map(|c| c.path.clone()).collect();
-        self.selected.retain(|p| paths.contains(p));
+        if !self.selected.is_empty() {
+            let paths: HashSet<_> = items.iter().map(|c| c.path.as_str()).collect();
+            self.selected.retain(|p| paths.contains(p.as_str()));
+        }
         self.anchor = None;
         self.menu = None;
         let keys: HashSet<_> = items.iter().map(key).collect();
         self.visible.retain(|k| keys.contains(k));
         self.order.retain(|k| keys.contains(k));
         self.previews.retain(|k, _| keys.contains(k));
-        let old: HashMap<_, _> = self.items.iter().map(|c| (key(c), c)).collect();
+        let old: HashMap<_, _> = self.items.iter().map(|c| (c.path.as_str(), c)).collect();
         for c in &mut items {
-            if let Some(prev) = old.get(&key(c)) {
+            if let Some(prev) = old.get(c.path.as_str()).filter(|prev| {
+                prev.modified_ms == c.modified_ms && prev.size_bytes == c.size_bytes
+            }) {
                 c.height = c.height.or(prev.height);
                 c.duration_ms = c.duration_ms.or(prev.duration_ms)
             }
@@ -155,12 +169,12 @@ impl ShellView {
             else {
                 break;
             };
-            let Some(c) = g.items.iter().find(|c| key(c) == k) else {
+            let Some(index) = g.items.iter().position(|c| key(c) == k) else {
                 g.visible.remove(&k);
                 continue;
             };
-            let path = c.path.clone();
-            if g.previews.len() >= 64 {
+            // Keep two screens of decoded covers, always protecting visible cards.
+            if g.previews.len() >= 24.max(g.visible.len()) {
                 let Some(i) = g.order.iter().position(|p| !g.visible.contains(p)) else {
                     break;
                 };
@@ -168,6 +182,13 @@ impl ShellView {
                     g.previews.remove(&p);
                 }
             }
+            if self.core.is_none() {
+                let preview = ClipsView::still(&mut g.items[index], &Default::default());
+                g.order.push_back(k.clone());
+                g.previews.insert(k, preview);
+                continue;
+            }
+            let path = g.items[index].path.clone();
             g.workers += 1;
             g.previews.insert(k.clone(), Preview::Loading);
             self.background(
@@ -379,15 +400,14 @@ impl ShellView {
                     ),
             );
         }
-        let mut meta = format!("{:.1} MB", c.size_bytes as f64 / 1048576.);
+        let mut meta = String::with_capacity(40);
+        write!(meta, "{:.1} MB", c.size_bytes as f64 / 1048576.).unwrap();
         if let Some(height) = c.height {
-            meta.push_str(&format!(
-                " · {}p",
-                if height == 1088 { 1080 } else { height }
-            ))
+            write!(meta, " · {}p", if height == 1088 { 1080 } else { height }).unwrap()
         }
         if let Some(date) = short_date(&c.stem) {
-            meta.push_str(&format!(" · {date}"))
+            meta.push_str(" · ");
+            meta.push_str(&date)
         }
         let hover = p.clone();
         let menu = p.clone();

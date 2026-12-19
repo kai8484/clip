@@ -565,14 +565,15 @@ impl PacketRing {
 
     /// Packets in `[min_pts, end_pts]`, starting at the keyframe that decodes `min_pts`.
     fn read_range(&self, min_pts: i64, end_pts: i64) -> Vec<Packet> {
-        let start = self
-            .iter()
-            .rposition(|p| p.key && p.pts <= min_pts)
+        // The recorder disables B frames. Search timestamps first, then walk
+        // back only to the preceding keyframe (key flags are not sorted).
+        let split = self.slots.partition_point(|p| p.pts <= min_pts);
+        let start = self.slots.range(..split)
+            .rposition(|p| p.key)
             .or_else(|| self.iter().position(|p| p.key));
         let Some(start) = start else { return Vec::new() };
-        let mut packets = Vec::with_capacity(self.len() - start);
-        packets.extend(self.slots.range(start..).take_while(|p| p.pts <= end_pts).cloned());
-        packets
+        let end = self.slots.partition_point(|p| p.pts <= end_pts);
+        self.slots.range(start..end.max(start)).cloned().collect()
     }
 }
 
@@ -1143,6 +1144,20 @@ mod tests {
         let mut reader = crate::trim::ClipPlayerReader::open(&path).unwrap();
         assert!(reader.seek_preview(11_500).unwrap().is_some());
         Ok(())
+    }
+
+    #[test]
+    fn snapshot_bounds_include_equal_timestamps_and_skip_undecodable_prefix() {
+        let mut ring = PacketRing::default();
+        ring.push(&[0], 0, false);
+        assert!(ring.read_range(0, 3).is_empty());
+        ring.push(&[1], 2, true);
+        ring.push(&[2], 2, false);
+        ring.push(&[3], 3, true);
+        assert!(ring.read_range(0, 1).is_empty());
+        assert_eq!(ring.read_range(0, 2).len(), 2);
+        assert_eq!(ring.read_range(2, 2).len(), 2);
+        assert_eq!(ring.read_range(3, 3).len(), 1);
     }
 
     #[test]

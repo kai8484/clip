@@ -131,7 +131,9 @@ impl Player {
                 return Ok(());
             }
             if frame.pts_ms < target {
-                before = Some(frame);
+                if let Some(old) = before.replace(frame) {
+                    reader.recycle_frame(old.bgra);
+                }
             } else {
                 after = Some(frame);
                 break;
@@ -175,6 +177,7 @@ impl Player {
     ) -> Result<(), String> {
         let now_ms = self.anchor_ms + self.anchor.elapsed().as_millis() as u64;
         if self.next.is_none() && now_ms < self.out_ms {
+            reader.recycle_frame(std::mem::take(&mut *tx.spare.lock().unwrap()));
             self.next = reader.read_video_frame()?;
         }
         if now_ms >= self.out_ms || self.next.is_none() {
@@ -375,7 +378,6 @@ fn run_player(path: &Path, rx: &Receiver<PlaybackCommand>, tx: &Output, stop: &A
 pub fn rgba(mut f: DecodedFrame) -> DecodedFrame {
     for p in f.bgra.as_chunks_mut::<4>().0 {
         p.swap(0, 2);
-        p[3] = 255;
     }
     f
 }
@@ -385,6 +387,7 @@ struct Output {
     stop: Arc<AtomicBool>,
     // Stamp frames when the decoder consumes a seek, before the UI callback runs.
     generation: std::cell::Cell<u64>,
+    spare: Arc<std::sync::Mutex<Vec<u8>>>,
     latest: Arc<std::sync::Mutex<Option<(u64, DecodedFrame)>>>,
 }
 impl Output {
@@ -408,10 +411,13 @@ impl Output {
     // Keep just the newest frame if the UI falls behind the decoder.
     fn frame(&self, f: DecodedFrame) {
         let f = rgba(f);
-        if self.latest.lock().unwrap().replace((self.generation.get(), f)).is_some() {
+        let replaced = self.latest.lock().unwrap().replace((self.generation.get(), f));
+        if let Some((_, old)) = replaced {
+            *self.spare.lock().unwrap() = old.bgra;
             return;
         }
         let latest = self.latest.clone();
+        let spare = self.spare.clone();
         self.update(move |v| {
             let Some((generation, f)) = latest.lock().unwrap().take() else {
                 return;
@@ -420,7 +426,8 @@ impl Output {
                 v.seeking = false;
                 v.pos = f.pts_ms;
                 v.opening = false;
-                v.pixels.replace(f.width, f.height, f.bgra);
+                let old = v.pixels.replace(f.width, f.height, f.bgra);
+                *spare.lock().unwrap() = old;
             }
         })
     }
@@ -477,13 +484,9 @@ impl PlayerView {
         };
         let Some(handle) = s.handle.clone() else {
             v.opening = false;
-            match ClipPlayerReader::open(Path::new(&v.clip.path)).and_then(|mut reader| {
-                v.duration = reader.duration_ms();
-                reader
-                    .read_video_frame()?
-                    .ok_or_else(|| "No video frame".to_owned())
-            }) {
-                Ok(frame) => {
+            match ClipPlayerReader::poster_scaled(Path::new(&v.clip.path), 720) {
+                Ok((duration, frame)) => {
+                    v.duration = duration;
                     v.pixels = Pixels::from_rgba(frame.width, frame.height, rgba(frame).bgra)
                 }
                 Err(e) => v.error = Some(e),
@@ -495,6 +498,7 @@ impl PlayerView {
             editor,
             stop: stop.clone(),
             generation: Default::default(),
+            spare: Default::default(),
             latest: Default::default(),
         };
         let path = v.clip.path.clone();
@@ -757,8 +761,13 @@ impl ShellView {
         self.player = Some(PlayerView::new(self, c, false))
     }
     pub fn open_trim(&mut self, c: ClipEntry) {
-        self.player = None;
-        self.trimmer = Some(TrimmerView::new(self, c))
+        // The static renderer already has the opening frame at editor resolution.
+        // Live playback owns a worker with a different output destination.
+        let poster = self.player.take().filter(|v| {
+            self.handle.is_none() && v.clip.path == c.path && v.pos == 0 && v.error.is_none()
+        });
+        let player = poster.unwrap_or_else(|| PlayerView::new(self, c, true));
+        self.trimmer = Some(TrimmerView::new(self, player))
     }
     fn media(&mut self) -> Option<&mut PlayerView> {
         self.player

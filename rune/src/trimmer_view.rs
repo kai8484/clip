@@ -6,8 +6,7 @@ use crate::{
     widgets::{self, Button::*, ButtonSize::Regular},
 };
 use clip::{
-    app::clips::ClipEntry,
-    trim::{probe_timeline, stream_previews, DecodedFrame, PreviewSpec, TimelineMeta},
+    trim::{stream_previews_with_meta, DecodedFrame, PreviewSpec, TimelineMeta},
 };
 use rune::{col, el, row, Color as C, El, Key, Phase, Pixels};
 use std::{path::PathBuf, sync::atomic::Ordering, thread::JoinHandle};
@@ -36,9 +35,8 @@ fn stamp(t: u64) -> String {
     format!("{}:{:02}.{:03}", t / 60000, t / 1000 % 60, t % 1000)
 }
 impl TrimmerView {
-    pub fn new(s: &ShellView, c: ClipEntry) -> Self {
-        let path = PathBuf::from(&c.path);
-        let player = PlayerView::new(s, c, true);
+    pub fn new(s: &ShellView, player: PlayerView) -> Self {
+        let path = PathBuf::from(&player.clip.path);
         let stop = player.stop.clone();
         let mut view = Self {
             end: 0,
@@ -51,16 +49,20 @@ impl TrimmerView {
             progress: None,
         };
         let Some(handle) = s.handle.clone() else {
-            if let Ok(meta) = probe_timeline(&path) {
-                view.end = meta.duration_ms;
-                view.meta = Some(meta);
-                let spec = PreviewSpec::scrub(12, 160);
-                if let Err(e) = stream_previews(&path, spec, |batch| {
+            let spec = PreviewSpec::scrub(12, 160);
+            if let Err(e) = stream_previews_with_meta(
+                &path,
+                spec,
+                |meta| {
+                    view.end = meta.duration_ms;
+                    view.meta = Some(meta);
+                },
+                |batch| {
                     view.film.extend(batch.into_iter().map(pixels));
                     true
-                }) {
-                    eprintln!("Filmstrip unavailable: {e}");
-                }
+                },
+            ) {
+                eprintln!("Filmstrip unavailable: {e}");
             }
             return view;
         };
@@ -76,11 +78,10 @@ impl TrimmerView {
                 })
             };
             let load = || -> Result<(), String> {
-                let meta = probe_timeline(&path)?;
                 if stop.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                publish(Box::new(move |t| {
+                let on_meta = |meta: TimelineMeta| publish(Box::new(move |t| {
                     if t.end == 0 {
                         t.end = meta.duration_ms;
                     }
@@ -89,7 +90,7 @@ impl TrimmerView {
                     t.player.range(t.start, t.end)
                 }));
                 let spec = PreviewSpec::scrub(60, 480).with_filmstrip(12, 160);
-                let result = stream_previews(&path, spec, |batch| {
+                let result = stream_previews_with_meta(&path, spec, on_meta, |batch| {
                     if stop.load(Ordering::Relaxed) {
                         return false;
                     }

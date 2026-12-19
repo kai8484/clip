@@ -106,12 +106,17 @@ impl ShellView {
         self.revision += 1;
         let revision = self.revision;
         self.background(
-            |c| (c.list_clips(), c.state_snapshot()),
-            move |s, (list, state)| {
+            |c| c.list_clips(),
+            move |s, list| {
                 if revision == s.revision {
                     s.clips.replace(list);
+                    if s.player.is_none() && std::env::args().any(|a| a == "--benchmark-playback") {
+                        if let Some(clip) = s.clips.items.first().cloned() {
+                            s.open_player(clip);
+                        }
+                    }
                     if let Some(current) = &mut s.state {
-                        current.clips_count = state.clips_count;
+                        current.clips_count = s.clips.items.len();
                     }
                     if s.player
                         .as_ref()
