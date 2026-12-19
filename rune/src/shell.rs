@@ -328,8 +328,14 @@ impl ShellView {
         }
     }
     pub fn view(&self, cx: &mut Cx<Self>) -> El {
+        cx.reduced_motion(true);
         let (w, h) = cx.window_size();
+        // Reduced motion still fades colours and opacity. Hover has its own curves.
         let mut root = col()
+            .instant_changes()
+            .instant_entrances()
+            .motion(rune::Spring::NONE)
+            .hover_motion_within(rune::Anim::INSTANT, rune::Anim::INSTANT)
             .w_full()
             .h_full()
             .fill(C::srgb(BG))
