@@ -29,7 +29,6 @@ pub struct ClipsView {
     pub selecting: bool,
     pub menu: Option<(String, f32, f32)>,
     anchor: Option<usize>,
-    hover: Option<String>,
     previews: HashMap<String, Preview>,
     order: VecDeque<String>,
     visible: HashSet<String>,
@@ -359,7 +358,6 @@ impl ShellView {
         let h = w * 9. / 16.;
         let k = key(c);
         let p = c.path.clone();
-        let hovered = g.hover.as_ref() == Some(&p);
         let selected = g.selected.contains(&p);
         let mut thumb = el().size(w, h).center().fill(C::srgb(SURFACE_DEEP));
         thumb = match g.previews.get(&k) {
@@ -369,11 +367,13 @@ impl ShellView {
             }
             _ => thumb.child(label("Loading…").color(C::srgb(MUTED))),
         };
-        if hovered && !g.selecting {
+        if !g.selecting {
             thumb = thumb
-                .child(el().absolute(0., 0.).size(w, h).fill(rgba(0x09090B4D)))
+                .hover_group()
+                .child(el().absolute(0., 0.).size(w, h).group_opacity(0., 1.).fill(rgba(0x09090B4D)))
                 .child(
                     el().absolute(w / 2. - 20., h / 2. - 20.)
+                        .group_opacity(0., 1.)
                         .size(40., 40.)
                         .border(1., rgba(BORDER))
                         .center()
@@ -409,17 +409,9 @@ impl ShellView {
             meta.push_str(" · ");
             meta.push_str(&date)
         }
-        let hover = p.clone();
         let menu = p.clone();
         let thumb = thumb
             .cursor(rune::Cursor::Pointer)
-            .on_hover_change(move |s: &mut Self, on, _| {
-                if on {
-                    s.clips.hover = Some(hover.clone())
-                } else if s.clips.hover.as_ref() == Some(&hover) {
-                    s.clips.hover = None
-                }
-            })
             .on_press(move |s: &mut Self, tx: &mut Tx| {
                 let Some(i) = s.clips.items.iter().position(|c| c.path == p) else {
                     return;

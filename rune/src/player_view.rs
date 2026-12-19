@@ -322,7 +322,7 @@ fn drain_commands(
 
 fn run_player(path: &Path, rx: &Receiver<PlaybackCommand>, tx: &Output, stop: &AtomicBool) {
     let mut reader = match if tx.editor {
-        ClipPlayerReader::open(path)
+        ClipPlayerReader::open_scaled(path, 960)
     } else {
         ClipPlayerReader::open_scaled(path, 720)
     } {
@@ -418,13 +418,21 @@ impl Output {
         }
         let latest = self.latest.clone();
         let spare = self.spare.clone();
+        let editor = self.editor;
         self.update(move |v| {
             let Some((generation, f)) = latest.lock().unwrap().take() else {
                 return;
             };
-            if !v.dragging && generation == v.generation {
-                v.seeking = false;
-                v.pos = f.pts_ms;
+            // During a fast drag the decoder may always be one seek behind.
+            // Show its newest frame without moving the pointer's target. Once
+            // released, only the final generation can update the preview.
+            if v.dragging || generation == v.generation {
+                if !editor || (!v.dragging && !v.seeking) {
+                    v.pos = f.pts_ms;
+                }
+                if generation == v.generation {
+                    v.seeking = false;
+                }
                 v.opening = false;
                 let old = v.pixels.replace(f.width, f.height, f.bgra);
                 *spare.lock().unwrap() = old;
@@ -535,6 +543,9 @@ impl PlayerView {
         self.send(PlaybackCommand::Seek(self.pos, self.generation))
     }
     pub fn pause(&mut self) {
+        if !self.playing {
+            return;
+        }
         self.playing = false;
         self.send(PlaybackCommand::Pause)
     }

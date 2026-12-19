@@ -17,7 +17,7 @@ pub struct TrimmerView {
     meta: Option<TimelineMeta>,
     start: u64,
     end: u64,
-    scrub: Vec<(u64, Pixels)>,
+    drag_target: Option<u64>,
     film: Vec<Pixels>,
     preview: Option<JoinHandle<()>>,
     progress: Option<(bool, f32)>,
@@ -43,7 +43,7 @@ impl TrimmerView {
             player,
             start: 0,
             meta: None,
-            scrub: vec![],
+            drag_target: None,
             film: vec![],
             preview: None,
             progress: None,
@@ -89,15 +89,8 @@ impl TrimmerView {
                     t.meta = Some(meta);
                     t.player.range(t.start, t.end)
                 }));
-                let spec = PreviewSpec::scrub(60, 480).with_filmstrip(12, 160);
-                let result = stream_previews_with_meta(&path, spec, on_meta, |batch| {
-                    if stop.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    let frames: Vec<_> = batch.into_iter().map(|f| (f.pts_ms, pixels(f))).collect();
-                    publish(Box::new(move |t| t.scrub.extend(frames)));
-                    true
-                })?;
+                let spec = PreviewSpec::scrub(0, 160).with_filmstrip(12, 160);
+                let result = stream_previews_with_meta(&path, spec, on_meta, |_| true)?;
                 let film = result
                     .filmstrip
                     .into_iter()
@@ -131,7 +124,7 @@ impl TrimmerView {
         let Some(meta) = &self.meta else { return };
         let duration = meta.duration_ms;
         self.player.pause();
-        self.player.pos = match which {
+        let target = match which {
             -1 => {
                 self.start = ms.min(self.end.saturating_sub(MIN_MS));
                 self.start
@@ -142,10 +135,13 @@ impl TrimmerView {
             }
             _ => ms.min(duration),
         };
-        self.player.range(self.start, self.end);
-        if !self.player.dragging {
-            self.player.seek(self.player.pos)
+        // Pointer-up normally repeats the last move. Keep its decoded frame
+        // (or outstanding seek) instead of restarting the decoder.
+        if self.drag_target != Some(target) {
+            self.player.range(self.start, self.end);
+            self.player.seek(target);
         }
+        self.drag_target = self.player.dragging.then_some(target);
     }
     pub fn key(&mut self, k: &Key) -> bool {
         let Some(m) = &self.meta else { return false };
@@ -241,16 +237,6 @@ impl TrimmerView {
             },
         );
         header = header.child(label(meta).color(C::srgb(MUTED)));
-        // Keep the scrub preview until the decoder presents the released position.
-        let p = if v.dragging || v.seeking {
-            self.scrub
-                .iter()
-                .min_by_key(|(t, _)| t.abs_diff(v.pos))
-                .map(|(_, p)| p)
-                .unwrap_or(&v.pixels)
-        } else {
-            &v.pixels
-        };
         let mut footer = row().w_full().h(58.).px(INSET).gap(GAP).center_y();
         if let Some((replace, p)) = self.progress {
             let operation = if replace {
@@ -299,7 +285,7 @@ impl TrimmerView {
             .w_full()
             .grow(1.)
             .child(header)
-            .child(v.video(p).h(0.).min_h(0.))
+            .child(v.video(&v.pixels).h(0.).min_h(0.))
             .child(self.timeline(w))
             .child(footer)
     }
