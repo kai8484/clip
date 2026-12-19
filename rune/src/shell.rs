@@ -122,38 +122,19 @@ impl ShellView {
             },
         )
     }
-    pub fn update_now(&mut self) {
-        let Some(status) = self.update.as_mut() else {
+    /// Reserve the job before spawning, including time spent waiting for player shutdown.
+    pub fn clip_job<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(SharedApp) -> T + Send + 'static,
+        done: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
+        let Some(job) = self.core.as_ref().and_then(|c| c.lock().updates.activity.start_job()) else {
             return;
         };
-        if !matches!(status.state, UpdateState::Available { .. }) {
-            return;
-        }
-        status.state = UpdateState::Downloading;
-        self.background(
-            |core| {
-                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-                let status = core.apply_update_blocking(&exe)?;
-                std::process::Command::new(&exe)
-                    .arg("--updated")
-                    .spawn()
-                    .map_err(|e| e.to_string())?;
-                Ok::<_, String>(status)
-            },
-            |s, result| match result {
-                Ok(status) => {
-                    s.update = Some(status);
-                    if let Some(c) = &s.core {
-                        c.release_instance_mutex();
-                        c.shutdown_core()
-                    }
-                }
-                Err(e) => {
-                    s.error = Some(e);
-                    s.update = s.core.as_ref().map(SharedApp::get_update_status)
-                }
-            },
-        )
+        self.background(move |core| {
+            let _job = job;
+            work(core)
+        }, done)
     }
     fn titlebar(&self) -> El {
         let mut bar = row()
@@ -188,14 +169,14 @@ impl ShellView {
         if !self.setup() {
             if let Some(status) = &self.update {
                 let update = match status.state {
-                    UpdateState::Available { .. } => Some(("Update available", false)),
-                    UpdateState::Checking => Some(("Checking…", true)),
-                    UpdateState::Downloading => Some(("Downloading…", true)),
-                    UpdateState::Ready { .. } => Some(("Restarting…", true)),
+                    UpdateState::Available { .. } => Some("Updating…"),
+                    UpdateState::Checking => Some("Checking…"),
+                    UpdateState::Downloading => Some("Downloading…"),
+                    UpdateState::Ready { .. } => Some("Restarting…"),
                     _ => None,
                 };
-                if let Some((title, disabled)) = update {
-                    bar = bar.child(sized_button(title, Primary, Xs, disabled, Self::update_now))
+                if let Some(title) = update {
+                    bar = bar.child(label(title))
                 }
             }
         }

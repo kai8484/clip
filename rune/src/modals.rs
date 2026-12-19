@@ -32,7 +32,7 @@ pub enum ConfirmAction {
     Purge(PurgeScope),
 }
 enum Body {
-    Rename(RenameModal),
+    Rename(Box<RenameModal>),
     Confirm(ConfirmModal),
 }
 pub struct Dialog {
@@ -192,11 +192,11 @@ impl ShellView {
         edit.set_max_len(Some(120));
         edit.set_selection(0, edit.text.len());
         self.dialog = Some(Dialog {
-            body: Body::Rename(RenameModal {
+            body: Body::Rename(Box::new(RenameModal {
                 path: c.path,
                 ext: c.ext,
                 edit,
-            }),
+            })),
             busy: false,
             error: None,
         });

@@ -50,6 +50,10 @@ pub trait AppSink: Send + Sync + 'static {
     fn emit_clip_upload_state(&self, ev: ClipUploadStateEvent);
     fn emit_update_status(&self, status: update::UpdateStatus);
     fn sync_tray(&self, state: &RecorderState, cfg: &Config);
+    /// Shells that support automatic handoff report their live tray visibility.
+    fn update_in_background(&self) -> Option<bool> {
+        None
+    }
     fn request_exit(&self);
 }
 
@@ -346,8 +350,9 @@ impl SharedApp {
     }
 
     pub fn trigger_save(&self) {
-        if let Some(r) = &self.lock().rec {
-            r.save();
+        let mut st = self.lock();
+        if st.updates.activity.can_save() && st.rec.as_ref().is_some_and(Recorder::save) {
+            st.updates.activity.saves += 1;
         }
     }
 
@@ -396,7 +401,7 @@ impl SharedApp {
             (st.rec.take(), st.hotkeys.tid(), st.capture_cancel.take())
         };
         // Wakes the background update checker immediately instead of letting it sleep out the
-        // six-hour interval.
+        // polling interval.
         self.signal_update_shutdown();
         if let Some(c) = cancel_flag {
             c.store(true, Ordering::Relaxed);
@@ -474,6 +479,11 @@ impl SharedApp {
 
     /// Folds one recorder event into the state and forwards it to the shell.
     fn apply_event(&self, ev: Event) {
+        if matches!(ev, Event::Saved(_) | Event::SaveFailed(_)) {
+            let mut st = self.lock();
+            let saves = &mut st.updates.activity.saves;
+            *saves = saves.saturating_sub(1);
+        }
         match ev {
             Event::Started(enc) => self.patch(|st| {
                 st.error = None;
@@ -938,6 +948,9 @@ impl SharedApp {
             etag.as_deref(),
             false,
         );
+        let sink = self.sink();
+        let automatic = sink.update_in_background().is_some();
+        let mut download = None;
         let status = {
             let mut st = self.lock();
             let manager = &mut st.updates;
@@ -945,15 +958,30 @@ impl SharedApp {
             if let Ok(outcome) = &result {
                 manager.etag.clone_from(&outcome.etag);
                 match &outcome.status {
-                    update::CheckStatus::Available(info) => manager.info = Some(info.clone()),
+                    update::CheckStatus::Available(info) => {
+                        manager.info = Some(info.clone());
+                        if automatic {
+                            download = Some(info.clone());
+                        }
+                    }
                     update::CheckStatus::UpToDate => manager.info = None,
                     _ => {}
                 }
             }
-            manager.status = manager.status.after_check(&result, manual);
+            if download.is_some() {
+                // Retain ownership across discovery and download so a manual check cannot race.
+                manager.busy = true;
+                manager.status.state = update::UpdateState::Downloading;
+            } else {
+                manager.status = manager.status.after_check(&result, manual);
+            }
             manager.status.clone()
         };
-        self.sink().emit_update_status(status.clone());
+        if let Some(info) = download {
+            return self.apply_update(info, |info| self.auto_restart(info))
+                .unwrap_or_else(|_| self.get_update_status());
+        }
+        sink.emit_update_status(status.clone());
         status
     }
 
@@ -961,7 +989,7 @@ impl SharedApp {
     /// wizard is still pending, or another task is in flight.
     fn begin_update_task(&self, manual: bool) -> Option<(Option<String>, String)> {
         let mut st = self.lock();
-        if st.setup_pending || st.updates.busy {
+        if st.setup_pending || st.updates.busy || st.exiting.load(Ordering::Relaxed) {
             return None;
         }
         st.updates.busy = true;
@@ -993,10 +1021,47 @@ impl SharedApp {
         &self,
         current_exe: &Path,
     ) -> Result<update::UpdateStatus, String> {
-        let info = self.begin_update_download()?;
+        self.apply_update(self.begin_update_download()?, |info| update::download_and_apply_update(current_exe, info, false))
+    }
+
+    fn auto_restart(&self, info: &update::UpdateInfo) -> Result<String, String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        if matches!(info.checksum, update::Checksum::Inline(_)) {
+            return Err("Waiting for the clip.exe.sha256 release asset.".into());
+        }
+        let bytes = update::download_verified(info, false)?;
+        let shutdown = self.lock().updates.shutdown_handle();
+        loop {
+            {
+                let mut st = self.lock();
+                if st.exiting.load(Ordering::Relaxed) {
+                    return Err("Shutting down.".into());
+                }
+                if st.updates.activity.claim_restart() {
+                    break;
+                }
+            }
+            if wait_for_update_shutdown(&shutdown, std::time::Duration::from_millis(250)) {
+                return Err("Shutting down.".into());
+            }
+        }
+        let hidden = self.sink().update_in_background().unwrap_or(false);
+        if let Err(error) = update::install_and_restart(&exe, &bytes, hidden, |cmd| cmd.spawn().map(drop)) {
+            self.lock().updates.activity.cancel_restart();
+            return Err(error);
+        }
+        self.shutdown_core();
+        Ok(info.version.clone())
+    }
+
+    fn apply_update(
+        &self,
+        info: update::UpdateInfo,
+        install: impl FnOnce(&update::UpdateInfo) -> Result<String, String>,
+    ) -> Result<update::UpdateStatus, String> {
         self.emit_update_status();
 
-        let outcome = update::download_and_apply_update(current_exe, &info, false);
+        let outcome = install(&info);
 
         let status = {
             let mut st = self.lock();
@@ -1004,7 +1069,11 @@ impl SharedApp {
             manager.busy = false;
             manager.status.state = match &outcome {
                 Ok(version) => update::UpdateState::Ready { version: version.clone() },
-                Err(e) => update::UpdateState::Failed { message: e.clone() },
+                Err(e) => {
+                    // Retry a failed download even when the release itself has not changed.
+                    manager.etag = None;
+                    update::UpdateState::Failed { message: e.clone() }
+                }
             };
             manager.status.clone()
         };

@@ -312,7 +312,7 @@ impl ShellView {
         t.progress = Some((replace, 0.));
         let threads = [t.player.shutdown(), t.preview.take()];
 
-        self.background(
+        self.clip_job(
             move |core| {
                 for thread in threads.into_iter().flatten() {
                     let _ = thread.join();

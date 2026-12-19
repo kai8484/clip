@@ -234,7 +234,7 @@ impl ShellView {
         if action == ShareAction::Busy {
             return;
         }
-        self.background(
+        self.clip_job(
             move |core| match action {
                 ShareAction::CopyFile => core.copy_clip_file(&c.path),
                 ShareAction::CopyLink => clip::share::copy_to_clipboard(

@@ -497,12 +497,11 @@ impl ShellView {
             Some(UpdateState::Checking) => ("Checking…", "Checking…", true),
             Some(UpdateState::Downloading) => ("Downloading…", "Downloading…", true),
             Some(UpdateState::Ready { .. }) => ("Restarting…", "Restarting…", true),
-            Some(UpdateState::Available { .. }) => ("Update available", "Update available", false),
+            Some(UpdateState::Available { .. }) => ("Updating…", "Updating…", true),
             Some(UpdateState::UpToDate) => ("Up to date", "Check for updates", false),
             Some(UpdateState::Failed { message }) => (message.as_str(), "Check for updates", false),
             _ => ("Not checked yet", "Check for updates", false),
         };
-        let apply = matches!(status, Some(UpdateState::Available { .. }));
         right = right.child(
             widgets::card()
                 .gap(6.)
@@ -528,27 +527,23 @@ impl ShellView {
                 )
                 .child(sized_button(
                     action,
-                    if apply { Primary } else { Secondary },
+                    Secondary,
                     Xs,
                     disabled,
                     move |s: &mut Self| {
-                        if apply {
-                            s.update_now()
-                        } else {
-                            if let Some(u) = &mut s.update {
-                                u.state = UpdateState::Checking;
-                            }
-                            s.background(
-                                |c| c.check_for_updates(),
-                                |s, r| match r {
-                                    Ok(u) => s.update = Some(u),
-                                    Err(e) => {
-                                        s.update = None;
-                                        s.error = Some(e)
-                                    }
-                                },
-                            )
+                        if let Some(u) = &mut s.update {
+                            u.state = UpdateState::Checking;
                         }
+                        s.background(
+                            |c| c.check_for_updates(),
+                            |s, r| match r {
+                                Ok(u) => s.update = Some(u),
+                                Err(e) => {
+                                    s.update = None;
+                                    s.error = Some(e)
+                                }
+                            },
+                        )
                     },
                 ))
                 .child(sized_button(

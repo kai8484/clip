@@ -680,3 +680,78 @@ fn update_status_folds_check_outcomes() {
         }
     );
 }
+
+#[test]
+fn restart_waits_for_all_saves_trims_and_uploads() {
+    let mut activity = UpdateActivity::default();
+    let trim = activity.start_job().unwrap();
+    let upload = activity.start_job().unwrap();
+    activity.saves = 2;
+    assert!(!activity.claim_restart());
+    activity.saves -= 1;
+    drop(trim);
+    assert!(!activity.claim_restart());
+    activity.saves -= 1;
+    assert!(!activity.claim_restart());
+    drop(upload);
+    assert!(activity.claim_restart());
+    assert!(!activity.can_save());
+    assert!(activity.start_job().is_none());
+    activity.cancel_restart();
+    assert!(activity.can_save());
+    assert!(activity.start_job().is_some());
+}
+
+#[test]
+fn automatic_handoff_preserves_visibility_and_cleans_backup() {
+    for hidden in [true, false] {
+        let dir = TempDir::new("handoff");
+        let exe = dir.write("clip.exe", b"MZ old");
+        install_and_restart(&exe, b"MZ new", hidden, |cmd| {
+            assert_eq!(cmd.get_program(), exe.as_os_str());
+            let mut args = vec!["--updated"];
+            if hidden {
+                args.push("--background");
+            }
+            assert!(cmd.get_args().eq(args));
+            assert_eq!(std::fs::read(&exe).unwrap(), b"MZ new");
+            assert_eq!(std::fs::read(dir.path(OLD_EXE_NAME)).unwrap(), b"MZ old");
+            Ok(())
+        }).unwrap();
+        assert!(cleanup_backup_exe(&exe));
+        assert!(cleanup_backup_exe(&exe));
+        assert!(!dir.path(OLD_EXE_NAME).exists());
+        assert!(!dir.path(NEW_EXE_NAME).exists());
+    }
+}
+
+#[test]
+fn failed_launch_restores_installed_exe() {
+    let dir = TempDir::new("launch-error");
+    let exe = dir.write("clip.exe", b"MZ old");
+    let result = install_and_restart(&exe, b"MZ new", false, |_| {
+        Err(std::io::Error::other("launch failed"))
+    });
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(exe).unwrap(), b"MZ old");
+}
+
+#[test]
+fn github_digest_does_not_bypass_sidecar_verification() {
+    let server = MockServer::start(|_, _| MockResponse::new(200, sha256_hex(b"wrong")));
+    let url = server.url("/clip.exe");
+    let json = release_json("v0.2.0", &url, 3, Some(&sha256_hex(b"MZx")))
+        .replace("]}", &format!(r#",{{"name":"clip.exe.sha256","browser_download_url":"{url}.sha256"}}]}}"#));
+    let CheckStatus::Available(info) = release_status_of(&json) else { panic!() };
+    assert!(download_verified(&info, true).unwrap_err().contains("disagree"));
+    assert_eq!(server.paths(), ["/clip.exe.sha256"]);
+}
+
+#[test]
+fn pending_save_alone_delays_restart() {
+    let mut activity = UpdateActivity::default();
+    activity.saves = 1;
+    assert!(!activity.claim_restart());
+    activity.saves = 0;
+    assert!(activity.claim_restart());
+}

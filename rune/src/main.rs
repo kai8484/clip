@@ -69,6 +69,9 @@ impl AppSink for RuneSink {
             }
         })
     }
+    fn update_in_background(&self) -> Option<bool> {
+        Some(!self.0.is_visible())
+    }
     fn request_exit(&self) {
         self.0.quit()
     }
@@ -179,8 +182,7 @@ fn main() {
             }
             update::cleanup_old_exe(&current_exe);
             if launched_updated {
-                // The previous copy sleeps ~150 ms before shutting down, so retry removing its
-                // renamed `clip.exe.old` once it releases the image lock.
+                // Retry until the previous process releases its image lock.
                 for _ in 0..10 {
                     if update::cleanup_backup_exe(&current_exe) {
                         break;
@@ -244,11 +246,15 @@ fn main() {
     let app = app.with_state(shell);
     if let Some(ev) = show_event {
         let ev = ev.0 as usize;
+        let exiting = core.exiting();
         std::thread::spawn(move || {
             let ev = HANDLE(ev as *mut _);
             while unsafe { WaitForSingleObject(ev, INFINITE) }
                 == windows::Win32::Foundation::WAIT_OBJECT_0
             {
+                if exiting.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
                 handle.open()
             }
         });
@@ -262,7 +268,6 @@ fn main() {
         core.lock().rec = Some(rec);
     }
     std::thread::spawn(prune_thumb_cache);
-    // First check ~15 s after launch, then every 6 hours until shutdown.
     core.spawn_update_checker();
 
     app.run();

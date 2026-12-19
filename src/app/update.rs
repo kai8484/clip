@@ -15,10 +15,10 @@ use windows::Win32::Networking::WinHttp::*;
 
 /// `GET /releases/latest` for the clip repository. Anonymous, read-only.
 pub const RELEASES_LATEST_URL: &str = "https://api.github.com/repos/kai8484/clip/releases/latest";
-/// Periodic background check: cheap (ETag-conditional), so a few requests a day is plenty.
-pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+/// Periodic background check: reuse the ETag when the release is unchanged.
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// First background check after launch: long enough not to compete with startup work.
-pub const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(15);
+pub const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(5);
 /// Hard ceiling for a downloaded `clip.exe`; a build that large is a bug or an attack.
 pub const MAX_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
 
@@ -455,14 +455,22 @@ struct GhRelease {
 pub enum Checksum {
     /// GitHub computed it: `digest: "sha256:<hex>"`.
     Inline(String),
+    Both { digest: String, url: String },
     /// Published as a `clip.exe.sha256` asset.
     Sidecar(String),
 }
 
 impl Checksum {
-    /// The expected hash, downloading the sidecar when the release published no digest.
+    /// The expected hash, checking both sources when available.
     fn resolve(&self, allow_localhost: bool) -> Result<String, String> {
         match self {
+            Self::Both { digest, url } => {
+                let hash = fetch_sha256_sidecar(url, allow_localhost)?;
+                if hash != *digest {
+                    return Err("Release digest and checksum file disagree.".into());
+                }
+                Ok(hash)
+            }
             Self::Inline(hex) => Ok(hex.clone()),
             Self::Sidecar(url) => fetch_sha256_sidecar(url, allow_localhost),
         }
@@ -595,7 +603,11 @@ fn downloadable(
         .filter(|(kind, _)| kind.eq_ignore_ascii_case("sha256"))
         .and_then(|(_, hex)| normalize_sha256(hex));
     let checksum = match (inline, named(SIDECAR_NAME)) {
-        (Some(hex), _) => Checksum::Inline(hex),
+        (Some(digest), Some(sidecar)) => Checksum::Both {
+            digest,
+            url: sidecar.browser_download_url.clone(),
+        },
+        (Some(hex), None) => Checksum::Inline(hex),
         (None, Some(sidecar))
             if is_allowed_download_url(&sidecar.browser_download_url, allow_localhost) =>
         {
@@ -627,22 +639,82 @@ pub fn download_and_apply_update(
     info: &UpdateInfo,
     allow_localhost: bool,
 ) -> Result<String, String> {
+    let bytes = download_verified(info, allow_localhost)?;
+    install_verified(current_exe, &bytes)?;
+    Ok(info.version.clone())
+}
+
+pub(super) fn download_verified(info: &UpdateInfo, allow_localhost: bool) -> Result<Vec<u8>, String> {
     if !is_allowed_download_url(&info.url, allow_localhost) {
         return Err("The update download URL is not on GitHub.".into());
     }
     let expected = info.checksum.resolve(allow_localhost)?;
     let get = Get { headers: &[], max_body: MAX_DOWNLOAD_BYTES, allow_localhost };
-    let bytes = verified(http_get(&info.url, &get)?, info.size, &expected)?;
+    verified(http_get(&info.url, &get)?, info.size, &expected)
+}
+
+/// Keep verified bytes in memory until idle so a stale staged file can never be installed.
+pub(super) fn install_verified(current_exe: &Path, bytes: &[u8]) -> Result<(), String> {
 
     // Written next to clip.exe (never to %TEMP%) so the final rename stays on one volume.
     let new_exe = current_exe.with_file_name(NEW_EXE_NAME);
-    std::fs::write(&new_exe, &bytes)
+    std::fs::write(&new_exe, bytes)
         .map_err(|e| format!("Could not save the update to {}: {e}", new_exe.display()))?;
     if let Err(e) = swap_exe_files(current_exe, &new_exe) {
         let _ = std::fs::remove_file(&new_exe);
         return Err(e);
     }
-    Ok(info.version.clone())
+    Ok(())
+}
+
+pub(super) fn install_and_restart(
+    exe: &Path,
+    bytes: &[u8],
+    hidden: bool,
+    launch: impl FnOnce(&mut std::process::Command) -> std::io::Result<()>,
+) -> Result<(), String> {
+    install_verified(exe, bytes)?;
+    let mut command = std::process::Command::new(exe);
+    command.arg("--updated");
+    if hidden {
+        command.arg("--background");
+    }
+    if let Err(error) = launch(&mut command) {
+        std::fs::rename(exe.with_file_name(OLD_EXE_NAME), exe)
+            .map_err(|e| format!("Restart failed ({error}), rollback failed ({e})."))?;
+        return Err(format!("Restart failed ({error}). Restored previous version."));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct UpdateActivity {
+    pub saves: usize,
+    // Each queued trim or share holds a clone until its worker finishes.
+    jobs: std::sync::Arc<()>,
+    restarting: bool,
+}
+
+impl UpdateActivity {
+    pub fn start_job(&self) -> Option<std::sync::Arc<()>> {
+        (!self.restarting).then(|| self.jobs.clone())
+    }
+
+    pub fn can_save(&self) -> bool {
+        !self.restarting
+    }
+
+    pub(super) fn claim_restart(&mut self) -> bool {
+        if self.restarting || self.saves != 0 || std::sync::Arc::strong_count(&self.jobs) != 1 {
+            return false;
+        }
+        self.restarting = true;
+        true
+    }
+
+    pub(super) fn cancel_restart(&mut self) {
+        self.restarting = false;
+    }
 }
 
 /// The verified body of a download.

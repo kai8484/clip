@@ -44,7 +44,8 @@ pub fn acquire_instance_mutex() -> Option<HANDLE> {
 /// Acquires the single-instance mutex. The freshly installed copy retries briefly because the
 /// downloads copy releases the mutex right after spawning it.
 pub fn acquire_instance_mutex_with_retry(handoff: bool) -> Option<HANDLE> {
-    let attempts = if handoff { 40 } else { 1 };
+    // A recorder may still be draining GPU work during an automatic restart.
+    let attempts = if handoff { 600 } else { 1 };
     for attempt in 0..attempts {
         if let Some(handle) = acquire_instance_mutex() {
             return Some(handle);

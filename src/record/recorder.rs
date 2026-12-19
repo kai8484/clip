@@ -56,8 +56,8 @@ impl Recorder {
         Self { tx, handle }
     }
 
-    pub fn save(&self) {
-        let _ = self.tx.send(Cmd::Save);
+    pub fn save(&self) -> bool {
+        self.tx.send(Cmd::Save).is_ok()
     }
 
     pub fn update(&self, cfg: Config) {

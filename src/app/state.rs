@@ -161,6 +161,7 @@ pub struct WindowGeometry {
 
 /// Update state shared by the background checker, the commands and the webview.
 pub struct UpdateManagerState {
+    pub activity: update::UpdateActivity,
     /// Latest status shown in Settings and on the titlebar pill.
     pub status: update::UpdateStatus,
     /// HTTP validator from the last release check, so polling stays a cheap `304`.
@@ -176,6 +177,7 @@ pub struct UpdateManagerState {
 impl UpdateManagerState {
     pub fn new() -> Self {
         Self {
+            activity: Default::default(),
             status: update::UpdateStatus::default(),
             etag: None,
             info: None,
@@ -211,7 +213,7 @@ pub fn wait_for_update_shutdown(
 ) -> bool {
     let (lock, wake) = &**shutdown;
     let guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-    match wake.wait_timeout(guard, timeout) {
+    match wake.wait_timeout_while(guard, timeout, |stopped| !*stopped) {
         Ok((guard, _)) => *guard,
         // A panicked checker must not keep this thread alive.
         Err(_) => true,

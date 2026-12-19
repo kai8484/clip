@@ -373,7 +373,7 @@ fn run_player(path: &Path, rx: &Receiver<PlaybackCommand>, tx: &Output, stop: &A
 }
 
 pub fn rgba(mut f: DecodedFrame) -> DecodedFrame {
-    for p in f.bgra.chunks_exact_mut(4) {
+    for p in f.bgra.as_chunks_mut::<4>().0 {
         p.swap(0, 2);
         p[3] = 255;
     }
