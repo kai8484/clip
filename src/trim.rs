@@ -2,27 +2,22 @@
 //! decoded video/audio reader for the in-app player, WASAPI playback output, and a frame-accurate
 //! H.264 + AAC export.
 //!
-//! Playback decodes native NV12 through Media Foundation, reads DXVA surfaces back through a
-//! reusable D3D11 staging texture, and converts directly to RGBA/BGRA. Export can use the shared
-//! D3D11 manager for NV12 decode and H.264 encoding.
+//! Playback decodes native NV12 through Media Foundation on the CPU, scales directly to the
+//! player size and converts to RGBA/BGRA, with zero GPU decode or VRAM use. Export can use the
+//! shared D3D11 manager for NV12 decode and H.264 encoding.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use windows::core::{Interface, Type};
-use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::core::Interface;
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
 use windows::Win32::Media::MediaFoundation::{
-    eAVEncH264VProfile_High, IMF2DBuffer, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer,
+    eAVEncH264VProfile_High, IMF2DBuffer, IMFDXGIDeviceManager, IMFMediaBuffer,
     IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MFCreateAttributes, MFCreateMediaType,
     MFCreateSinkWriterFromURL, MFMediaType_Video, MFSampleExtension_CleanPoint,
     MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_RGB32,
@@ -147,6 +142,24 @@ pub struct Nv12Frame {
     pub height: u32,
     /// Packed Y plane (width * height bytes) followed immediately by interleaved UV plane (width * (height / 2) bytes).
     pub data: Vec<u8>,
+}
+
+/// What a sequential scan produced after handing every decoded frame to its callback.
+pub enum ScanOutcome {
+    /// First frame with `pts_ms >= target_ms`, or the last frame at EOS when the target is past it.
+    Frame {
+        pts_ms: u64,
+        /// PTS (ms) of the frame immediately preceding this one in the scan, if known.
+        prev_pts_ms: Option<u64>,
+        /// True if the frame was marked `MFSampleExtension_CleanPoint` (IDR keyframe).
+        is_keyframe: bool,
+    },
+    /// Preempted by `cancel()` before reaching the target.
+    Cancelled {
+        cursor_pts_ms: Option<u64>,
+    },
+    /// End of stream with no frame decoded.
+    Eof,
 }
 
 /// What one trip through the decoder produced while advancing to a target time.
@@ -552,28 +565,6 @@ fn force_opaque(bgra: &mut [u8]) {
     }
 }
 
-/// Reusable D3D11 staging texture for reading back DXVA NV12 surfaces on the CPU.
-struct D3D11Staging {
-    device: ID3D11Device,
-    ctx: ID3D11DeviceContext,
-    tex: ID3D11Texture2D,
-    width: u32,
-    height: u32,
-    format: DXGI_FORMAT,
-}
-
-/// Unmaps a mapped staging subresource however the read ends.
-struct MappedGuard<'a> {
-    ctx: &'a ID3D11DeviceContext,
-    tex: &'a ID3D11Texture2D,
-}
-
-impl Drop for MappedGuard<'_> {
-    fn drop(&mut self) {
-        unsafe { self.ctx.Unmap(self.tex, 0) };
-    }
-}
-
 /// True when the sample carries Media Foundation's IDR / clean-point flag.
 fn sample_is_clean_point(sample: &IMFSample) -> bool {
     matches!(unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }, Ok(v) if v != 0)
@@ -670,6 +661,8 @@ fn lock_contiguous_nv12(
 }
 
 /// One video stream decoded as native NV12 and scaled directly to packed NV12 frames.
+///
+/// Always decodes in system memory: no DXGI device manager, no GPU video decode, no VRAM.
 struct Nv12Reader {
     r: IMFSourceReader,
     out_w: u32,
@@ -677,35 +670,22 @@ struct Nv12Reader {
     src_w: u32,
     src_h: u32,
     stride: i32,
-    hw: bool,
-    staging: Option<D3D11Staging>,
     duration_ms: u64,
+    fps: f32,
     spare_nv12: Vec<u8>,
     last_keyframe_ms: Option<u64>,
     has_audio: bool,
 }
 
 impl Nv12Reader {
-    /// Opens a native NV12 reader, preferring hardware decode + DXVA surfaces when `use_gpu`.
-    fn open(path: &Path, max_width: u32, use_gpu: bool) -> Result<Self, String> {
-        if use_gpu {
-            if let Ok(mgr) = library::d3d_manager() {
-                let gpu = unsafe { library::reader(path, library::Decode::Native, Some(&mgr)) }
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| library::probe_reader(r).map_err(|e| e.to_string()))
-                    .and_then(|(pr, r)| Self::from_reader(r, &pr, max_width, true));
-                match gpu {
-                    Ok(reader) => return Ok(reader),
-                    Err(e) => log(&format!("trim: GPU NV12 decode unavailable ({e}), using CPU")),
-                }
-            }
-        }
+    /// Opens a native NV12 reader on the CPU decoder.
+    fn open(path: &Path, max_width: u32) -> Result<Self, String> {
         let (pr, r) = library::probe_with_decode(path, library::Decode::Native).map_err(|e| e.to_string())?;
-        Self::from_reader(r, &pr, max_width, false)
+        Self::from_reader(r, &pr, max_width)
     }
 
     /// Switches an open reader to NV12 output at its native size, scaling to `max_width` on read.
-    fn from_reader(r: IMFSourceReader, pr: &Probe, max_width: u32, hw: bool) -> Result<Self, String> {
+    fn from_reader(r: IMFSourceReader, pr: &Probe, max_width: u32) -> Result<Self, String> {
         if pr.width == 0 || pr.height == 0 || pr.width > MAX_DIM || pr.height > MAX_DIM {
             return Err(format!("invalid video frame size {}x{}", pr.width, pr.height));
         }
@@ -714,6 +694,7 @@ impl Nv12Reader {
             return Err("The file has no decodable video.".into());
         }
         let has_audio = unsafe { r.GetNativeMediaType(AUDIO, 0) }.is_ok();
+        let fps = video_fps(&r);
         unsafe {
             r.SetStreamSelection(ANY, false).map_err(err)?;
             r.SetStreamSelection(VIDEO, true).map_err(err)?;
@@ -729,9 +710,8 @@ impl Nv12Reader {
             src_w: pr.width,
             src_h: pr.height,
             stride: 0,
-            hw,
-            staging: None,
             duration_ms: ms_of(pr.duration.max(0)),
+            fps,
             spare_nv12: Vec::new(),
             last_keyframe_ms: None,
             has_audio,
@@ -753,9 +733,6 @@ impl Nv12Reader {
                 return Err("decoder switched to an unexpected video subtype".into());
             }
         }
-        if w != self.src_w || h != self.src_h {
-            self.staging = None;
-        }
         self.src_w = w;
         self.src_h = h;
         self.stride = unsafe { cur.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.map_or(w.cast_signed(), u32::cast_signed);
@@ -764,94 +741,6 @@ impl Nv12Reader {
 
     fn seek(&self, ticks: i64) -> Result<(), String> {
         unsafe { library::seek(&self.r, ticks) }.map_err(|e| e.to_string())
-    }
-
-    /// Returns (creating or resizing as needed) a staging texture matching `desc`.
-    fn ensure_staging(&mut self, tex: &ID3D11Texture2D, desc: &D3D11_TEXTURE2D_DESC) -> Result<&D3D11Staging, String> {
-        let device = unsafe { tex.GetDevice() }.map_err(err)?;
-        let reuse = self.staging.as_ref().is_some_and(|st| {
-            st.width == desc.Width
-                && st.height == desc.Height
-                && st.format == desc.Format
-                && Interface::as_raw(&st.device) == Interface::as_raw(&device)
-        });
-        if !reuse {
-            let ctx = unsafe { device.GetImmediateContext() }.map_err(err)?;
-            let sdesc = D3D11_TEXTURE2D_DESC {
-                Width: desc.Width,
-                Height: desc.Height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: desc.Format,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0.cast_unsigned(),
-                MiscFlags: 0,
-            };
-            let mut created: Option<ID3D11Texture2D> = None;
-            unsafe { device.CreateTexture2D(&sdesc, None, Some(&raw mut created)) }.map_err(err)?;
-            let tex = created.ok_or("D3D11 did not return a staging texture.")?;
-            self.staging = Some(D3D11Staging {
-                device,
-                ctx,
-                tex,
-                width: desc.Width,
-                height: desc.Height,
-                format: desc.Format,
-            });
-        }
-        self.staging.as_ref().ok_or_else(|| "D3D11 staging texture unavailable.".to_string())
-    }
-
-    /// Copies a DXGI NV12 surface through the staging texture and scales it into `data`.
-    /// `Ok(None)` when the surface is not NV12, so the caller can try the CPU path.
-    fn try_dxgi(&mut self, dxgi: &IMFDXGIBuffer, sw: u32, sh: u32, data: &mut Vec<u8>) -> Result<Option<()>, String> {
-        let mut raw = std::ptr::null_mut();
-        unsafe { dxgi.GetResource(&ID3D11Texture2D::IID, &raw mut raw) }.map_err(err)?;
-        let tex: ID3D11Texture2D = unsafe { Type::from_abi(raw) }.map_err(err)?;
-        let subresource = unsafe { dxgi.GetSubresourceIndex() }.map_err(err)?;
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { tex.GetDesc(&raw mut desc) };
-        if desc.Format != DXGI_FORMAT_NV12 {
-            return Ok(None);
-        }
-        if sw > desc.Width || sh > desc.Height {
-            return Err(format!("decoded frame {sw}x{sh} exceeds its surface {}x{}", desc.Width, desc.Height));
-        }
-        let (out_w, out_h) = (self.out_w, self.out_h);
-        let staging = self.ensure_staging(&tex, &desc)?;
-        unsafe { staging.ctx.CopySubresourceRegion(&staging.tex, 0, 0, 0, 0, &tex, subresource, None) };
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe { staging.ctx.Map(&staging.tex, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped)) }.map_err(err)?;
-        let _unmap = MappedGuard { ctx: &staging.ctx, tex: &staging.tex };
-        let pitch = mapped.RowPitch as usize;
-        let (w, h) = (sw as usize, sh as usize);
-        let tex_h = desc.Height as usize;
-        let chroma_rows = h.div_ceil(2);
-        let overflow = || "video frame size overflow".to_string();
-        let fits = !mapped.pData.is_null()
-            && pitch >= w
-            && tex_h >= h
-            && tex_h / 2 >= chroma_rows;
-        if !fits {
-            return Err("D3D11 staging texture is smaller than the decoded frame.".into());
-        }
-        let y_len = pitch.checked_mul(h).ok_or_else(overflow)?;
-        let uv_len = pitch.checked_mul(chroma_rows).ok_or_else(overflow)?;
-        // NV12 places the interleaved UV plane after the full (possibly padded) texture height.
-        let uv_offset = pitch.checked_mul(tex_h).ok_or_else(overflow)?;
-        let base = mapped.pData.cast::<u8>();
-        // SAFETY: the mapped staging texture holds `pitch * tex_h` luma bytes and `pitch * tex_h / 2`
-        // chroma bytes, and `fits` bounds the visible rows read below.
-        let (y, uv) = unsafe {
-            (
-                std::slice::from_raw_parts(base, y_len),
-                std::slice::from_raw_parts(base.add(uv_offset), uv_len),
-            )
-        };
-        downscale_nv12_into(data, y, pitch, uv, pitch, sw, sh, out_w, out_h);
-        Ok(Some(()))
     }
 
     /// Materializes one sample into packed NV12 at the reader's output size.
@@ -868,14 +757,10 @@ impl Nv12Reader {
         Ok(Nv12Frame { pts_ms, width: self.out_w, height: self.out_h, data })
     }
 
-    /// Reads pixels from a DXGI, 2D or contiguous NV12 Media Foundation buffer.
+    /// Reads pixels from a 2D or contiguous CPU NV12 Media Foundation buffer.
     fn fill_frame(&mut self, s: &IMFSample, sw: u32, sh: u32, data: &mut Vec<u8>) -> Result<(), String> {
         if let Ok(buf) = unsafe { s.GetBufferByIndex(0) } {
-            if let Ok(dxgi) = buf.cast::<IMFDXGIBuffer>() {
-                if self.try_dxgi(&dxgi, sw, sh, data)?.is_some() {
-                    return Ok(());
-                }
-            } else if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
+            if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
                 if try_lock2d(&b2, &buf, sw, sh, self.out_w, self.out_h, data)? {
                     return Ok(());
                 }
@@ -952,6 +837,52 @@ impl Nv12Reader {
             }
             let frame = self.materialize_sample(&s, pts_ms)?;
             return Ok(AdvanceOutcome::Frame { frame, prev_pts_ms: prev_hint, is_keyframe: is_key });
+        }
+    }
+
+    /// Decodes forward frame by frame, handing every materialized frame to
+    /// `on_frame(frame, prev_pts_ms, is_keyframe)`. Returning `true` from `on_frame` stops the
+    /// scan on that frame; `ScanOutcome::Frame` reports the last consumed frame.
+    fn advance_frames(
+        &mut self,
+        mut prev_hint: Option<u64>,
+        mut cancel: impl FnMut() -> bool,
+        mut on_frame: impl FnMut(&Nv12Frame, Option<u64>, bool) -> bool,
+    ) -> Result<ScanOutcome, String> {
+        let mut last: Option<(u64, Option<u64>, bool)> = None;
+        loop {
+            if cancel() {
+                return Ok(ScanOutcome::Cancelled { cursor_pts_ms: prev_hint });
+            }
+            let (mut flags, mut pts, mut sample) = (0u32, 0i64, None);
+            unsafe { self.r.ReadSample(VIDEO, 0, None, Some(&raw mut flags), Some(&raw mut pts), Some(&raw mut sample)) }
+                .map_err(err)?;
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                self.refresh()?;
+            }
+            let Some(s) = sample else {
+                if flags & EOS != 0 {
+                    if let Some((pts_ms, prev_pts_ms, is_keyframe)) = last {
+                        return Ok(ScanOutcome::Frame { pts_ms, prev_pts_ms, is_keyframe });
+                    }
+                    return Ok(ScanOutcome::Eof);
+                }
+                continue;
+            };
+            let pts_ms = ms_of(pts);
+            let is_key = sample_is_clean_point(&s);
+            if is_key {
+                self.last_keyframe_ms = Some(pts_ms);
+            }
+            let frame = self.materialize_sample(&s, pts_ms)?;
+            let prev = prev_hint;
+            let stop = on_frame(&frame, prev, is_key);
+            self.spare_nv12 = frame.data;
+            prev_hint = Some(pts_ms);
+            last = Some((pts_ms, prev, is_key));
+            if stop {
+                return Ok(ScanOutcome::Frame { pts_ms, prev_pts_ms: prev, is_keyframe: is_key });
+            }
         }
     }
 
@@ -1237,8 +1168,7 @@ impl Pass {
 ///
 /// Each target seeks straight to its keyframe and reads one frame (no GOP walk); when a seek
 /// lands on the same frame as the previous cell (e.g. a clip with a single keyframe) it switches
-/// to one sequential pass over all targets. CPU-only, so it never contends with the player's
-/// D3D11 device.
+/// to one sequential pass over all targets. CPU-only, zero VRAM.
 ///
 /// # Errors
 /// Fails when the clip cannot be decoded.
@@ -1262,7 +1192,7 @@ pub fn decode_filmstrip(
     }
     let duration_ms = ms_of(probe.duration.max(0));
     let targets = sample_times(count, duration_ms);
-    let mut video = Nv12Reader::from_reader(reader, &probe, width, false)?;
+    let mut video = Nv12Reader::from_reader(reader, &probe, width)?;
     let mut frames = Vec::with_capacity(count);
     let mut sequential = false;
     for &t in &targets {
@@ -1375,17 +1305,17 @@ impl ClipPlayerReader {
     /// Fails when the clip has no decodable video.
     pub fn open_scaled(path: &Path, max_width: u32) -> Result<Self, String> {
         let mf = Mf::init();
-        let video = Nv12Reader::open(path, max_width.clamp(2, PLAYER_MAX_WIDTH), false)?;
+        let video = Nv12Reader::open(path, max_width.clamp(2, PLAYER_MAX_WIDTH))?;
         Ok(Self::from_video(path, video, mf))
     }
 
-    /// Opens the editor trimmer player: hardware NV12 decode with a clean CPU NV12 fallback.
+    /// Opens the editor trimmer player: CPU NV12 decode (zero GPU/VRAM, no D3D11 device).
     ///
     /// # Errors
     /// Fails when the clip has no decodable video.
     pub fn open_editor(path: &Path, max_width: u32) -> Result<Self, String> {
         let mf = Mf::init();
-        let video = Nv12Reader::open(path, max_width.clamp(2, PLAYER_MAX_WIDTH), true)?;
+        let video = Nv12Reader::open(path, max_width.clamp(2, PLAYER_MAX_WIDTH))?;
         Ok(Self::from_video(path, video, mf))
     }
 
@@ -1422,11 +1352,6 @@ impl ClipPlayerReader {
     #[must_use]
     pub fn last_keyframe_ms(&self) -> Option<u64> {
         self.video.last_keyframe_ms()
-    }
-
-    #[must_use]
-    pub fn is_hw_decode(&self) -> bool {
-        self.video.hw
     }
 
     #[must_use]
@@ -1493,6 +1418,24 @@ impl ClipPlayerReader {
         cancel: impl FnMut() -> bool,
     ) -> Result<AdvanceOutcome, String> {
         self.video.advance_to(target_ms, prev_hint, cancel)
+    }
+
+    /// Decodes forward frame by frame, stopping when `on_frame` returns `true`.
+    ///
+    /// # Errors
+    /// Fails when the video decoder stops with an error.
+    pub fn advance_frames_nv12(
+        &mut self,
+        prev_hint: Option<u64>,
+        cancel: impl FnMut() -> bool,
+        on_frame: impl FnMut(&Nv12Frame, Option<u64>, bool) -> bool,
+    ) -> Result<ScanOutcome, String> {
+        self.video.advance_frames(prev_hint, cancel, on_frame)
+    }
+
+    #[must_use]
+    pub fn fps(&self) -> f32 {
+        self.video.fps
     }
 
     /// Reads the next frame in presentation order as NV12 plus whether it was a keyframe.

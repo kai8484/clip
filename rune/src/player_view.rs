@@ -9,7 +9,7 @@ use clip::{
     app::clips::ClipEntry,
     mf::RATE,
     trim::{
-        nv12_to_rgba_into, AdvanceOutcome, ClipPlayerReader, DecodedFrame, Nv12Frame,
+        nv12_to_rgba_into, AdvanceOutcome, ClipPlayerReader, DecodedFrame, ScanOutcome,
         WasapiAudioOut,
     },
 };
@@ -25,7 +25,9 @@ use std::{
     time::{Duration, Instant},
 };
 const AUDIO_HEADROOM_MS: f64 = 60.;
-const NV12_CACHE_CAPACITY: usize = 48;
+/// Display-ready 730x410 RGBA cache: 128 frames is ~146 MiB, capped at 150 MiB.
+const FRAME_CACHE_CAPACITY: usize = 128;
+const FRAME_CACHE_MAX_BYTES: usize = 150 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 enum PlaybackCommand {
@@ -46,49 +48,83 @@ struct SeekSlot {
 
 type SeekCondvar = Arc<(Mutex<SeekSlot>, Condvar)>;
 
+/// Display-ready RGBA frame plus the target interval that maps to it.
 struct CacheEntry {
     cover_start_ms: u64,
-    frame: Nv12Frame,
+    pts_ms: u64,
+    width: u32,
+    height: u32,
+    rgba: Arc<[u8]>,
     last_use: u64,
 }
 
-struct Nv12Cache {
+/// Bounded LRU cache of display-ready RGBA frames, kept sorted by PTS.
+///
+/// Hits hand out a cloned `Arc<[u8]>` for Rune's `set_shared`, so scrubbing does zero decode,
+/// zero scaling and zero NV12-to-RGBA conversion. Cached scrub frames are sampled on a global
+/// frame grid so one sequential decode pass fills the timeline sparsely enough to fit the budget.
+struct FrameCache {
     entries: Vec<CacheEntry>,
+    bytes: usize,
     tick: u64,
 }
 
-impl Nv12Cache {
+impl FrameCache {
     fn new() -> Self {
-        Self { entries: Vec::with_capacity(NV12_CACHE_CAPACITY), tick: 0 }
+        Self { entries: Vec::with_capacity(FRAME_CACHE_CAPACITY), bytes: 0, tick: 0 }
     }
 
     fn covers(entry: &CacheEntry, target_ms: u64) -> bool {
-        entry.cover_start_ms <= target_ms && target_ms <= entry.frame.pts_ms
+        entry.cover_start_ms <= target_ms && target_ms <= entry.pts_ms
     }
 
-    fn lookup(&mut self, target_ms: u64) -> Option<&Nv12Frame> {
+    fn lookup(&mut self, target_ms: u64) -> Option<(u64, u32, u32, Arc<[u8]>)> {
         let index = self.entries.iter().position(|e| Self::covers(e, target_ms))?;
         self.tick = self.tick.wrapping_add(1);
         let entry = &mut self.entries[index];
         entry.last_use = self.tick;
-        Some(&entry.frame)
+        Some((entry.pts_ms, entry.width, entry.height, Arc::clone(&entry.rgba)))
     }
 
-    /// Inserts `frame`, returning the data buffer of any evicted or duplicate frame for reuse.
+    fn get_exact(&mut self, pts_ms: u64) -> Option<(u64, u32, u32, Arc<[u8]>)> {
+        let index = self.entries.iter().position(|e| e.pts_ms == pts_ms)?;
+        self.tick = self.tick.wrapping_add(1);
+        let entry = &mut self.entries[index];
+        entry.last_use = self.tick;
+        Some((entry.pts_ms, entry.width, entry.height, Arc::clone(&entry.rgba)))
+    }
+
+    /// Inserts a display-ready frame sorted by PTS, evicting least-recently-used unpinned
+    /// entries to stay within the frame-count and byte budgets. New intervals stay contiguous
+    /// with their neighbours so any target maps to the next cached frame without a decoder seek.
     fn insert(
         &mut self,
-        cover_start_ms: u64,
-        frame: Nv12Frame,
+        cover_hint_ms: u64,
+        pts_ms: u64,
+        width: u32,
+        height: u32,
+        rgba: Arc<[u8]>,
         pinned: (u64, u64),
-    ) -> Option<Vec<u8>> {
+    ) {
         self.tick = self.tick.wrapping_add(1);
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.frame.pts_ms == frame.pts_ms) {
-            entry.cover_start_ms = entry.cover_start_ms.min(cover_start_ms);
-            entry.last_use = self.tick;
-            return Some(frame.data);
+        let tick = self.tick;
+        if let Some(index) = self.entries.iter().position(|e| e.pts_ms == pts_ms) {
+            let prev_start = index
+                .checked_sub(1)
+                .map_or(cover_hint_ms, |i| self.entries[i].pts_ms.saturating_add(1));
+            let entry = &mut self.entries[index];
+            entry.cover_start_ms = entry.cover_start_ms.min(prev_start).min(pts_ms);
+            entry.last_use = tick;
+            return;
         }
-        let mut evicted = None;
-        if self.entries.len() >= NV12_CACHE_CAPACITY {
+        let bytes = rgba.len();
+        if bytes > FRAME_CACHE_MAX_BYTES {
+            return;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= FRAME_CACHE_CAPACITY
+                || self.bytes.saturating_add(bytes) > FRAME_CACHE_MAX_BYTES)
+        {
             let victim = self
                 .entries
                 .iter()
@@ -102,13 +138,36 @@ impl Nv12Cache {
                         .enumerate()
                         .min_by_key(|(_, e)| e.last_use)
                         .map(|(i, _)| i)
-                });
-            if let Some(index) = victim {
-                evicted = Some(self.entries.swap_remove(index).frame.data);
-            }
+                })
+                .unwrap_or(0);
+            let removed = self.entries.remove(victim);
+            self.bytes = self.bytes.saturating_sub(removed.rgba.len());
         }
-        self.entries.push(CacheEntry { cover_start_ms, frame, last_use: self.tick });
-        evicted
+        let index = self.entries.partition_point(|e| e.pts_ms < pts_ms);
+        let cover_start_ms = if index > 0 {
+            self.entries[index - 1]
+                .pts_ms
+                .saturating_add(1)
+                .max(cover_hint_ms)
+                .min(pts_ms)
+        } else {
+            cover_hint_ms.min(pts_ms)
+        };
+        if let Some(next) = self.entries.get_mut(index) {
+            next.cover_start_ms = pts_ms.saturating_add(1).min(next.pts_ms);
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.entries.insert(
+            index,
+            CacheEntry {
+                cover_start_ms,
+                pts_ms,
+                width,
+                height,
+                rgba,
+                last_use: tick,
+            },
+        );
     }
 }
 
@@ -123,17 +182,132 @@ struct SeekEngine {
     cursor_pts_ms: Option<u64>,
     gop_key_pts_ms: Option<u64>,
     keyframes: Vec<u64>,
-    cache: Nv12Cache,
+    cache: FrameCache,
+    fps: f32,
+    duration_ms: u64,
+    stride_frames: u64,
+    prefetch_running: bool,
+    prefetch_prev: Option<u64>,
+    prefetch_done: bool,
 }
 
 impl SeekEngine {
-    fn new() -> Self {
+    fn new(duration_ms: u64, fps: f32) -> Self {
+        let fps = if fps.is_finite() && fps > 0.0 { fps } else { 30.0 };
+        let frames = (duration_ms as f64 * f64::from(fps) / 1000.0).ceil().max(1.0) as usize;
+        let stride_frames =
+            frames.div_ceil(FRAME_CACHE_CAPACITY).clamp(1, 4) as u64;
         Self {
             cursor_pts_ms: None,
             gop_key_pts_ms: None,
             keyframes: Vec::new(),
-            cache: Nv12Cache::new(),
+            cache: FrameCache::new(),
+            fps,
+            duration_ms,
+            stride_frames,
+            prefetch_running: false,
+            prefetch_prev: None,
+            prefetch_done: false,
         }
+    }
+
+    fn invalidate_prefetch(&mut self) {
+        self.prefetch_running = false;
+        self.prefetch_prev = None;
+    }
+
+    /// Warms the display-ready cache sequentially with the CPU decoder while nothing else needs
+    /// the reader. Stops at each grid frame so pending seeks and commands preempt immediately.
+    fn prefetch_step(
+        &mut self,
+        reader: &mut ClipPlayerReader,
+        tx: &Output,
+    ) -> Result<bool, String> {
+        if self.prefetch_done || tx.stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        if !self.prefetch_running {
+            reader.seek_video_only(0)?;
+            self.prefetch_running = true;
+            self.prefetch_prev = None;
+            self.cursor_pts_ms = None;
+            self.gop_key_pts_ms = None;
+        }
+        let stop = &tx.stop;
+        let seek = &tx.seek;
+        let mut scan_start = self.prefetch_prev;
+        let keyframes = &mut self.keyframes;
+        let gop_key = &mut self.gop_key_pts_ms;
+        let cache = &mut self.cache;
+        let (fps, duration_ms, stride_frames) =
+            (self.fps, self.duration_ms, self.stride_frames);
+        let pinned = (0, duration_ms);
+        let outcome = reader.advance_frames_nv12(
+            self.prefetch_prev,
+            || {
+                if stop.load(Ordering::Relaxed) {
+                    return true;
+                }
+                let (lock, _) = &**seek;
+                let slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+                slot.desired.is_some() || slot.cmd_pending
+            },
+            |frame, _prev_pts_ms, is_keyframe| {
+                if is_keyframe {
+                    if let Err(index) = keyframes.binary_search(&frame.pts_ms) {
+                        keyframes.insert(index, frame.pts_ms);
+                    }
+                    *gop_key = Some(frame.pts_ms);
+                }
+                let start_ms = *scan_start.get_or_insert(frame.pts_ms);
+                if !Self::on_cache_grid(fps, duration_ms, stride_frames, frame.pts_ms) {
+                    return false;
+                }
+                if let Some((pts, width, height, rgba)) = cache.get_exact(frame.pts_ms) {
+                    cache.insert(start_ms, pts, width, height, rgba, pinned);
+                    return true;
+                }
+                let mut rgba = Vec::new();
+                nv12_to_rgba_into(frame, &mut rgba);
+                let rgba: Arc<[u8]> = rgba.into();
+                cache.insert(
+                    start_ms,
+                    frame.pts_ms,
+                    frame.width,
+                    frame.height,
+                    rgba,
+                    pinned,
+                );
+                true
+            },
+        )?;
+        match outcome {
+            ScanOutcome::Frame { pts_ms, is_keyframe, .. } => {
+                if is_keyframe {
+                    self.record_keyframe(pts_ms);
+                    self.gop_key_pts_ms = Some(pts_ms);
+                }
+                self.prefetch_prev = Some(pts_ms);
+                Ok(true)
+            }
+            ScanOutcome::Cancelled { cursor_pts_ms } => {
+                self.prefetch_prev = cursor_pts_ms;
+                Ok(false)
+            }
+            ScanOutcome::Eof => {
+                self.prefetch_done = true;
+                self.invalidate_prefetch();
+                Ok(false)
+            }
+        }
+    }
+
+    /// Whether a frame lands on the global scrub grid (or near the tail of the clip, which
+    /// needs a cached end frame even when it falls between grid slots).
+    fn on_cache_grid(fps: f32, duration_ms: u64, stride_frames: u64, pts_ms: u64) -> bool {
+        let frame_ms = 1000.0 / f64::from(fps);
+        let index = (pts_ms as f64 * f64::from(fps) / 1000.0).round() as u64;
+        index.is_multiple_of(stride_frames) || pts_ms as f64 + 2.5 * frame_ms >= duration_ms as f64
     }
 
     fn record_keyframe(&mut self, pts_ms: u64) {
@@ -150,27 +324,24 @@ impl SeekEngine {
         player: &mut Player,
         tx: &Output,
     ) -> Result<SeekResult, String> {
-        if let Some(frame) = self.cache.lookup(target_ms) {
-            let (pts_ms, width, height) = (frame.pts_ms, frame.width, frame.height);
-            let mut rgba = tx.take_spare();
-            nv12_to_rgba_into(frame, &mut rgba);
+        if let Some((pts_ms, width, height, rgba)) = self.cache.lookup(target_ms) {
             reader.mark_audio_dirty();
             player.clear_next(tx);
             player.playhead_ms = pts_ms;
             player.needs_align = true;
+            player.pending_align = None;
             player.clear_audio_buf();
             player.anchor = Instant::now();
             player.anchor_ms = pts_ms;
             if tx.latest_gen.load(Ordering::Relaxed) == generation
                 && !tx.stop.load(Ordering::Relaxed)
             {
-                tx.frame_rgba(pts_ms, width, height, rgba, generation);
-            } else {
-                tx.recycle_spare(rgba);
+                tx.frame_shared(pts_ms, width, height, rgba, generation);
             }
             return Ok(SeekResult::Cached);
         }
 
+        self.invalidate_prefetch();
         let forward = self.cursor_pts_ms.filter(|&cur| {
             if target_ms <= cur {
                 return false;
@@ -189,52 +360,99 @@ impl SeekEngine {
             None
         };
 
+        let pinned = tx.seek.0.lock().unwrap().pinned;
         let stop = &tx.stop;
         let latest_gen = &tx.latest_gen;
-        let outcome = reader.advance_to_nv12(target_ms, prev_hint, || {
-            stop.load(Ordering::Relaxed) || latest_gen.load(Ordering::Relaxed) != generation
-        })?;
+        let mut target_frame: Option<(u64, u32, u32, Arc<[u8]>)> = None;
+        let mut scan_start = prev_hint;
+        let keyframes = &mut self.keyframes;
+        let gop_key = &mut self.gop_key_pts_ms;
+        let cache = &mut self.cache;
+        let (fps, duration_ms, stride_frames) =
+            (self.fps, self.duration_ms, self.stride_frames);
+        let outcome = reader.advance_frames_nv12(
+            prev_hint,
+            || stop.load(Ordering::Relaxed) || latest_gen.load(Ordering::Relaxed) != generation,
+            |frame, _prev_pts_ms, is_keyframe| {
+                if is_keyframe {
+                    if let Err(index) = keyframes.binary_search(&frame.pts_ms) {
+                        keyframes.insert(index, frame.pts_ms);
+                    }
+                    *gop_key = Some(frame.pts_ms);
+                }
+                if stop.load(Ordering::Relaxed)
+                    || latest_gen.load(Ordering::Relaxed) != generation
+                {
+                    return true;
+                }
+                let start_ms = *scan_start.get_or_insert(frame.pts_ms);
+                if !Self::on_cache_grid(fps, duration_ms, stride_frames, frame.pts_ms) {
+                    return false;
+                }
+                if let Some((pts, width, height, rgba)) = cache.get_exact(frame.pts_ms) {
+                    if frame.pts_ms >= target_ms {
+                        // Refresh coverage against the newly inserted preceding grid frame.
+                        cache.insert(
+                            start_ms,
+                            pts,
+                            width,
+                            height,
+                            Arc::clone(&rgba),
+                            pinned,
+                        );
+                        target_frame = Some((pts, width, height, rgba));
+                        return true;
+                    }
+                    return false;
+                }
+                let mut rgba = Vec::new();
+                nv12_to_rgba_into(frame, &mut rgba);
+                let rgba: Arc<[u8]> = rgba.into();
+                cache.insert(
+                    start_ms,
+                    frame.pts_ms,
+                    frame.width,
+                    frame.height,
+                    Arc::clone(&rgba),
+                    pinned,
+                );
+                if frame.pts_ms >= target_ms {
+                    target_frame = Some((frame.pts_ms, frame.width, frame.height, rgba));
+                    return true;
+                }
+                false
+            },
+        )?;
         match outcome {
-            AdvanceOutcome::Frame { frame, prev_pts_ms, is_keyframe } => {
+            ScanOutcome::Frame { pts_ms, is_keyframe, .. } => {
                 if let Some(k) = reader.last_keyframe_ms() {
                     self.record_keyframe(k);
                     self.gop_key_pts_ms = Some(k);
                 }
                 if is_keyframe {
-                    self.record_keyframe(frame.pts_ms);
-                    self.gop_key_pts_ms = Some(frame.pts_ms);
+                    self.record_keyframe(pts_ms);
+                    self.gop_key_pts_ms = Some(pts_ms);
                 }
-                let cover_start_ms = if target_ms <= frame.pts_ms {
-                    prev_pts_ms.map_or(frame.pts_ms.min(target_ms), |p| {
-                        p.saturating_add(1).min(target_ms).min(frame.pts_ms)
-                    })
-                } else {
-                    prev_pts_ms.map_or(frame.pts_ms.min(target_ms), |p| p.saturating_add(1))
+                self.cursor_pts_ms = Some(pts_ms);
+                let target_frame = target_frame.or_else(|| self.cache.get_exact(pts_ms));
+                let Some((frame_pts, width, height, rgba)) = target_frame else {
+                    return Ok(SeekResult::Cancelled);
                 };
-                self.cursor_pts_ms = Some(frame.pts_ms);
-                let (pts_ms, width, height) = (frame.pts_ms, frame.width, frame.height);
-                let mut rgba = tx.take_spare();
-                nv12_to_rgba_into(&frame, &mut rgba);
-                let pinned = tx.seek.0.lock().unwrap().pinned;
-                if let Some(evicted) = self.cache.insert(cover_start_ms, frame, pinned) {
-                    reader.recycle_nv12(evicted);
-                }
                 player.clear_next(tx);
-                player.playhead_ms = pts_ms;
+                player.playhead_ms = frame_pts;
                 player.needs_align = true;
+                player.pending_align = None;
                 player.clear_audio_buf();
                 player.anchor = Instant::now();
-                player.anchor_ms = pts_ms;
+                player.anchor_ms = frame_pts;
                 if tx.latest_gen.load(Ordering::Relaxed) == generation
                     && !tx.stop.load(Ordering::Relaxed)
                 {
-                    tx.frame_rgba(pts_ms, width, height, rgba, generation);
-                } else {
-                    tx.recycle_spare(rgba);
+                    tx.frame_shared(frame_pts, width, height, rgba, generation);
                 }
                 Ok(SeekResult::Frame)
             }
-            AdvanceOutcome::Cancelled { cursor_pts_ms } => {
+            ScanOutcome::Cancelled { cursor_pts_ms } => {
                 if let Some(k) = reader.last_keyframe_ms() {
                     self.record_keyframe(k);
                     self.gop_key_pts_ms = Some(k);
@@ -242,12 +460,13 @@ impl SeekEngine {
                 self.cursor_pts_ms = cursor_pts_ms;
                 Ok(SeekResult::Cancelled)
             }
-            AdvanceOutcome::Eof => {
+            ScanOutcome::Eof => {
                 self.cursor_pts_ms = None;
                 self.gop_key_pts_ms = None;
                 player.clear_next(tx);
                 player.playhead_ms = target_ms;
                 player.needs_align = true;
+                player.pending_align = None;
                 tx.seek_done(generation);
                 Ok(SeekResult::Eof)
             }
@@ -261,6 +480,7 @@ impl SeekEngine {
         reader: &mut ClipPlayerReader,
         tx: &Output,
     ) -> Result<bool, String> {
+        self.invalidate_prefetch();
         reader.seek_video_only(target_ms)?;
         self.cursor_pts_ms = None;
         self.gop_key_pts_ms = None;
@@ -309,6 +529,7 @@ struct Player {
     volume: f32,
     next: Option<NextFrame>,
     needs_align: bool,
+    pending_align: Option<Instant>,
     anchor: Instant,
     anchor_ms: u64,
     audio_buf: Vec<i16>,
@@ -330,6 +551,7 @@ impl Player {
             volume: 1.0,
             next: None,
             needs_align: false,
+            pending_align: None,
             anchor: now,
             anchor_ms: 0,
             audio_buf: Vec::new(),
@@ -379,6 +601,7 @@ impl Player {
     }
 
     fn pause(&mut self, audio: &mut Option<WasapiAudioOut>) {
+        self.pending_align = None;
         if !self.playing {
             return;
         }
@@ -415,6 +638,25 @@ impl Player {
         engine: &mut SeekEngine,
         tx: &Output,
     ) -> Result<(), String> {
+        if let Some(since) = self.pending_align {
+            if since.elapsed() < Duration::from_millis(80) {
+                std::thread::sleep(Duration::from_millis(4));
+                return Ok(());
+            }
+            self.pending_align = None;
+            if engine.cursor_pts_ms != Some(self.playhead_ms)
+                && !engine.align_reader(self.playhead_ms, reader, tx)?
+            {
+                self.playing = false;
+                return Ok(());
+            }
+            self.needs_align = false;
+            if let Err(e) = self.restart_audio(reader, audio) {
+                self.playing = false;
+                return Err(e);
+            }
+            return Ok(());
+        }
         let now_ms = self.anchor_ms + self.anchor.elapsed().as_millis() as u64;
         if self.next.is_none() && now_ms < self.out_ms {
             self.next = read_next_nv12(reader, engine, tx)?;
@@ -501,18 +743,27 @@ impl Player {
                     }
                     if self.next.is_some() {
                         self.needs_align = false;
-                    } else if self.needs_align {
-                        if engine.cursor_pts_ms != Some(self.playhead_ms)
-                            && !engine.align_reader(self.playhead_ms, reader, tx)?
-                        {
-                            return Ok(true);
+                        self.playing = true;
+                        if let Err(e) = self.restart_audio(reader, audio) {
+                            self.playing = false;
+                            return Err(e);
                         }
+                    } else if self.needs_align
+                        && engine.cursor_pts_ms != Some(self.playhead_ms)
+                    {
+                        // A cached scrub frame is already on screen. Give a quick play/pause
+                        // click a grace window before paying for GOP alignment on the decoder.
+                        self.playing = true;
+                        self.pending_align = Some(Instant::now());
+                        self.anchor = Instant::now();
+                        self.anchor_ms = self.playhead_ms;
+                    } else {
                         self.needs_align = false;
-                    }
-                    self.playing = true;
-                    if let Err(e) = self.restart_audio(reader, audio) {
-                        self.playing = false;
-                        return Err(e);
+                        self.playing = true;
+                        if let Err(e) = self.restart_audio(reader, audio) {
+                            self.playing = false;
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -544,6 +795,7 @@ fn read_next_nv12(
     engine: &mut SeekEngine,
     tx: &Output,
 ) -> Result<Option<NextFrame>, String> {
+    engine.invalidate_prefetch();
     let Some((frame, is_keyframe)) = reader.read_video_frame_nv12()? else {
         return Ok(None);
     };
@@ -564,15 +816,6 @@ fn read_next_nv12(
 }
 
 fn run_player(path: &Path, rx: &Receiver<PlaybackCommand>, tx: &Output, stop: &AtomicBool) {
-    struct ReleaseD3dGuard(bool);
-    impl Drop for ReleaseD3dGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                clip::library::release_d3d_manager();
-            }
-        }
-    }
-    let _d3d = ReleaseD3dGuard(tx.editor);
     let mut reader = match if tx.editor {
         ClipPlayerReader::open_editor(path, 730)
     } else {
@@ -590,27 +833,32 @@ fn run_player(path: &Path, rx: &Receiver<PlaybackCommand>, tx: &Output, stop: &A
         .flatten();
     let duration = reader.duration_ms();
     let mut player = Player::new(duration);
-    let mut engine = SeekEngine::new();
+    let mut engine = SeekEngine::new(duration, reader.fps());
     tx.update(move |v| v.duration = duration);
     if let Err(e) = engine.execute_seek(0, 0, &mut reader, &mut player, tx) {
         tx.fail(e);
     }
 
+    let mut idle_since: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         let mut exit = false;
+        let mut active = false;
         loop {
             match rx.try_recv() {
-                Ok(cmd) => match player.apply(cmd, &mut reader, &mut audio, &mut engine, tx) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        exit = true;
-                        break;
+                Ok(cmd) => {
+                    active = true;
+                    match player.apply(cmd, &mut reader, &mut audio, &mut engine, tx) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            exit = true;
+                            break;
+                        }
+                        Err(e) => {
+                            tx.fail(e);
+                            player.pause(&mut audio);
+                        }
                     }
-                    Err(e) => {
-                        tx.fail(e);
-                        player.pause(&mut audio);
-                    }
-                },
+                }
                 Err(TryRecvError::Disconnected) => {
                     exit = true;
                     break;
@@ -682,11 +930,40 @@ fn run_player(path: &Path, rx: &Receiver<PlaybackCommand>, tx: &Output, stop: &A
             }
             continue;
         }
+        if active {
+            idle_since = None;
+        }
+
+        let idle = {
+            let (lock, _) = &*tx.seek;
+            let slot = lock.lock().unwrap();
+            slot.desired.is_none() && !slot.cmd_pending && !stop.load(Ordering::Relaxed)
+        };
+        if !idle {
+            idle_since = None;
+        } else {
+            let since = *idle_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(700) {
+                match engine.prefetch_step(&mut reader, tx) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => {
+                        engine.prefetch_done = true;
+                        clip::log::log(&format!("prefetch: {e}"));
+                    }
+                }
+            }
+        }
 
         let (lock, cvar) = &*tx.seek;
         let mut slot = lock.lock().unwrap();
         if slot.desired.is_none() && !slot.cmd_pending && !stop.load(Ordering::Relaxed) {
-            slot = cvar.wait(slot).unwrap();
+            if idle_since.is_some() && !engine.prefetch_done {
+                let (guard, _) = cvar.wait_timeout(slot, Duration::from_millis(50)).unwrap();
+                slot = guard;
+            } else {
+                slot = cvar.wait(slot).unwrap();
+            }
         }
         slot.cmd_pending = false;
         drop(slot);
@@ -701,12 +978,17 @@ pub fn rgba(mut f: DecodedFrame) -> DecodedFrame {
     }
     f
 }
+enum FrameBuffer {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
 struct PendingFrame {
     generation: u64,
     pts_ms: u64,
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    buffer: FrameBuffer,
 }
 
 struct Output {
@@ -752,15 +1034,37 @@ impl Output {
     }
     // Keep just the newest frame if the UI falls behind the decoder.
     fn frame_rgba(&self, pts_ms: u64, width: u32, height: u32, rgba: Vec<u8>, generation: u64) {
+        self.publish(pts_ms, width, height, FrameBuffer::Owned(rgba), generation);
+    }
+    fn frame_shared(
+        &self,
+        pts_ms: u64,
+        width: u32,
+        height: u32,
+        rgba: Arc<[u8]>,
+        generation: u64,
+    ) {
+        self.publish(pts_ms, width, height, FrameBuffer::Shared(rgba), generation);
+    }
+    fn publish(
+        &self,
+        pts_ms: u64,
+        width: u32,
+        height: u32,
+        buffer: FrameBuffer,
+        generation: u64,
+    ) {
         let replaced = self.latest.lock().unwrap().replace(PendingFrame {
             generation,
             pts_ms,
             width,
             height,
-            rgba,
+            buffer,
         });
         if let Some(old) = replaced {
-            self.recycle_spare(old.rgba);
+            if let FrameBuffer::Owned(rgba) = old.buffer {
+                self.recycle_spare(rgba);
+            }
             return;
         }
         let latest = self.latest.clone();
@@ -771,7 +1075,9 @@ impl Output {
                 return;
             };
             if pf.generation < v.displayed_gen || pf.generation > v.generation {
-                *spare.lock().unwrap() = pf.rgba;
+                if let FrameBuffer::Owned(rgba) = pf.buffer {
+                    *spare.lock().unwrap() = rgba;
+                }
                 return;
             }
             v.displayed_gen = pf.generation;
@@ -782,8 +1088,15 @@ impl Output {
                 v.seeking = false;
                 v.opening = false;
             }
-            let old = v.pixels.replace(pf.width, pf.height, pf.rgba);
-            *spare.lock().unwrap() = old;
+            match pf.buffer {
+                FrameBuffer::Owned(rgba) => {
+                    let old = v.pixels.replace(pf.width, pf.height, rgba);
+                    *spare.lock().unwrap() = old;
+                }
+                FrameBuffer::Shared(rgba) => {
+                    v.pixels.set_shared(pf.width, pf.height, rgba);
+                }
+            }
         })
     }
 }
@@ -913,10 +1226,13 @@ impl PlayerView {
         self.send(PlaybackCommand::SetMuted(self.muted))
     }
     pub fn range(&self, a: u64, b: u64) {
+        self.pin_range(a, b);
+        self.send(PlaybackCommand::SetRange(a, b))
+    }
+    pub(crate) fn pin_range(&self, a: u64, b: u64) {
         if let Ok(mut slot) = self.seek_slot.0.lock() {
             slot.pinned = (a, b);
         }
-        self.send(PlaybackCommand::SetRange(a, b))
     }
     pub fn seek(&mut self, t: u64) {
         let target = t.min(self.duration);

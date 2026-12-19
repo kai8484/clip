@@ -205,7 +205,11 @@ impl TrimmerView {
         } else {
             ms.min(duration)
         };
-        self.player.range(self.start, self.end);
+        if self.player.dragging {
+            self.player.pin_range(self.start, self.end);
+        } else {
+            self.player.range(self.start, self.end);
+        }
         self.player.seek(target);
     }
     pub fn key(&mut self, k: &Key) -> bool {
