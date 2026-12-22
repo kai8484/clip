@@ -11,6 +11,13 @@ use std::thread::JoinHandle;
 /// The installed version the tests pretend to run.
 const VERSION: &str = "0.1.0";
 
+/// The whole update path: download, verify, then replace `current_exe`. Returns the new version.
+fn download_and_apply_update(current_exe: &Path, info: &UpdateInfo, allow_localhost: bool) -> Result<String, String> {
+    let bytes = download_verified(info, allow_localhost)?;
+    install_verified(current_exe, &bytes)?;
+    Ok(info.version.clone())
+}
+
 /// A directory that deletes itself, so a test needs no cleanup lines.
 struct TempDir(PathBuf);
 

@@ -3,21 +3,21 @@
 //! H.264 + AAC export.
 //!
 //! Playback decodes native NV12 through Media Foundation on the CPU, scales directly to the
-//! player size and converts to RGBA/BGRA, with zero GPU decode or VRAM use. Export can use the
+//! player size and converts to RGBA, with zero GPU decode or VRAM use. Export can use the
 //! shared D3D11 manager for NV12 decode and H.264 encoding.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use windows::core::Interface;
+use windows::core::{Interface, GUID, VARIANT};
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
 use windows::Win32::Media::MediaFoundation::{
-    eAVEncH264VProfile_High, IMF2DBuffer, IMFDXGIDeviceManager, IMFMediaBuffer,
+    eAVEncH264VProfile_High, CODECAPI_AVDecNumWorkerThreads, ICodecAPI, IMF2DBuffer, IMFDXGIDeviceManager, IMFMediaBuffer,
     IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MFCreateAttributes, MFCreateMediaType,
     MFCreateSinkWriterFromURL, MFMediaType_Video, MFSampleExtension_CleanPoint,
     MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_RGB32,
@@ -34,6 +34,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use crate::library::{self, pack, unpack, Probe};
 use crate::log::log;
 use crate::mf::{self, Mf, RATE};
+use crate::pixels::{blend_rows, ChromaRow, RowTaps};
 use crate::record::mux;
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -62,7 +63,7 @@ fn ticks_of(ms: u64) -> i64 {
 fn err(e: windows::core::Error) -> String {
     // The most common failure on a fresh Windows install: no decoder for the clip's codec.
     if e.code() == MF_E_TOPO_CODEC_NOT_FOUND {
-        return "Windows can't decode this video. If it's HEVC, install \"HEVC Video Extensions\" from Microsoft Store.".into();
+        return "Windows can't decode this video. Its format may need an extension from the Microsoft Store.".into();
     }
     let m = e.message();
     if m.is_empty() {
@@ -74,22 +75,13 @@ fn err(e: windows::core::Error) -> String {
 
 // --- Timeline metadata -------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct TimelineMeta {
     pub duration_ms: u64,
     pub width: u32,
     pub height: u32,
     pub fps: f32,
     pub has_audio: bool,
-}
-
-/// Duration, dimensions, frame rate and audio presence.
-///
-/// # Errors
-/// Fails when the file cannot be opened or no decoder understands it.
-pub fn probe_timeline(path: &Path) -> Result<TimelineMeta, String> {
-    let _mf = Mf::init();
-    let (pr, r) = library::probe(path).map_err(|e| e.to_string())?;
-    Ok(timeline(&pr, &r))
 }
 
 fn timeline(pr: &Probe, r: &IMFSourceReader) -> TimelineMeta {
@@ -149,8 +141,6 @@ pub enum ScanOutcome {
     /// First frame with `pts_ms >= target_ms`, or the last frame at EOS when the target is past it.
     Frame {
         pts_ms: u64,
-        /// PTS (ms) of the frame immediately preceding this one in the scan, if known.
-        prev_pts_ms: Option<u64>,
         /// True if the frame was marked `MFSampleExtension_CleanPoint` (IDR keyframe).
         is_keyframe: bool,
     },
@@ -167,8 +157,6 @@ pub enum AdvanceOutcome {
     /// First frame with `pts_ms >= target_ms`, or the last frame at EOS when the target is past it.
     Frame {
         frame: Nv12Frame,
-        /// PTS (ms) of the frame immediately preceding `frame` in this sequential decode pass, if known.
-        prev_pts_ms: Option<u64>,
         /// True if `frame` was marked `MFSampleExtension_CleanPoint` (IDR keyframe).
         is_keyframe: bool,
     },
@@ -183,37 +171,67 @@ pub enum AdvanceOutcome {
 /// Converts packed NV12 to RGBA8 (`[r, g, b, 255]`), reusing `dst`'s allocation.
 pub fn nv12_to_rgba_into(frame: &Nv12Frame, dst: &mut Vec<u8>) {
     let (w, h) = (frame.width as usize, frame.height as usize);
-    dst.clear();
-    dst.resize(w.saturating_mul(h).saturating_mul(4), 0);
-    write_nv12::<false>(frame, dst);
+    let len = w.saturating_mul(h).saturating_mul(4);
+    if dst.len() != len {
+        dst.clear();
+        dst.resize(len, 0);
+    }
+    write_nv12(frame, dst);
 }
 
-/// Converts packed NV12 to BGRA8 (`[b, g, r, 255]`), reusing `spare`.
-pub fn nv12_to_bgra(frame: &Nv12Frame, spare: &mut Vec<u8>) -> Vec<u8> {
+/// Writes tightly packed RGB for JPEG encoding.
+pub fn nv12_to_rgb_into(frame: &Nv12Frame, dst: &mut Vec<u8>) {
     let (w, h) = (frame.width as usize, frame.height as usize);
-    let mut out = std::mem::take(spare);
-    out.clear();
-    out.resize(w.saturating_mul(h).saturating_mul(4), 0);
-    write_nv12::<true>(frame, &mut out);
-    out
+    dst.resize(w * h * 3, 0);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let y_len = w * h;
+    let required = y_len + w * h.div_ceil(2) + w % 2;
+    let mut padded;
+    let data = if frame.data.len() >= required {
+        &frame.data[..]
+    } else {
+        padded = frame.data.clone();
+        if padded.len() < y_len {
+            padded.resize(y_len, 16);
+        }
+        padded.resize(required, 128);
+        &padded[..]
+    };
+    let (y, uv) = data.split_at(y_len);
+    for (row, out) in dst.chunks_exact_mut(w * 3).enumerate() {
+        let luma = &y[row * w..][..w];
+        let chroma = &uv[(row / 2) * w..][..w + w % 2];
+        for ((pair, &[cb, cr]), pixels) in luma.chunks(2).zip(chroma.as_chunks::<2>().0).zip(out.chunks_mut(6)) {
+            for (&value, pixel) in pair.iter().zip(pixels.as_chunks_mut::<3>().0) {
+                *pixel = library::yuv_to_rgb(value, cb, cr);
+            }
+        }
+    }
 }
 
-/// Convenience wrapper around [`nv12_to_rgba_into`].
-#[must_use]
-pub fn nv12_to_rgba_vec(frame: &Nv12Frame) -> Vec<u8> {
-    let mut out = Vec::new();
-    nv12_to_rgba_into(frame, &mut out);
-    out
-}
-
-/// Shared NV12 -> RGBA/BGRA writer. Each chroma pair is loaded and converted once per 2x2 luma block.
-fn write_nv12<const BGRA: bool>(frame: &Nv12Frame, dst: &mut [u8]) {
+/// NV12 -> RGBA writer. Each chroma pair is loaded and converted once per 2x2 luma block.
+fn write_nv12(frame: &Nv12Frame, dst: &mut [u8]) {
     let (w, h) = (frame.width as usize, frame.height as usize);
     if w == 0 || h == 0 || dst.len() < w.saturating_mul(h).saturating_mul(4) {
         return;
     }
     let data = &frame.data;
-    let uv_base = w * h;
+    let y_len = w * h;
+    let uv_len = w * h.div_ceil(2);
+    if data.len() >= y_len + uv_len && w.is_multiple_of(2) {
+        let (y, uv) = data.split_at(y_len);
+        let mut chroma = ChromaRow::default();
+        for (row, out) in dst[..y_len * 4].chunks_exact_mut(w * 4).enumerate() {
+            if row % 2 == 0 {
+                chroma.load(&uv[(row / 2) * w..(row / 2) * w + w]);
+            }
+            chroma.write_rgba(&y[row * w..row * w + w], out);
+        }
+        return;
+    }
+    let uv_base = y_len;
     for row in 0..h {
         let y_row = row * w;
         let uv_row = uv_base + (row / 2) * w;
@@ -225,13 +243,11 @@ fn write_nv12<const BGRA: bool>(frame: &Nv12Frame, dst: &mut [u8]) {
             let y = data.get(y_row + x).copied().unwrap_or(16);
             let [r, g, b] = library::yuv_to_rgb(y, cb, cr);
             let di = out_row + x * 4;
-            let px = if BGRA { [b, g, r, 255] } else { [r, g, b, 255] };
-            dst[di..di + 4].copy_from_slice(&px);
+            dst[di..di + 4].copy_from_slice(&[r, g, b, 255]);
             if x + 1 < w {
                 let y = data.get(y_row + x + 1).copied().unwrap_or(16);
                 let [r, g, b] = library::yuv_to_rgb(y, cb, cr);
-                let px = if BGRA { [b, g, r, 255] } else { [r, g, b, 255] };
-                dst[di + 4..di + 8].copy_from_slice(&px);
+                dst[di + 4..di + 8].copy_from_slice(&[r, g, b, 255]);
             }
             x += 2;
         }
@@ -258,12 +274,50 @@ fn bilinear(p00: u32, p01: u32, p10: u32, p11: u32, wx: u32, wy: u32) -> u8 {
     ((top * (65536 - wy) + bot * wy + 32768) >> 16) as u8
 }
 
+#[derive(Default)]
+struct ScalerTables {
+    dims: (usize, usize, usize, usize),
+    y_rows: Vec<(usize, usize, u32)>,
+    y_cols: Vec<(usize, usize, u32)>,
+    uv_rows: Vec<(usize, usize, u32)>,
+    uv_cols: Vec<(usize, usize, u32)>,
+    y_taps: RowTaps,
+    /// `uv_cols` over interleaved bytes: two outputs per chroma pair.
+    uv_taps: RowTaps,
+    /// The last two source rows resampled horizontally, by source row index.
+    resampled: [(usize, Vec<u8>); 2],
+}
+
+impl ScalerTables {
+    fn prepare(&mut self, sw: usize, sh: usize, dw: usize, dh: usize) {
+        if self.dims == (sw, sh, dw, dh) {
+            return;
+        }
+        for (table, src, dst) in [
+            (&mut self.y_rows, sh, dh),
+            (&mut self.y_cols, sw, dw),
+            (&mut self.uv_rows, sh.div_ceil(2), dh.div_ceil(2)),
+            (&mut self.uv_cols, sw.div_ceil(2), dw.div_ceil(2)),
+        ] {
+            table.clear();
+            table.extend((0..dst).map(|d| bilinear_taps(d, dst, src)));
+        }
+        self.y_taps.set(self.y_cols.iter().copied(), sw);
+        self.uv_taps.set(
+            self.uv_cols.iter().flat_map(|&(a, b, w)| [(2 * a, 2 * b, w), (2 * a + 1, 2 * b + 1, w)]),
+            sw.div_ceil(2) * 2,
+        );
+        self.dims = (sw, sh, dw, dh);
+    }
+}
+
 /// Bilinear downscale of strided NV12 planes into packed NV12 at `out_w`x`out_h` (even dims).
 ///
 /// Writes into a pre-sized buffer: the fast path is one row copy per plane when dimensions match,
 /// and the general path samples Y and interleaved UV in fixed point. Invalid or short inputs are
 /// bounds-safe and leave a zero-filled (black) frame.
-fn downscale_nv12_into(
+fn downscale_nv12_with_tables(
+    tables: &mut ScalerTables,
     dst: &mut Vec<u8>,
     y: &[u8],
     y_stride: usize,
@@ -309,58 +363,82 @@ fn downscale_nv12_into(
         }
         return;
     }
-    let rows: Vec<(usize, usize, u32)> = (0..dh).map(|d| bilinear_taps(d, dh, sh)).collect();
-    let cols: Vec<(usize, usize, u32)> = (0..dw).map(|d| bilinear_taps(d, dw, sw)).collect();
-    for (dy, &(y0, y1, wy)) in rows.iter().enumerate() {
-        let (r0, r1) = (&y[y0 * y_stride..], &y[y1 * y_stride..]);
-        let out_row = &mut dst[dy * dw..(dy + 1) * dw];
-        for (dx, &(x0, x1, wx)) in cols.iter().enumerate() {
-            out_row[dx] = bilinear(
-                u32::from(r0[x0]),
-                u32::from(r0[x1]),
-                u32::from(r1[x0]),
-                u32::from(r1[x1]),
-                wx,
-                wy,
-            );
-        }
+    tables.prepare(sw, sh, dw, dh);
+    let (luma, chroma) = dst.split_at_mut(dw * dh);
+    scale_plane(&tables.y_taps, &tables.y_rows, &mut tables.resampled, y, y_stride, sw, luma, dw);
+    scale_plane(&tables.uv_taps, &tables.uv_rows, &mut tables.resampled, uv, uv_stride, cwp * 2, chroma, dw);
+}
+
+/// Bilinear resample of one plane. Each source row is resampled horizontally once, then output rows
+/// blend two of them. `row_len` is the number of bytes `taps` was built for.
+fn scale_plane(
+    taps: &RowTaps,
+    rows: &[(usize, usize, u32)],
+    resampled: &mut [(usize, Vec<u8>); 2],
+    src: &[u8],
+    stride: usize,
+    row_len: usize,
+    dst: &mut [u8],
+    dw: usize,
+) {
+    for (row, buf) in resampled.iter_mut() {
+        *row = usize::MAX;
+        buf.resize(dw, 0);
     }
-    let (cw, ch) = (dw / 2, dh / 2);
-    let ccols: Vec<(usize, usize, u32)> = (0..cw).map(|d| bilinear_taps(d, cw, cwp)).collect();
-    let crows_taps: Vec<(usize, usize, u32)> = (0..ch).map(|d| bilinear_taps(d, ch, crows)).collect();
-    let uv_base = dw * dh;
-    for (dy, &(y0, y1, wy)) in crows_taps.iter().enumerate() {
-        let (r0, r1) = (&uv[y0 * uv_stride..], &uv[y1 * uv_stride..]);
-        let out_row = &mut dst[uv_base + dy * dw..uv_base + (dy + 1) * dw];
-        for (dx, &(x0, x1, wx)) in ccols.iter().enumerate() {
-            for k in 0..2 {
-                out_row[dx * 2 + k] = bilinear(
-                    u32::from(r0[x0 * 2 + k]),
-                    u32::from(r0[x1 * 2 + k]),
-                    u32::from(r1[x0 * 2 + k]),
-                    u32::from(r1[x1 * 2 + k]),
-                    wx,
-                    wy,
-                );
+    for (&(r0, r1, w), out) in rows.iter().zip(dst.chunks_exact_mut(dw)) {
+        // Output rows advance downwards, so the lower row of one is often the upper row of the next.
+        if resampled[0].0 != r0 {
+            resampled.swap(0, 1);
+        }
+        for (slot, want) in resampled.iter_mut().zip([r0, r1]) {
+            if slot.0 != want {
+                *slot = (want, std::mem::take(&mut slot.1));
+                taps.resample(&src[want * stride..][..row_len], &mut slot.1);
             }
         }
+        blend_rows(&resampled[0].1, &resampled[1].1, w, out);
     }
 }
 
-/// Testable wrapper around [`downscale_nv12_into`].
-fn downscale_nv12(
-    y: &[u8],
-    y_stride: usize,
-    uv: &[u8],
-    uv_stride: usize,
-    src_w: u32,
-    src_h: u32,
-    out_w: u32,
-    out_h: u32,
+/// Samples directly into RGBA, sharing one chroma pair per 2x2 output block.
+fn downscale_nv12_to_rgba(
+    y: &[u8], y_stride: usize, uv: &[u8], uv_stride: usize,
+    src_w: u32, src_h: u32, out_w: u32, out_h: u32,
 ) -> Vec<u8> {
-    let mut out = Vec::new();
-    downscale_nv12_into(&mut out, y, y_stride, uv, uv_stride, src_w, src_h, out_w, out_h);
-    out
+    if out_w == 0 || out_h == 0 || out_w > MAX_DIM || out_h > MAX_DIM {
+        return Vec::new();
+    }
+    let (sw, sh, dw, dh) = (src_w as usize, src_h as usize, out_w as usize, out_h as usize);
+    let mut rgba = vec![0; dw * dh * 4];
+    if sw == 0 || sh == 0 || y_stride < sw || uv_stride < sw.div_ceil(2) * 2
+        || y.len() / y_stride < sh || uv.len() / uv_stride < sh.div_ceil(2)
+    {
+        force_opaque(&mut rgba);
+        return rgba;
+    }
+    let mut tables = ScalerTables::default();
+    tables.prepare(sw, sh, dw, dh);
+    for (cy, &(v0, v1, wy)) in tables.uv_rows.iter().enumerate() {
+        let (a, b) = (&uv[v0 * uv_stride..], &uv[v1 * uv_stride..]);
+        for (cx, &(u0, u1, wx)) in tables.uv_cols.iter().enumerate() {
+            let [cb, cr] = [0, 1].map(|k| {
+                let (i, j) = (2 * u0 + k, 2 * u1 + k);
+                bilinear(a[i].into(), a[j].into(), b[i].into(), b[j].into(), wx, wy)
+            });
+            for row in cy * 2..(cy * 2 + 2).min(dh) {
+                let (y0, y1, fy) = tables.y_rows[row];
+                let (p, q) = (&y[y0 * y_stride..], &y[y1 * y_stride..]);
+                for col in cx * 2..(cx * 2 + 2).min(dw) {
+                    let (x0, x1, fx) = tables.y_cols[col];
+                    let luma = bilinear(p[x0].into(), p[x1].into(), q[x0].into(), q[x1].into(), fx, fy);
+                    let [r, g, b] = library::yuv_to_rgb(luma, cb, cr);
+                    let off = (row * dw + col) * 4;
+                    rgba[off..off + 4].copy_from_slice(&[r, g, b, 255]);
+                }
+            }
+        }
+    }
+    rgba
 }
 
 /// Calls `f` with a sample's contiguous bytes while its buffer is locked.
@@ -388,12 +466,6 @@ fn pcm_frames(bytes: &[u8]) -> &[i16] {
 fn pcm_bytes(pcm: &[i16]) -> &[u8] {
     // SAFETY: `i16` slices have no padding, so the byte view covers exactly the same memory.
     unsafe { std::slice::from_raw_parts(pcm.as_ptr().cast::<u8>(), pcm.len() * 2) }
-}
-
-/// One decoded video frame: presentation time and top-down BGRA pixels.
-struct Frame {
-    pts: i64,
-    bgra: Vec<u8>,
 }
 
 /// One video stream decoded to scaled, top-down BGRA frames.
@@ -454,17 +526,12 @@ impl BgraReader {
         Ok(())
     }
 
-    /// Next decoded frame, or `None` at end of stream.
-    fn next(&mut self) -> Result<Option<Frame>, String> {
-        self.next_at(i64::MIN)
-    }
-
-    // Decode dependencies in order but only materialize pixels for requested samples.
-    fn next_at(&mut self, target: i64) -> Result<Option<Frame>, String> {
+    /// Next decoded frame as top-down BGRA pixels, or `None` at end of stream.
+    fn next(&mut self) -> Result<Option<Vec<u8>>, String> {
         loop {
-            let (mut flags, mut pts, mut sample) = (0u32, 0i64, None);
+            let (mut flags, mut sample) = (0u32, None);
             unsafe {
-                self.r.ReadSample(VIDEO, 0, None, Some(&raw mut flags), Some(&raw mut pts), Some(&raw mut sample))
+                self.r.ReadSample(VIDEO, 0, None, Some(&raw mut flags), None, Some(&raw mut sample))
             }
             .map_err(err)?;
             if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
@@ -476,17 +543,10 @@ impl BgraReader {
                 }
                 continue;
             };
-            if pts < target {
-                continue;
-            }
             let bgra = sample_bgra(&sample, self.w, self.h, self.stride, &mut self.opaque, &mut self.spare)
                 .ok_or_else(|| "decoded frame is shorter than its dimensions".to_string())?;
-            return Ok(Some(Frame { pts, bgra }));
+            return Ok(Some(bgra));
         }
-    }
-
-    fn seek(&self, ticks: i64) -> Result<(), String> {
-        unsafe { library::seek(&self.r, ticks) }.map_err(|e| e.to_string())
     }
 
     #[must_use]
@@ -588,9 +648,7 @@ fn try_lock2d(
     buffer: &IMFMediaBuffer,
     sw: u32,
     sh: u32,
-    out_w: u32,
-    out_h: u32,
-    data: &mut Vec<u8>,
+    consume: &mut impl FnMut(&[u8], &[u8], usize),
 ) -> Result<bool, String> {
     let (mut p, mut pitch) = (std::ptr::null_mut(), 0i32);
     if unsafe { b2.Lock2D(&raw mut p, &raw mut pitch) }.is_err() {
@@ -617,7 +675,7 @@ fn try_lock2d(
                 std::slice::from_raw_parts(p.add(y_len), uv_len),
             )
         };
-        downscale_nv12_into(data, y, stride, uv, stride, sw, sh, out_w, out_h);
+        consume(y, uv, stride);
         Ok(true)
     })();
     let unlock = unsafe { b2.Unlock2D() }.map_err(err);
@@ -630,9 +688,7 @@ fn lock_contiguous_nv12(
     stride: i32,
     sw: u32,
     sh: u32,
-    out_w: u32,
-    out_h: u32,
-    data: &mut Vec<u8>,
+    consume: &mut impl FnMut(&[u8], &[u8], usize),
 ) -> Result<(), String> {
     if stride <= 0 {
         return Err(format!("decoder returned a non-positive NV12 stride ({stride})"));
@@ -653,11 +709,36 @@ fn lock_contiguous_nv12(
                 std::slice::from_raw_parts(p.add(y_len), uv_len),
             )
         };
-        downscale_nv12_into(data, y, stride, uv, stride, sw, sh, out_w, out_h);
+        consume(y, uv, stride);
         Ok(())
     })();
     let unlock = unsafe { buffer.Unlock() }.map_err(err);
     res.and(unlock)
+}
+
+/// Decoder worker threads for a video of this size, `None` for the decoder's own choice.
+///
+/// The Windows H.264 decoder starts one worker per CPU thread and spends about a quarter of its CPU
+/// time waking them for every frame. One worker decodes 720p60 several times faster than real time;
+/// larger videos get more so slow CPUs keep up.
+fn decoder_threads(w: u32, h: u32, fps: f32) -> Option<i32> {
+    const PER_THREAD: f64 = 1280.0 * 720.0 * 60.0;
+    let rate = f64::from(w) * f64::from(h) * f64::from(fps);
+    let threads = (rate / PER_THREAD).ceil().max(1.0);
+    (threads <= 4.0).then_some(threads as i32)
+}
+
+/// Applies [`decoder_threads`]. Decoders without the setting keep their default.
+fn limit_decoder_threads(r: &IMFSourceReader, w: u32, h: u32, fps: f32) {
+    let Some(threads) = decoder_threads(w, h, fps) else { return };
+    let mut api = std::ptr::null_mut();
+    unsafe {
+        if r.GetServiceForStream(VIDEO, &GUID::zeroed(), &ICodecAPI::IID, &raw mut api).is_ok() && !api.is_null() {
+            // SAFETY: the call above returned an owned `ICodecAPI` pointer.
+            let api = ICodecAPI::from_raw(api);
+            let _ = api.SetValue(&CODECAPI_AVDecNumWorkerThreads, &VARIANT::from(threads));
+        }
+    }
 }
 
 /// One video stream decoded as native NV12 and scaled directly to packed NV12 frames.
@@ -673,6 +754,7 @@ struct Nv12Reader {
     duration_ms: u64,
     fps: f32,
     spare_nv12: Vec<u8>,
+    scaler: ScalerTables,
     last_keyframe_ms: Option<u64>,
     has_audio: bool,
 }
@@ -680,7 +762,7 @@ struct Nv12Reader {
 impl Nv12Reader {
     /// Opens a native NV12 reader on the CPU decoder.
     fn open(path: &Path, max_width: u32) -> Result<Self, String> {
-        let (pr, r) = library::probe_with_decode(path, library::Decode::Native).map_err(|e| e.to_string())?;
+        let (pr, r) = library::probe_with_decode(path, library::Decode::NativeLowLatency).map_err(|e| e.to_string())?;
         Self::from_reader(r, &pr, max_width)
     }
 
@@ -703,6 +785,7 @@ impl Nv12Reader {
             t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(err)?;
             r.SetCurrentMediaType(VIDEO, None, &t).map_err(err)?;
         }
+        limit_decoder_threads(&r, pr.width, pr.height, fps);
         let mut reader = Self {
             r,
             out_w,
@@ -713,6 +796,7 @@ impl Nv12Reader {
             duration_ms: ms_of(pr.duration.max(0)),
             fps,
             spare_nv12: Vec::new(),
+            scaler: ScalerTables::default(),
             last_keyframe_ms: None,
             has_audio,
         };
@@ -739,7 +823,8 @@ impl Nv12Reader {
         Ok(())
     }
 
-    fn seek(&self, ticks: i64) -> Result<(), String> {
+    fn seek(&mut self, ticks: i64) -> Result<(), String> {
+        self.last_keyframe_ms = None;
         unsafe { library::seek(&self.r, ticks) }.map_err(|e| e.to_string())
     }
 
@@ -749,8 +834,11 @@ impl Nv12Reader {
         if sw == 0 || sh == 0 || sw > MAX_DIM || sh > MAX_DIM {
             return Err(format!("invalid video frame size {sw}x{sh}"));
         }
+        let (out_w, out_h) = (self.out_w, self.out_h);
         let mut data = std::mem::take(&mut self.spare_nv12);
-        if let Err(e) = self.fill_frame(s, sw, sh, &mut data) {
+        if let Err(e) = self.with_planes(s, |y, uv, stride, tables| {
+            downscale_nv12_with_tables(tables, &mut data, y, stride, uv, stride, sw, sh, out_w, out_h);
+        }) {
             self.spare_nv12 = data;
             return Err(e);
         }
@@ -758,21 +846,39 @@ impl Nv12Reader {
     }
 
     /// Reads pixels from a 2D or contiguous CPU NV12 Media Foundation buffer.
-    fn fill_frame(&mut self, s: &IMFSample, sw: u32, sh: u32, data: &mut Vec<u8>) -> Result<(), String> {
+    fn with_planes(
+        &mut self,
+        s: &IMFSample,
+        mut consume: impl FnMut(&[u8], &[u8], usize, &mut ScalerTables),
+    ) -> Result<(), String> {
+        let (sw, sh) = (self.src_w, self.src_h);
+        let mut read = |y: &[u8], uv: &[u8], stride| consume(y, uv, stride, &mut self.scaler);
         if let Ok(buf) = unsafe { s.GetBufferByIndex(0) } {
             if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
-                if try_lock2d(&b2, &buf, sw, sh, self.out_w, self.out_h, data)? {
+                if try_lock2d(&b2, &buf, sw, sh, &mut read)? {
                     return Ok(());
                 }
             }
         }
         let contiguous = unsafe { s.ConvertToContiguousBuffer() }.map_err(err)?;
-        lock_contiguous_nv12(&contiguous, self.stride, sw, sh, self.out_w, self.out_h, data)
+        lock_contiguous_nv12(&contiguous, self.stride, sw, sh, &mut read)
     }
 
     /// Next decoded frame in presentation order plus whether it was a keyframe.
     fn next_frame(&mut self) -> Result<Option<(Nv12Frame, bool)>, String> {
-        loop {
+        let Some((pts_ms, s)) = self.read_sample(|| false)? else {
+            return Ok(None);
+        };
+        let is_key = sample_is_clean_point(&s);
+        if is_key {
+            self.last_keyframe_ms = Some(pts_ms);
+        }
+        let frame = self.materialize_sample(&s, pts_ms)?;
+        Ok(Some((frame, is_key)))
+    }
+
+    fn read_sample(&mut self, cancel: impl Fn() -> bool) -> Result<Option<(u64, IMFSample)>, String> {
+        while !cancel() {
             let (mut flags, mut pts, mut sample) = (0u32, 0i64, None);
             unsafe { self.r.ReadSample(VIDEO, 0, None, Some(&raw mut flags), Some(&raw mut pts), Some(&raw mut sample)) }
                 .map_err(err)?;
@@ -785,14 +891,9 @@ impl Nv12Reader {
                 }
                 continue;
             };
-            let pts_ms = ms_of(pts);
-            let is_key = sample_is_clean_point(&s);
-            if is_key {
-                self.last_keyframe_ms = Some(pts_ms);
-            }
-            let frame = self.materialize_sample(&s, pts_ms)?;
-            return Ok(Some((frame, is_key)));
+            return Ok(Some((ms_of(pts), s)));
         }
+        Ok(None)
     }
 
     /// Decodes forward until `pts_ms >= target_ms`, materializing only the returned frame.
@@ -804,7 +905,7 @@ impl Nv12Reader {
         mut prev_hint: Option<u64>,
         mut cancel: impl FnMut() -> bool,
     ) -> Result<AdvanceOutcome, String> {
-        let mut last: Option<(u64, bool, IMFSample, Option<u64>)> = None;
+        let mut last: Option<(u64, bool, IMFSample)> = None;
         loop {
             if cancel() {
                 return Ok(AdvanceOutcome::Cancelled { cursor_pts_ms: prev_hint });
@@ -817,9 +918,9 @@ impl Nv12Reader {
             }
             let Some(s) = sample else {
                 if flags & EOS != 0 {
-                    if let Some((last_pts, last_key, last_sample, last_prev)) = last {
+                    if let Some((last_pts, last_key, last_sample)) = last {
                         let frame = self.materialize_sample(&last_sample, last_pts)?;
-                        return Ok(AdvanceOutcome::Frame { frame, prev_pts_ms: last_prev, is_keyframe: last_key });
+                        return Ok(AdvanceOutcome::Frame { frame, is_keyframe: last_key });
                     }
                     return Ok(AdvanceOutcome::Eof);
                 }
@@ -831,25 +932,24 @@ impl Nv12Reader {
                 self.last_keyframe_ms = Some(pts_ms);
             }
             if pts_ms < target_ms {
-                last = Some((pts_ms, is_key, s, prev_hint));
+                last = Some((pts_ms, is_key, s));
                 prev_hint = Some(pts_ms);
                 continue;
             }
             let frame = self.materialize_sample(&s, pts_ms)?;
-            return Ok(AdvanceOutcome::Frame { frame, prev_pts_ms: prev_hint, is_keyframe: is_key });
+            return Ok(AdvanceOutcome::Frame { frame, is_keyframe: is_key });
         }
     }
 
-    /// Decodes forward frame by frame, handing every materialized frame to
-    /// `on_frame(frame, prev_pts_ms, is_keyframe)`. Returning `true` from `on_frame` stops the
-    /// scan on that frame; `ScanOutcome::Frame` reports the last consumed frame.
-    fn advance_frames(
+    fn advance_frames_filtered(
         &mut self,
         mut prev_hint: Option<u64>,
         mut cancel: impl FnMut() -> bool,
+        mut should_materialize: impl FnMut(u64, bool, bool) -> bool,
         mut on_frame: impl FnMut(&Nv12Frame, Option<u64>, bool) -> bool,
     ) -> Result<ScanOutcome, String> {
-        let mut last: Option<(u64, Option<u64>, bool)> = None;
+        let mut pending_tail = None;
+        let mut last_seen = None;
         loop {
             if cancel() {
                 return Ok(ScanOutcome::Cancelled { cursor_pts_ms: prev_hint });
@@ -862,8 +962,15 @@ impl Nv12Reader {
             }
             let Some(s) = sample else {
                 if flags & EOS != 0 {
-                    if let Some((pts_ms, prev_pts_ms, is_keyframe)) = last {
-                        return Ok(ScanOutcome::Frame { pts_ms, prev_pts_ms, is_keyframe });
+                    if let Some((pts_ms, prev, is_key, sample)) = pending_tail {
+                        if should_materialize(pts_ms, is_key, true) {
+                            let frame = self.materialize_sample(&sample, pts_ms)?;
+                            on_frame(&frame, prev, is_key);
+                            self.spare_nv12 = frame.data;
+                        }
+                    }
+                    if let Some((pts_ms, is_keyframe)) = last_seen {
+                        return Ok(ScanOutcome::Frame { pts_ms, is_keyframe });
                     }
                     return Ok(ScanOutcome::Eof);
                 }
@@ -874,14 +981,19 @@ impl Nv12Reader {
             if is_key {
                 self.last_keyframe_ms = Some(pts_ms);
             }
-            let frame = self.materialize_sample(&s, pts_ms)?;
             let prev = prev_hint;
+            prev_hint = Some(pts_ms);
+            last_seen = Some((pts_ms, is_key));
+            if !should_materialize(pts_ms, is_key, false) {
+                pending_tail = Some((pts_ms, prev, is_key, s));
+                continue;
+            }
+            pending_tail = None;
+            let frame = self.materialize_sample(&s, pts_ms)?;
             let stop = on_frame(&frame, prev, is_key);
             self.spare_nv12 = frame.data;
-            prev_hint = Some(pts_ms);
-            last = Some((pts_ms, prev, is_key));
             if stop {
-                return Ok(ScanOutcome::Frame { pts_ms, prev_pts_ms: prev, is_keyframe: is_key });
+                return Ok(ScanOutcome::Frame { pts_ms, is_keyframe: is_key });
             }
         }
     }
@@ -917,251 +1029,11 @@ fn gpu_bgra(path: &Path, w: u32, h: u32) -> Option<BgraReader> {
     BgraReader::new(r, w, h).ok()
 }
 
-/// Keep playback in system memory, without the DXVA manager used for export.
-fn open_playback(path: &Path, max_w: u32) -> Result<(BgraReader, Probe), String> {
-    let (pr, r) = library::probe_with_decode(path, library::Decode::Scaled).map_err(|e| e.to_string())?;
-    let (w, h) = fit(pr.width, pr.height, max_w.max(2));
-    if w == 0 || h == 0 {
-        return Err("The file has no decodable video.".into());
-    }
-    Ok((BgraReader::new(r, w, h)?, pr))
-}
-
 // --- Filmstrip & scrub previews ----------------------------------------------------------
-
-pub struct FilmstripFrame {
-    pub time_ms: u64,
-    pub width: u32,
-    pub height: u32,
-    pub bgra: Vec<u8>,
-}
-
-/// Which frames one preview pass decodes, and how wide they are.
-#[derive(Clone, Copy)]
-pub struct PreviewSpec {
-    pub filmstrip_count: usize,
-    pub filmstrip_width: u32,
-    pub scrub_count: usize,
-    pub scrub_width: u32,
-}
-
-impl PreviewSpec {
-    /// Evenly spaced scrub frames only (what the player's seek previews need).
-    #[must_use]
-    pub fn scrub(count: usize, width: u32) -> Self {
-        Self { filmstrip_count: 0, filmstrip_width: width, scrub_count: count, scrub_width: width }
-    }
-
-    /// Adds `count` filmstrip cells at most `width` pixels wide to the pass.
-    #[must_use]
-    pub fn with_filmstrip(self, count: usize, width: u32) -> Self {
-        Self { filmstrip_count: count, filmstrip_width: width, ..self }
-    }
-}
-
-/// What a streaming preview pass produced besides the batches handed to its callback.
-pub struct StreamedPreviews {
-    pub filmstrip: Vec<FilmstripFrame>,
-    pub duration_ms: u64,
-}
-
-/// Scrub frames are queued in batches of this many so the UI can start scrubbing before the
-/// whole pass finishes without paying a channel round-trip per frame.
-const SCRUB_BATCH: usize = 4;
-
-impl PreviewSpec {
-    /// Number of midpoint samples shared by the decoder and the timeline index.
-    /// Bound RGBA storage even for portrait recordings.
-    #[must_use]
-    pub fn samples(self, duration_ms: u64, width: u32, height: u32) -> usize {
-        let (w, h) = fit(width, height, self.scrub_width.max(self.filmstrip_width).max(2));
-        let bytes = (w as usize * h as usize * 4).max(1);
-        self.scrub_count.min(96 * 1024 * 1024 / bytes).min((duration_ms / 60).max(24) as usize)
-    }
-}
 
 /// `count` evenly spaced sample times across the clip.
 fn sample_times(count: usize, duration_ms: u64) -> Vec<u64> {
     (0..count).map(|i| duration_ms * (2 * i as u64 + 1) / (2 * count.max(1) as u64)).collect()
-}
-
-/// Nearest-neighbor downscale of top-down BGRA, used to shrink full-size scrub frames into
-/// filmstrip cells without a second decode.
-fn downscale_bgra(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
-    let mut out = vec![0u8; dw as usize * dh as usize * 4];
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
-        return out;
-    }
-    for y in 0..dh {
-        let sy = (y as u64 * sh as u64 / dh as u64) as u32;
-        for x in 0..dw {
-            let sx = (x as u64 * sw as u64 / dw as u64) as u32;
-            let si = ((sy * sw + sx) * 4) as usize;
-            let di = ((y * dw + x) * 4) as usize;
-            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
-        }
-    }
-    out
-}
-
-/// One sequential decode pass over the clip, feeding the filmstrip and streaming dense scrub
-/// frames to `on_scrub` as they decode.
-///
-/// Frames are decoded front to back once (no per-frame seeking), capped at the spec's evenly
-/// spaced samples. The callback gets each batch in presentation order and returns whether to keep
-/// going, so a closed trimmer stops the pass promptly. Filmstrip cells are downscaled from the
-/// same decoded frames, so a preview costs one decode, not two.
-///
-/// # Errors
-/// Fails when the clip cannot be decoded.
-pub fn stream_previews(
-    path: &Path,
-    spec: PreviewSpec,
-    on_scrub: impl FnMut(Vec<DecodedFrame>) -> bool,
-) -> Result<StreamedPreviews, String> {
-    stream_previews_with_meta(path, spec, |_| {}, on_scrub)
-}
-
-/// Publish timeline metadata before decoding, using the same source reader for both.
-///
-/// # Errors
-/// Fails when the clip cannot be decoded.
-pub fn stream_previews_with_meta(
-    path: &Path,
-    spec: PreviewSpec,
-    on_meta: impl FnOnce(TimelineMeta),
-    on_scrub: impl FnMut(Vec<DecodedFrame>) -> bool,
-) -> Result<StreamedPreviews, String> {
-    stream_previews_paced(path, spec, on_meta, || true, on_scrub)
-}
-
-/// Allow the editor to pace or cancel the worker between preview targets.
-/// Returning false from either callback ends the pass.
-///
-/// # Errors
-/// Fails when the clip cannot be decoded.
-pub fn stream_previews_paced(
-    path: &Path,
-    spec: PreviewSpec,
-    on_meta: impl FnOnce(TimelineMeta),
-    mut before_target: impl FnMut() -> bool,
-    mut on_scrub: impl FnMut(Vec<DecodedFrame>) -> bool,
-) -> Result<StreamedPreviews, String> {
-    let _mf = Mf::init();
-    let (probe, reader) = library::probe_with_decode(path, library::Decode::Native).map_err(|e| e.to_string())?;
-    on_meta(timeline(&probe, &reader));
-    let width = spec.scrub_width.max(spec.filmstrip_width).max(2);
-    let duration_ms = ms_of(probe.duration.max(0));
-    let (w, h) = fit(probe.width, probe.height, width);
-    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
-        return Err("Invalid preview dimensions".into());
-    }
-    type NextFrame = Box<dyn FnMut(i64) -> Result<Option<Frame>, String>>;
-    let mut next: NextFrame =
-        if let Ok(mut video) = unsafe { library::Video::from_reader_nv12(reader) } {
-            Box::new(move |target| {
-                video.preview_at(target, w as usize, h as usize)
-                    .map(|f| f.map(|(pts, bgra)| Frame { pts, bgra }))
-                    .map_err(|e| e.to_string())
-            })
-        } else {
-            let (mut video, _) = open_bgra(path, width)?;
-            if video.size() != (w, h) {
-                return Err("Unexpected preview dimensions".into());
-            }
-            Box::new(move |target| video.next_at(target))
-        };
-    let mut pass = Pass::new((w, h), spec, duration_ms);
-    while let Some(target) = pass.next_target() {
-        if !before_target() {
-            return Ok(StreamedPreviews { filmstrip: pass.finish(), duration_ms });
-        }
-        let Some(frame) = next(ticks_of(target))? else { break };
-        let Some(batch) = pass.push(ms_of(frame.pts), frame.bgra) else { continue };
-        if !on_scrub(batch) {
-            return Ok(StreamedPreviews { filmstrip: pass.finish(), duration_ms });
-        }
-    }
-    if let Some(batch) = pass.take_batch() {
-        if !on_scrub(batch) {
-            return Ok(StreamedPreviews { filmstrip: pass.finish(), duration_ms });
-        }
-    }
-    Ok(StreamedPreviews { filmstrip: pass.finish(), duration_ms })
-}
-
-/// One preview decode pass: filmstrip targets, scrub sampling and scrub batch hand-off.
-struct Pass {
-    width: u32,
-    height: u32,
-    cell_size: (u32, u32),
-    /// Evenly spaced filmstrip cell times, consumed from the front.
-    cells: Vec<u64>,
-    cell_i: usize,
-    filmstrip: Vec<FilmstripFrame>,
-    /// Evenly spaced scrub sample times, consumed from the front.
-    scrub: Vec<u64>,
-    scrub_i: usize,
-    batch: Vec<DecodedFrame>,
-}
-
-impl Pass {
-    fn new((width, height): (u32, u32), spec: PreviewSpec, duration_ms: u64) -> Self {
-        Self {
-            width,
-            height,
-            cell_size: fit(width, height, spec.filmstrip_width.max(2)),
-            cells: sample_times(spec.filmstrip_count, duration_ms),
-            cell_i: 0,
-            filmstrip: Vec::with_capacity(spec.filmstrip_count),
-            scrub: sample_times(spec.samples(duration_ms, width, height), duration_ms),
-            scrub_i: 0,
-            batch: Vec::with_capacity(SCRUB_BATCH),
-        }
-    }
-
-    fn next_target(&self) -> Option<u64> {
-        self.cells.get(self.cell_i).into_iter().chain(self.scrub.get(self.scrub_i)).copied().min()
-    }
-
-    /// Adds one decoded frame, returning a scrub batch when one is full.
-    fn push(&mut self, pts_ms: u64, bgra: Vec<u8>) -> Option<Vec<DecodedFrame>> {
-        while self.cells.get(self.cell_i).is_some_and(|&t| pts_ms >= t) {
-            self.filmstrip.push(self.cell(pts_ms, &bgra));
-            self.cell_i += 1;
-        }
-        if self.scrub.get(self.scrub_i).is_none_or(|&t| pts_ms < t) {
-            return None;
-        }
-        self.scrub_i += 1;
-        self.batch.push(DecodedFrame { pts_ms, width: self.width, height: self.height, bgra });
-        (self.batch.len() >= SCRUB_BATCH).then(|| self.take_batch()).flatten()
-    }
-
-    /// Filmstrip cell downscaled from a full-size decoded frame.
-    fn cell(&self, pts_ms: u64, bgra: &[u8]) -> FilmstripFrame {
-        let (w, h) = self.cell_size;
-        FilmstripFrame { time_ms: pts_ms, width: w, height: h, bgra: downscale_bgra(bgra, self.width, self.height, w, h) }
-    }
-
-    fn take_batch(&mut self) -> Option<Vec<DecodedFrame>> {
-        (!self.batch.is_empty()).then(|| std::mem::take(&mut self.batch))
-    }
-
-    /// The filmstrip, padded with its last cell so the strip always renders its full width.
-    fn finish(mut self) -> Vec<FilmstripFrame> {
-        while self.filmstrip.len() < self.cells.len() {
-            let Some(last) = self.filmstrip.last() else { break };
-            let cell = FilmstripFrame {
-                time_ms: last.time_ms,
-                width: last.width,
-                height: last.height,
-                bgra: last.bgra.clone(),
-            };
-            self.filmstrip.push(cell);
-        }
-        self.filmstrip
-    }
 }
 
 /// Number of filmstrip cells the trimmer timeline renders.
@@ -1175,123 +1047,108 @@ pub fn filmstrip_targets(count: usize, duration_ms: u64) -> Vec<u64> {
     sample_times(count, duration_ms)
 }
 
-/// Decodes up to `count` evenly spaced filmstrip cells at most `max_width` pixels wide,
-/// publishing each cell through `on_cell` as soon as it has decoded.
-///
-/// Each target seeks straight to its keyframe and reads one frame (no GOP walk), so the
-/// first cell is available immediately and a pass costs at most one decoded frame per cell.
-/// Returning `false` from `on_cell` stops the pass.
+/// A packed RGBA thumbnail shared by targets that seek to the same frame.
+#[derive(Clone)]
+pub struct FilmstripRgbaCell {
+    pub pts_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: std::sync::Arc<[u8]>,
+}
+
+/// Decodes contiguous ranges of timeline cells on up to four CPU readers.
+/// Unread slots remain empty on cancellation. A known positive duration skips the metadata probe.
 ///
 /// # Errors
-/// Fails when the clip cannot be decoded.
-pub fn stream_filmstrip(
+/// Returns an error if probing, seeking or decoding fails.
+pub fn decode_filmstrip_rgba_parallel(
     path: &Path,
     count: usize,
     max_width: u32,
-    on_meta: impl FnOnce(TimelineMeta),
-    mut on_cell: impl FnMut(usize, FilmstripFrame) -> bool,
-    cancel: impl Fn() -> bool,
-) -> Result<(), String> {
-    let _mf = Mf::init();
-    let (probe, reader) = library::probe_with_decode(path, library::Decode::Native).map_err(|e| e.to_string())?;
-    on_meta(timeline(&probe, &reader));
+    known_duration_ms: Option<u64>,
+    cancel: impl Fn() -> bool + Sync,
+) -> Result<(Option<TimelineMeta>, Vec<Option<FilmstripRgbaCell>>), String> {
     if count == 0 {
-        return Ok(());
+        return Ok((None, Vec::new()));
     }
-    let width = max_width.max(2);
-    let (w, h) = fit(probe.width, probe.height, width);
-    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
-        return Err("Invalid filmstrip dimensions".into());
-    }
-    let duration_ms = ms_of(probe.duration.max(0));
-    let targets = sample_times(count, duration_ms);
-    let mut video = Nv12Reader::from_reader(reader, &probe, width)?;
-    for (index, &t) in targets.iter().enumerate() {
-        if cancel() {
-            break;
+    let (meta, duration_ms) = if let Some(duration) = known_duration_ms.filter(|&d| d > 0) {
+        (None, duration)
+    } else {
+        let _mf = Mf::init();
+        let (probe, reader) = library::probe_with_decode(path, library::Decode::NativeLowLatency)
+            .map_err(|e| e.to_string())?;
+        let meta = timeline(&probe, &reader);
+        let duration = meta.duration_ms;
+        (Some(meta), duration)
+    };
+    let targets = filmstrip_targets(count, duration_ms);
+    let mut cells = vec![None; count];
+    let decoded = &std::sync::Mutex::new(Vec::<(u64, FilmstripRgbaCell)>::new());
+    let chunk = count.div_ceil(count.min(4));
+    let cancel = &cancel;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (slots, times) in cells.chunks_mut(chunk).zip(targets.chunks(chunk)) {
+            handles.push(scope.spawn(move || -> Result<(), String> {
+                if cancel() {
+                    return Ok(());
+                }
+                let _mf = Mf::init();
+                let mut reader = Nv12Reader::open(path, max_width)?;
+                let mut last_cell: Option<FilmstripRgbaCell> = None;
+                for (slot, &target) in slots.iter_mut().zip(times) {
+                    if cancel() {
+                        break;
+                    }
+                    reader.seek(ticks_of(target))?;
+                    let mut sample = reader.read_sample(cancel)?;
+                    if sample.is_none() && target > 0 && !cancel() {
+                        reader.seek(0)?;
+                        sample = reader.read_sample(cancel)?;
+                    }
+                    let Some((pts_ms, sample)) = sample else { continue };
+                    if let Some(cell) = last_cell.as_ref().filter(|c| c.pts_ms == pts_ms) {
+                        *slot = Some(cell.clone());
+                        continue;
+                    }
+                    if let Some((_, cell)) = decoded.lock().unwrap().iter().find(|(pts, _)| *pts == pts_ms) {
+                        last_cell = Some(cell.clone());
+                        *slot = last_cell.clone();
+                        continue;
+                    }
+                    let (sw, sh) = (reader.src_w, reader.src_h);
+                    let (width, height) = fit(sw, sh, max_width.max(2));
+                    let mut rgba = Vec::new();
+                    reader.with_planes(&sample, |y, uv, stride, _| {
+                        rgba = downscale_nv12_to_rgba(y, stride, uv, stride, sw, sh, width, height);
+                    })?;
+                    let cell = FilmstripRgbaCell { pts_ms, width, height, rgba: rgba.into() };
+                    let mut decoded = decoded.lock().unwrap();
+                    let cell = if let Some((_, existing)) = decoded.iter().find(|(pts, _)| *pts == pts_ms) {
+                        existing.clone()
+                    } else {
+                        if decoded.len() < FILMSTRIP_CELLS {
+                            decoded.push((pts_ms, cell.clone()));
+                        }
+                        cell
+                    };
+                    *slot = Some(cell.clone());
+                    last_cell = Some(cell);
+                }
+                Ok(())
+            }));
         }
-        video.seek(ticks_of(t))?;
-        let mut decoded = video.next_frame()?;
-        if decoded.is_none() && t > 0 {
-            video.seek(0)?;
-            decoded = video.next_frame()?;
+        for handle in handles {
+            handle.join().map_err(|_| "filmstrip worker panicked")??;
         }
-        let Some((frame, _is_key)) = decoded else { continue };
-        if !on_cell(index, filmstrip_cell(&frame)) {
-            break;
-        }
-    }
-    Ok(())
-}
-
-/// Decodes up to `count` evenly spaced filmstrip cells at most `max_width` pixels wide.
-///
-/// Each target seeks straight to its keyframe and reads one frame (no GOP walk), so the
-/// strip costs at most one decoded frame per cell. CPU-only, zero VRAM.
-///
-/// # Errors
-/// Fails when the clip cannot be decoded.
-pub fn decode_filmstrip(
-    path: &Path,
-    count: usize,
-    max_width: u32,
-    on_meta: impl FnOnce(TimelineMeta),
-    cancel: impl Fn() -> bool,
-) -> Result<Vec<FilmstripFrame>, String> {
-    let mut frames = Vec::with_capacity(count);
-    stream_filmstrip(
-        path,
-        count,
-        max_width,
-        on_meta,
-        |_, frame| {
-            frames.push(frame);
-            true
-        },
-        cancel,
-    )?;
-    Ok(frames)
-}
-
-/// Downscales one decoded NV12 frame to a filmstrip cell and converts it to RGBA8.
-#[must_use]
-pub fn filmstrip_cell_rgba(frame: &Nv12Frame, max_width: u32) -> (u32, u32, Vec<u8>) {
-    let (w, h) = fit(frame.width, frame.height, max_width.max(2));
-    let sw = frame.width as usize;
-    let sh = frame.height as usize;
-    let y_len = sw.saturating_mul(sh);
-    let uv_len = sw.saturating_mul(sh.div_ceil(2));
-    let mut data = Vec::new();
-    if y_len > 0
-        && frame.data.len() >= y_len.saturating_add(uv_len)
-    {
-        let (y, uv) = frame.data.split_at(y_len);
-        downscale_nv12_into(
-            &mut data,
-            y,
-            sw,
-            &uv[..uv_len],
-            sw,
-            frame.width,
-            frame.height,
-            w,
-            h,
-        );
-    }
-    let cell = Nv12Frame { pts_ms: frame.pts_ms, width: w, height: h, data };
-    (w, h, nv12_to_rgba_vec(&cell))
-}
-
-fn filmstrip_cell(frame: &Nv12Frame) -> FilmstripFrame {
-    let mut spare = Vec::new();
-    let bgra = nv12_to_bgra(frame, &mut spare);
-    FilmstripFrame { time_ms: frame.pts_ms, width: frame.width, height: frame.height, bgra }
+        Ok::<_, String>(())
+    })?;
+    Ok((meta, cells))
 }
 
 // --- Playback readers --------------------------------------------------------------------
 
 pub struct DecodedFrame {
-    pub pts_ms: u64,
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
@@ -1304,20 +1161,11 @@ pub struct ClipPlayerReader {
     audio_path: PathBuf,
     audio_dirty: bool,
     duration_ms: u64,
-    spare_bgra: Vec<u8>,
     /// Keeps COM + Media Foundation alive for as long as any reader above exists (dropped last).
     _mf: Mf,
 }
 
 impl ClipPlayerReader {
-    /// Decode a poster at playback resolution without opening an audio stream.
-    ///
-    /// # Errors
-    /// Fails if the video cannot be opened or has no frames.
-    pub fn poster(path: &Path) -> Result<(u64, DecodedFrame), String> {
-        Self::poster_scaled(path, PLAYER_MAX_WIDTH)
-    }
-
     /// Decode a poster at the display width.
     ///
     /// # Errors
@@ -1329,21 +1177,15 @@ impl ClipPlayerReader {
         let (width, height) = fit(probe.width, probe.height, max_width.clamp(2, PLAYER_MAX_WIDTH));
         if width > 0 && height > 0 && height <= MAX_DIM {
             if let Ok(mut video) = unsafe { library::Video::from_reader_nv12(reader) } {
-                if let Ok(Some((pts, bgra))) = video.preview_at(i64::MIN, width as usize, height as usize) {
-                    return Ok((ms_of(probe.duration), DecodedFrame { width, height, pts_ms: ms_of(pts), bgra }));
+                if let Ok(Some(bgra)) = video.preview(width as usize, height as usize) {
+                    return Ok((ms_of(probe.duration), DecodedFrame { width, height, bgra }));
                 }
             }
         }
         let (mut video, probe) = open_bgra(path, max_width.clamp(2, PLAYER_MAX_WIDTH))?;
         let (width, height) = video.size();
-        let frame = video.next()?.ok_or("No video frame")?;
-        Ok((ms_of(probe.duration), DecodedFrame { width, height, pts_ms: ms_of(frame.pts), bgra: frame.bgra }))
-    }
-
-    /// # Errors
-    /// Fails when the clip has no decodable video.
-    pub fn open(path: &Path) -> Result<Self, String> {
-        Self::open_scaled(path, PLAYER_MAX_WIDTH)
+        let bgra = video.next()?.ok_or("No video frame")?;
+        Ok((ms_of(probe.duration), DecodedFrame { width, height, bgra }))
     }
 
     /// Opens playback decoded at most `max_width` pixels wide, keeping the aspect ratio.
@@ -1358,16 +1200,6 @@ impl ClipPlayerReader {
         Ok(Self::from_video(path, video, mf))
     }
 
-    /// Opens the editor trimmer player: CPU NV12 decode (zero GPU/VRAM, no D3D11 device).
-    ///
-    /// # Errors
-    /// Fails when the clip has no decodable video.
-    pub fn open_editor(path: &Path, max_width: u32) -> Result<Self, String> {
-        let mf = Mf::init();
-        let video = Nv12Reader::open(path, max_width.clamp(2, PLAYER_MAX_WIDTH))?;
-        Ok(Self::from_video(path, video, mf))
-    }
-
     fn from_video(path: &Path, video: Nv12Reader, mf: Mf) -> Self {
         let duration_ms = video.duration_ms;
         Self {
@@ -1376,7 +1208,6 @@ impl ClipPlayerReader {
             audio_path: path.to_path_buf(),
             audio_dirty: false,
             duration_ms,
-            spare_bgra: Vec::new(),
             _mf: mf,
         }
     }
@@ -1401,28 +1232,6 @@ impl ClipPlayerReader {
     #[must_use]
     pub fn last_keyframe_ms(&self) -> Option<u64> {
         self.video.last_keyframe_ms()
-    }
-
-    #[must_use]
-    pub fn output_size(&self) -> (u32, u32) {
-        (self.video.out_w, self.video.out_h)
-    }
-
-    /// Jumps both streams to `ms`: the next video frame starts at the following keyframe.
-    ///
-    /// # Errors
-    /// Fails when the decoder rejects the position.
-    pub fn seek(&mut self, ms: u64) -> Result<(), String> {
-        let t = ticks_of(ms);
-        self.video.seek(t)?;
-        self.ensure_audio();
-        let result = match &self.audio {
-            Some(a) => unsafe { library::seek(a, t) }.map_err(|e| e.to_string()),
-            None => Ok(()),
-        };
-        result?;
-        self.audio_dirty = false;
-        Ok(())
     }
 
     /// Jumps only the video stream; audio is left untouched until [`Self::sync_audio`].
@@ -1469,22 +1278,18 @@ impl ClipPlayerReader {
         self.video.advance_to(target_ms, prev_hint, cancel)
     }
 
-    /// Decodes forward frame by frame, stopping when `on_frame` returns `true`.
+    /// Skips pixel conversion for rejected samples except the final frame at EOF.
     ///
     /// # Errors
     /// Fails when the video decoder stops with an error.
-    pub fn advance_frames_nv12(
+    pub fn advance_frames_nv12_filtered(
         &mut self,
         prev_hint: Option<u64>,
         cancel: impl FnMut() -> bool,
+        should_materialize: impl FnMut(u64, bool, bool) -> bool,
         on_frame: impl FnMut(&Nv12Frame, Option<u64>, bool) -> bool,
     ) -> Result<ScanOutcome, String> {
-        self.video.advance_frames(prev_hint, cancel, on_frame)
-    }
-
-    #[must_use]
-    pub fn fps(&self) -> f32 {
-        self.video.fps
+        self.video.advance_frames_filtered(prev_hint, cancel, should_materialize, on_frame)
     }
 
     /// Timeline metadata for a trimmer sharing this playback reader.
@@ -1516,34 +1321,9 @@ impl ClipPlayerReader {
         self.video.next_frame()
     }
 
-    /// Fast scrub seek: jump the video stream and decode just the first frame the decoder hands
-    /// back (the keyframe at or before `ms`) instead of walking every frame up to `ms`.
-    ///
-    /// # Errors
-    /// Fails when the decoder rejects the position or the frame.
-    pub fn seek_preview(&mut self, ms: u64) -> Result<Option<DecodedFrame>, String> {
-        self.seek_video_only(ms)?;
-        self.read_video_frame()
-    }
-
-    /// Reuse the previous display allocation for the next decoded frame.
-    pub fn recycle_frame(&mut self, bytes: Vec<u8>) {
-        self.spare_bgra = bytes;
-    }
-
     /// Reuse a packed NV12 buffer for the next decoded frame.
     pub fn recycle_nv12(&mut self, bytes: Vec<u8>) {
         self.video.spare_nv12 = bytes;
-    }
-
-    /// # Errors
-    /// Fails when the video decoder stops with an error.
-    pub fn read_video_frame(&mut self) -> Result<Option<DecodedFrame>, String> {
-        let Some((frame, _is_key)) = self.video.next_frame()? else { return Ok(None) };
-        let bgra = nv12_to_bgra(&frame, &mut self.spare_bgra);
-        let Nv12Frame { pts_ms, width, height, data } = frame;
-        self.video.spare_nv12 = data;
-        Ok(Some(DecodedFrame { pts_ms, width, height, bgra }))
     }
 
     /// Next decoded PCM chunk (48 kHz stereo interleaved `i16`), or `None` at end of stream.
@@ -1556,7 +1336,7 @@ impl ClipPlayerReader {
         }
         self.ensure_audio();
         let Some(audio) = &self.audio else { return Ok(None) };
-        Ok(read_pcm(audio)?.map(|chunk| chunk.samples))
+        read_pcm(audio)
     }
 }
 
@@ -1926,8 +1706,6 @@ struct VideoPacket {
 
 /// One audio sample plus the frame window of it that belongs to the trim.
 struct AudioPacket {
-    /// Sample time in the source clip.
-    pts: i64,
     /// Sample time in the export, from the frames already written.
     rel: i64,
     sample: IMFSample,
@@ -1986,7 +1764,12 @@ impl Transcode {
         // A silent clip needs no second reader at all: skip opening one when the source has no
         // audio stream (the video reader already knows).
         let has_audio = unsafe { reader.GetNativeMediaType(AUDIO, 0) }.is_ok();
-        let mut audio = has_audio.then(|| audio_reader(src)).flatten();
+        // An unreadable track stops the export: a silent result could replace the original clip.
+        let audio = if has_audio {
+            Some(audio_reader(src).ok_or("The clip's audio could not be read, so it was not trimmed.")?)
+        } else {
+            None
+        };
 
         let mut attrs = None;
         unsafe { MFCreateAttributes(&raw mut attrs, 4) }.map_err(err)?;
@@ -2003,7 +1786,7 @@ impl Transcode {
         let video_type = h264_type(w, h, rate, bitrate).map_err(err)?;
         let video_sink = unsafe { writer.AddStream(&video_type) }.map_err(err)?;
         unsafe { writer.SetInputMediaType(video_sink, &nv12, None) }.map_err(err)?;
-        let mut audio = audio.take().map(|reader| Self::audio_feed(&writer, reader)).transpose()?;
+        let mut audio = audio.map(|reader| Self::audio_feed(&writer, reader)).transpose()?;
         unsafe { writer.BeginWriting() }.map_err(err)?;
 
         if let Some(feed) = audio.as_mut() {
@@ -2240,7 +2023,7 @@ fn next_audio(r: &IMFSourceReader, range: &Range<i64>, base: i64, emitted: i64) 
         } else {
             base + mf::time_of(emitted)
         };
-        return Ok(Some(AudioPacket { pts, rel, sample, frames: first as usize..last as usize }));
+        return Ok(Some(AudioPacket { rel, sample, frames: first as usize..last as usize }));
     }
 }
 
@@ -2277,16 +2060,11 @@ fn audio_reader(path: &Path) -> Option<IMFSourceReader> {
     Some(reader)
 }
 
-/// One decoded PCM chunk: its sample time and 48 kHz stereo interleaved `i16` samples.
-struct PcmChunk {
-    pts: i64,
-    samples: Vec<i16>,
-}
-
-fn read_pcm(r: &IMFSourceReader) -> Result<Option<PcmChunk>, String> {
+/// Next decoded chunk of 48 kHz stereo interleaved `i16` samples.
+fn read_pcm(r: &IMFSourceReader) -> Result<Option<Vec<i16>>, String> {
     loop {
-        let (mut flags, mut pts, mut sample) = (0u32, 0i64, None);
-        unsafe { r.ReadSample(AUDIO, 0, None, Some(&raw mut flags), Some(&raw mut pts), Some(&raw mut sample)) }
+        let (mut flags, mut sample) = (0u32, None);
+        unsafe { r.ReadSample(AUDIO, 0, None, Some(&raw mut flags), None, Some(&raw mut sample)) }
             .map_err(err)?;
         let Some(sample) = sample else {
             if flags & EOS != 0 {
@@ -2296,7 +2074,7 @@ fn read_pcm(r: &IMFSourceReader) -> Result<Option<PcmChunk>, String> {
         };
         let samples = with_sample_bytes(&sample, |bytes| pcm_frames(bytes).to_vec())?;
         let Some(samples) = samples.filter(|p| !p.is_empty()) else { continue };
-        return Ok(Some(PcmChunk { pts, samples }));
+        return Ok(Some(samples));
     }
 }
 
@@ -2305,14 +2083,46 @@ fn read_pcm(r: &IMFSourceReader) -> Result<Option<PcmChunk>, String> {
 mod tests {
     use super::*;
 
+    fn downscale_nv12(
+        y: &[u8],
+        y_stride: usize,
+        uv: &[u8],
+        uv_stride: usize,
+        src_w: u32,
+        src_h: u32,
+        out_w: u32,
+        out_h: u32,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        downscale_nv12_with_tables(&mut ScalerTables::default(), &mut out, y, y_stride, uv, uv_stride, src_w, src_h, out_w, out_h);
+        out
+    }
+
+    fn nv12_to_rgba(frame: &Nv12Frame) -> Vec<u8> {
+        let mut out = Vec::new();
+        nv12_to_rgba_into(frame, &mut out);
+        out
+    }
+
     #[test]
-    fn scrub_samples_respect_count_and_rgba_budget() {
-        let spec = PreviewSpec::scrub(64, 832).with_filmstrip(12, 160);
-        assert_eq!(spec.samples(16_042, 1280, 720), 64);
-        assert_eq!(spec.samples(1000, 1280, 720), 24);
-        let (w, h) = fit(720, 1280, 832);
-        let n = spec.samples(60_000, 720, 1280);
-        assert!(n > 0 && n * w as usize * h as usize * 4 <= 96 * 1024 * 1024);
+    fn cached_scaler_and_direct_rgba_match_packed_nv12() {
+        let y: Vec<u8> = (0..60).map(|i| i * 4).collect();
+        let uv: Vec<u8> = (0..36).map(|i| i * 7).collect();
+        let mut tables = ScalerTables::default();
+        let mut dst = Vec::new();
+        for (width, height) in [(4, 2), (4, 2), (6, 4), (8, 6)] {
+            let data = downscale_nv12(&y, 10, &uv, 12, 8, 6, width, height);
+            downscale_nv12_with_tables(&mut tables, &mut dst, &y, 10, &uv, 12, 8, 6, width, height);
+            assert_eq!(dst, data);
+            let frame = Nv12Frame { pts_ms: 0, width, height, data };
+            assert_eq!(downscale_nv12_to_rgba(&y, 10, &uv, 12, 8, 6, width, height), nv12_to_rgba(&frame));
+        }
+    }
+
+    #[test]
+    fn direct_rgba_handles_short_planes_and_zero_dimensions() {
+        assert_eq!(downscale_nv12_to_rgba(&[], 0, &[], 0, 8, 6, 3, 1), [0, 0, 0, 255].repeat(3));
+        assert!(downscale_nv12_to_rgba(&[], 0, &[], 0, 8, 6, 0, 2).is_empty());
     }
 
     #[test]
@@ -2322,29 +2132,6 @@ mod tests {
         assert!(targets.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(targets[0], 10_000 / (2 * FILMSTRIP_CELLS as u64));
         assert_eq!(*targets.last().unwrap(), 10_000 * 23 / 24);
-    }
-
-    #[test]
-    fn filmstrip_cell_rgba_downscales_nv12() {
-        let (sw, sh) = (4u32, 4u32);
-        let mut data = vec![16u8; (sw * sh) as usize];
-        data.extend(std::iter::repeat_n(128u8, (sw * sh / 2) as usize));
-        let frame = Nv12Frame { pts_ms: 7, width: sw, height: sh, data };
-        let (w, h, rgba) = filmstrip_cell_rgba(&frame, 2);
-        assert_eq!((w, h), (2, 2));
-        assert_eq!(rgba.len(), 2 * 2 * 4);
-        assert!(rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
-    }
-
-    #[test]
-    fn preview_targets_merge_scrub_and_filmstrip_in_order() {
-        let mut pass = Pass::new((2, 2), PreviewSpec::scrub(3, 2).with_filmstrip(1, 2), 600);
-        for target in [100, 300, 500] {
-            assert_eq!(pass.next_target(), Some(target));
-            let _ = pass.push(target, vec![0; 16]);
-        }
-        assert_eq!(pass.next_target(), None);
-        assert_eq!(pass.finish()[0].time_ms, 300);
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -2377,6 +2164,16 @@ mod tests {
         assert!(validate_trim_range(5_000, 4_000).is_err());
         assert!(validate_trim_range(1_000, 1_199).is_err());
         assert!(validate_trim_range(1_000, 1_200).is_ok());
+    }
+
+    #[test]
+    fn decoder_threads_grow_with_the_pixel_rate() {
+        assert_eq!(decoder_threads(1280, 720, 30.0), Some(1));
+        assert_eq!(decoder_threads(1280, 720, 60.0), Some(1));
+        assert_eq!(decoder_threads(1920, 1080, 60.0), Some(3));
+        assert_eq!(decoder_threads(2560, 1440, 60.0), Some(4));
+        assert_eq!(decoder_threads(3840, 2160, 60.0), None);
+        assert_eq!(decoder_threads(0, 0, 0.0), Some(1));
     }
 
     #[test]
@@ -2422,13 +2219,7 @@ mod tests {
         let capacity = rgba.capacity();
         nv12_to_rgba_into(&frame, &mut rgba);
         assert_eq!(rgba.capacity(), capacity);
-        assert_eq!(nv12_to_rgba_vec(&frame), rgba);
-
-        let mut spare = Vec::new();
-        let bgra = nv12_to_bgra(&frame, &mut spare);
-        for (b, r) in bgra.as_chunks::<4>().0.iter().zip(rgba.as_chunks::<4>().0) {
-            assert_eq!(*b, [r[2], r[1], r[0], 255]);
-        }
+        assert_eq!(nv12_to_rgba(&frame), rgba);
     }
 
     #[test]

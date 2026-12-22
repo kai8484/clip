@@ -19,8 +19,8 @@ pub struct CloudflareView {
     stats: Option<R2Stats>,
     busy: Option<&'static str>,
     message: Option<String>,
-    /// A refresh was requested while another cloud task was still running.
-    refresh_pending: bool,
+    /// A refresh was requested while another cloud task was still running; holds `check_links`.
+    refresh_pending: Option<bool>,
     revision: u64,
 }
 fn size(n: u64) -> String {
@@ -66,11 +66,12 @@ impl ShellView {
         }
         // Show the stats cached at app load (or by an earlier fetch); only fetch when none exist.
         if self.cloud.stats.is_none() && self.cloud.busy.is_none() {
-            self.refresh_cloud()
+            self.refresh_cloud(true)
         }
     }
     /// Fetches R2 storage stats now, queued behind the current cloud task if one is running.
-    pub fn refresh_cloud(&mut self) {
+    /// `check_links` also looks for shared clips that disappeared online.
+    pub fn refresh_cloud(&mut self, check_links: bool) {
         if self.core.is_none() || self.handle.is_none() {
             return;
         }
@@ -79,17 +80,18 @@ impl ShellView {
             .as_ref()
             .is_some_and(|c| c.has_share_key() && !c.share_url.is_empty())
         {
-            self.cloud.refresh_pending = false;
+            self.cloud.refresh_pending = None;
             return;
         }
         if self.cloud.busy.is_some() {
-            self.cloud.refresh_pending = true;
+            let pending = self.cloud.refresh_pending.unwrap_or(false);
+            self.cloud.refresh_pending = Some(pending || check_links);
             return;
         }
-        self.cloud.refresh_pending = false;
+        self.cloud.refresh_pending = None;
         self.cloud_task(
             "Checking connection…",
-            |c| c.get_r2_stats(),
+            move |c| c.get_r2_stats(check_links),
             |s, stats| s.cloud.stats = Some(stats),
         )
     }
@@ -113,9 +115,8 @@ impl ShellView {
                 Ok(v) => done(s, v),
                 Err(e) => s.cloud.message = Some(e),
             }
-            if s.cloud.refresh_pending {
-                s.cloud.refresh_pending = false;
-                s.refresh_cloud();
+            if let Some(check_links) = s.cloud.refresh_pending.take() {
+                s.refresh_cloud(check_links);
             }
         })
     }
@@ -128,7 +129,7 @@ impl ShellView {
         self.cloud.stats = None;
         self.cloud.busy = Some("Saving…");
         self.cloud.message = None;
-        self.cloud.refresh_pending = false;
+        self.cloud.refresh_pending = None;
         let Some(handle) = self.handle.clone() else {
             return;
         };
@@ -146,7 +147,7 @@ impl ShellView {
                         }
                         s.config = Some(cfg);
                         s.cloud.invite = TextEdit::default();
-                        s.refresh_cloud();
+                        s.refresh_cloud(true);
                         s.refresh()
                     }
                     Err(e) => s.cloud.message = Some(e),
@@ -212,7 +213,7 @@ impl ShellView {
             |s, _| {
                 s.cloud.friend = TextEdit::default();
                 s.cloud.message = Some("Invite copied to clipboard".into());
-                s.refresh_cloud()
+                s.refresh_cloud(false)
             },
         )
     }
@@ -396,7 +397,7 @@ impl ShellView {
                                 busy || !configured,
                                 |s: &mut Self| {
                                     s.cloud.message = None;
-                                    s.refresh_cloud()
+                                    s.refresh_cloud(true)
                                 },
                             )),
                     )
@@ -426,7 +427,7 @@ impl ShellView {
                         if let Some(stats) = &mut s.cloud.stats {
                             stats.ttl_seconds = v
                         } else {
-                            s.refresh_cloud()
+                            s.refresh_cloud(true)
                         }
                     },
                 )

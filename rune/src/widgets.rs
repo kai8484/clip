@@ -148,6 +148,16 @@ pub fn segmented_control<S: 'static>(
     selected: usize,
     change: impl Fn(&mut S, usize) + 'static,
 ) -> El {
+    segmented_control_with(labels, selected, |_| true, change)
+}
+
+/// `segmented_control` that greys out the options `enabled` rejects.
+pub fn segmented_control_with<S: 'static>(
+    labels: &[&str],
+    selected: usize,
+    enabled: impl Fn(usize) -> bool,
+    change: impl Fn(&mut S, usize) + 'static,
+) -> El {
     let change = Rc::new(change);
     let mut group = row()
         .h(28.)
@@ -171,6 +181,10 @@ pub fn segmented_control<S: 'static>(
             );
         group = group.child(if i == selected {
             item.fill(C::srgb(CONTROL_HOVER))
+        } else if !enabled(i) {
+            item.disabled(true)
+                .cursor(rune::Cursor::NotAllowed)
+                .opacity(0.45)
         } else {
             item.cursor(rune::Cursor::Pointer)
                 .hover_group()
@@ -193,28 +207,13 @@ pub fn meter(width: f32, fraction: f32) -> El {
         )
 }
 
-pub fn slider<S: 'static>(width: f32, fraction: f32, change: impl Fn(&mut S, f32) + 'static) -> El {
-    slider_with_state(width, fraction, false, change)
-}
-pub fn slider_with_state<S: 'static>(
+pub fn slider<S: 'static>(
     width: f32,
     fraction: f32,
     disabled: bool,
     change: impl Fn(&mut S, f32) + 'static,
 ) -> El {
-    let length = (width - 14.).max(0.);
-    let filled = length * fraction.clamp(0., 1.);
-    let rail = row()
-        .role("slider")
-        .size(width, 22.)
-        .center_y()
-        .child(el().size(filled, 5.).radius(2.5).fill(C::srgb(ACCENT)))
-        .child(el().size(14., 14.).radius(7.).fill(C::srgb(ACCENT)))
-        .child(
-            el().size(length - filled, 5.)
-                .radius(2.5)
-                .fill(C::srgb(CONTROL)),
-        );
+    let rail = slider_rail(width, fraction);
     if disabled {
         return rail
             .disabled(true)
@@ -224,6 +223,37 @@ pub fn slider_with_state<S: 'static>(
     rail.cursor(rune::Cursor::Pointer)
         .drag_threshold(0.)
         .on_drag(move |s: &mut S, d, _| change(s, ((d.x - 7.) / (d.w - 14.).max(1.)).clamp(0., 1.)))
+}
+
+pub fn scrub_slider<S: 'static>(
+    width: f32,
+    fraction: f32,
+    key: &'static str,
+    change: impl Fn(&mut S, rune::Phase, f32) + 'static,
+) -> El {
+    slider_rail(width, fraction)
+        .key(key)
+        .cursor(rune::Cursor::Pointer)
+        .drag_threshold(0.)
+        .on_drag(move |s: &mut S, d, _| {
+            change(s, d.phase, ((d.x - 7.) / (d.w - 14.).max(1.)).clamp(0., 1.))
+        })
+}
+
+fn slider_rail(width: f32, fraction: f32) -> El {
+    let length = (width - 14.).max(0.);
+    let filled = length * fraction.clamp(0., 1.);
+    row()
+        .role("slider")
+        .size(width, 22.)
+        .center_y()
+        .child(el().size(filled, 5.).radius(2.5).fill(C::srgb(ACCENT)))
+        .child(el().size(14., 14.).radius(7.).fill(C::srgb(ACCENT)))
+        .child(
+            el().size(length - filled, 5.)
+                .radius(2.5)
+                .fill(C::srgb(CONTROL)),
+        )
 }
 
 #[derive(Default)]

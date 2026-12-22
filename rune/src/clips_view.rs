@@ -37,6 +37,7 @@ enum Preview {
 }
 #[derive(Default)]
 pub struct ClipsView {
+    pub version: u64,
     pub items: Vec<ClipEntry>,
     pub selected: HashSet<String>,
     pub selecting: bool,
@@ -52,7 +53,7 @@ pub struct ClipsView {
     /// Set when a clip view closes so the still-mounted gallery restores `scroll_y`.
     pub(crate) restore_scroll: bool,
 }
-fn key(c: &ClipEntry) -> String {
+pub(crate) fn key(c: &ClipEntry) -> String {
     let mut key = String::with_capacity(c.path.len() + 32);
     write!(key, "{}:{}:{}", c.path, c.modified_ms, c.size_bytes).unwrap();
     key
@@ -81,6 +82,7 @@ impl ClipsView {
                 for job in jobs {
                     let (key, preview) = job.join().expect("thumbnail worker");
                     gallery.order.push_back(key.clone());
+                    gallery.version += 1;
                     gallery.previews.insert(key, preview);
                 }
             });
@@ -120,29 +122,34 @@ impl ClipsView {
                 c.duration_ms = c.duration_ms.or(prev.duration_ms)
             }
         }
+        self.version += 1;
         self.items = items;
     }
     /// Applies an upload state event and reports whether the clip just finished uploading to R2.
     pub fn upload(&mut self, event: ClipUploadStateEvent) -> bool {
         let uploaded = !event.uploading && event.uploaded_url.is_some();
         if let Some(c) = self.items.iter_mut().find(|c| c.path == event.path) {
+            self.version += 1;
             c.uploading = event.uploading;
             c.uploaded_url = event.uploaded_url
         }
         uploaded
     }
     pub fn clear(&mut self) {
+        self.version += 1;
         self.selected.clear();
         self.selecting = false;
         self.anchor = None;
         self.menu = None
     }
     pub fn select_all(&mut self) {
+        self.version += 1;
         self.selecting = true;
         self.selected = self.items.iter().map(|c| c.path.clone()).collect()
     }
     pub fn toggle_all(&mut self) {
         if self.selected.len() == self.items.len() {
+            self.version += 1;
             self.selected.clear();
             self.anchor = None
         } else {
@@ -159,6 +166,7 @@ impl ClipsView {
             .cloned()
     }
     fn select(&mut self, i: usize, shift: bool) {
+        self.version += 1;
         self.selecting = true;
         if shift {
             let a = self.anchor.unwrap_or(i);
@@ -198,17 +206,20 @@ impl ShellView {
                     break;
                 };
                 if let Some(p) = g.order.remove(i) {
+                    g.version += 1;
                     g.previews.remove(&p);
                 }
             }
             if self.core.is_none() {
                 let preview = ClipsView::still(&mut g.items[index], &Default::default());
                 g.order.push_back(k.clone());
+                g.version += 1;
                 g.previews.insert(k, preview);
                 continue;
             }
             let path = g.items[index].path.clone();
             g.workers += 1;
+            g.version += 1;
             g.previews.insert(k.clone(), Preview::Loading);
             self.background(
                 move |core| {
@@ -230,6 +241,7 @@ impl ShellView {
                             c.height = meta.height.or(c.height);
                             img
                         });
+                        g.version += 1;
                         g.previews.insert(
                             k.clone(),
                             image.map_or(Preview::Failed, |i| {
@@ -250,10 +262,18 @@ impl ShellView {
     pub fn delete_selected(&mut self) {
         self.clips.menu = None;
         if !self.clips.selected.is_empty() {
-            self.confirm(ConfirmAction::Delete(
-                self.clips.selected.iter().cloned().collect(),
-            ))
+            self.confirm_delete(self.clips.selected.iter().cloned().collect())
         }
+    }
+    fn confirm_delete(&mut self, paths: Vec<String>) {
+        let paths_set: HashSet<_> = paths.iter().map(String::as_str).collect();
+        let shared = self
+            .clips
+            .items
+            .iter()
+            .filter(|c| c.uploaded_url.is_some() && paths_set.contains(c.path.as_str()))
+            .count();
+        self.confirm(ConfirmAction::Delete { paths, shared })
     }
     pub(crate) fn share_spec(&self, c: &ClipEntry) -> (&'static str, Option<ShareAction>) {
         share::share_spec(
@@ -295,11 +315,13 @@ impl ShellView {
                     s.error = Some(e)
                 } else if action != ShareAction::CopyFile {
                     let token = (path, std::time::Instant::now());
+                    s.clips.version += 1;
                     s.clips.copied = Some(token.clone());
                     s.background(
                         |_| std::thread::sleep(share::COPIED_FEEDBACK),
                         move |s, _| {
                             if s.clips.copied.as_ref() == Some(&token) {
+                                s.clips.version += 1;
                                 s.clips.copied = None
                             }
                         },
@@ -314,12 +336,12 @@ impl ShellView {
             return;
         };
         if matches!(icon, Icon::Edit | Icon::Delete) {
-            self.player = None;
+            self.close_media();
         }
         match icon {
             Icon::Cut => self.open_trim(c),
             Icon::Edit => self.rename(c, tx),
-            Icon::Delete => self.confirm(ConfirmAction::Delete(vec![c.path])),
+            Icon::Delete => self.confirm_delete(vec![c.path]),
             Icon::FolderOpen => {
                 if let Some(core) = &self.core {
                     self.error = core.reveal_clip(path).err()
@@ -346,7 +368,7 @@ impl ShellView {
                 icon.render(15., if icon == Icon::Delete { DANGER } else { MUTED })
                     .group_color(C::srgb(if icon == Icon::Delete {
                         DANGER
-                    } else if self.player.is_some() {
+                    } else if self.media.viewer().is_some() {
                         MUTED
                     } else {
                         TEXT
@@ -485,6 +507,7 @@ impl ShellView {
             })
             .on_secondary_press(move |s: &mut Self, pos, _| {
                 if !s.clips.selected.contains(&menu) {
+                    s.clips.version += 1;
                     s.clips.selected.clear();
                     s.clips.selected.insert(menu.clone());
                     s.clips.anchor = s.clips.items.iter().position(|c| c.path == menu);
@@ -543,7 +566,7 @@ impl ShellView {
             .w_full()
             .scroll(ScrollSpec::default())
             .on_scroll_offset_state(|s: &mut ShellView, pos: ScrollPos, tx: &mut Tx| {
-                if s.player.is_none() && s.trimmer.is_none() {
+                if !s.media.is_open() {
                     s.clips.scroll_y = pos.offset[1];
                 }
                 tx.live_only();

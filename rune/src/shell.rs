@@ -1,19 +1,40 @@
 use crate::{
     clips_view::{fmt_size, ClipsView},
     icons::Icon,
+    media::{Media, MEDIA_WINDOW_H},
     modals::{ConfirmAction, Dialog},
     theme::*,
     widgets::{self, sized_button, Button::*, ButtonSize::*},
 };
 use clip::app::{
+    clips::ClipEntry,
     runtime::SharedApp,
     state::{FrontendConfig, RecorderState, RecorderStatus},
     update::{UpdateState, UpdateStatus},
 };
 use rune::{col, el, row, text, AppHandle, Color as C, Cx, El, Key, KeyEvent, Tx};
 
+use clip::scrub_cache::ScrubBuilder;
+use std::{path::PathBuf, sync::Arc};
+
+pub(crate) struct ScrubPause(Arc<ScrubBuilder>);
+
+impl ScrubPause {
+    pub(crate) fn new(builder: Arc<ScrubBuilder>) -> Self {
+        builder.pause_and_release();
+        Self(builder)
+    }
+}
+
+impl Drop for ScrubPause {
+    fn drop(&mut self) {
+        self.0.resume_after_release();
+    }
+}
+
 #[derive(Default)]
 pub struct ShellView {
+    pub scrub_builder: Option<Arc<ScrubBuilder>>,
     pub tray: Option<rune::Tray>,
     pub state: Option<RecorderState>,
     pub config: Option<FrontendConfig>,
@@ -21,10 +42,10 @@ pub struct ShellView {
     pub core: Option<SharedApp>,
     pub handle: Option<AppHandle<Self>>,
     pub clips: ClipsView,
+    filmstrip_cache: std::collections::VecDeque<(String, Vec<Option<rune::Pixels>>)>,
     pub dialog: Option<Dialog>,
     pub error: Option<String>,
-    pub player: Option<crate::player_view::PlayerView>,
-    pub trimmer: Option<crate::trimmer_view::TrimmerView>,
+    pub media: Media,
     pub settings: crate::settings_view::SettingsView,
     pub cloud: crate::cloudflare_view::CloudflareView,
     tab: usize,
@@ -40,6 +61,21 @@ pub fn button(title: &str, kind: widgets::Button, f: impl Fn(&mut ShellView) + '
     widgets::button(title, kind, f)
 }
 impl ShellView {
+    pub(crate) fn clip_cache_key(c: &ClipEntry) -> String {
+        crate::clips_view::key(c)
+    }
+
+    pub(crate) fn cached_filmstrip(&self, c: &ClipEntry) -> Option<Vec<Option<rune::Pixels>>> {
+        let key = Self::clip_cache_key(c);
+        self.filmstrip_cache.iter().find(|(k, _)| *k == key).map(|(_, cells)| cells.clone())
+    }
+
+    pub(crate) fn cache_filmstrip(&mut self, key: String, cells: Vec<Option<rune::Pixels>>) {
+        self.filmstrip_cache.retain(|(k, _)| *k != key);
+        self.filmstrip_cache.push_front((key, cells));
+        self.filmstrip_cache.truncate(6);
+    }
+
     // Tooling uses the spec factory directly, without the desktop runtime.
     pub fn headless() -> Self {
         let cfg = clip::config::Config::default();
@@ -68,6 +104,7 @@ impl ShellView {
         handle: AppHandle<Self>,
         state: RecorderState,
         tray: Option<rune::Tray>,
+        scrub_builder: Arc<ScrubBuilder>,
     ) -> Self {
         let config = FrontendConfig::from_config(&core.lock().cfg);
         Self {
@@ -77,6 +114,7 @@ impl ShellView {
             handle: Some(handle),
             state: Some(state),
             tray,
+            scrub_builder: Some(scrub_builder),
             ..Self::default()
         }
     }
@@ -110,7 +148,10 @@ impl ShellView {
             move |s, list| {
                 if revision == s.revision {
                     s.clips.replace(list);
-                    if s.player.is_none() && std::env::args().any(|a| a == "--benchmark-playback") {
+                    if let Some(builder) = &s.scrub_builder {
+                        builder.set_queue(s.clips.items.iter().map(|c| PathBuf::from(&c.path)).collect());
+                    }
+                    if !s.media.is_open() && std::env::args().any(|a| a == "--benchmark-playback") {
                         if let Some(clip) = s.clips.items.first().cloned() {
                             s.open_player(clip);
                         }
@@ -118,11 +159,11 @@ impl ShellView {
                     if let Some(current) = &mut s.state {
                         current.clips_count = s.clips.items.len();
                     }
-                    if s.player
-                        .as_ref()
+                    if s.media
+                        .viewer()
                         .is_some_and(|p| !s.clips.items.iter().any(|c| c.path == p.clip.path))
                     {
-                        s.player = None
+                        s.close_media()
                     }
                 }
             },
@@ -156,7 +197,7 @@ impl ShellView {
                 &["Clips", "Settings", "Cloud"],
                 self.tab,
                 |s: &mut Self, i| {
-                    if s.tab == i || s.trimmer.as_ref().is_some_and(|t| t.busy()) {
+                    if s.tab == i || s.media.busy() {
                         return;
                     }
                     s.cancel_capture();
@@ -338,7 +379,10 @@ impl ShellView {
                 Secondary,
                 Toolbar,
                 count == 0,
-                |s: &mut Self| s.clips.selecting = true,
+                |s: &mut Self| {
+                    s.clips.version += 1;
+                    s.clips.selecting = true;
+                },
             ))
             .child(sized_button(
                 "Open folder",
@@ -368,6 +412,9 @@ impl ShellView {
     }
 
     pub fn view(&self, cx: &mut Cx<Self>) -> El {
+        if let Some(builder) = &self.scrub_builder {
+            builder.note_visible();
+        }
         cx.reduced_motion(true);
         let (w, h) = cx.window_size();
         // Reduced motion still fades colours and opacity. Hover has its own curves.
@@ -390,7 +437,7 @@ impl ShellView {
                     let mut pid = 0;
                     GetWindowThreadProcessId(hwnd, Some(&mut pid));
                     if pid == std::process::id() {
-                        crate::trimmer_view::install_drag_filter(hwnd);
+                        crate::player_view::install_drag_filter(hwnd);
                         let corners = DWMWCP_ROUND;
                         let _ = DwmSetWindowAttribute(
                             hwnd,
@@ -410,18 +457,24 @@ impl ShellView {
             .fill(C::srgb(BG))
             .child(self.titlebar());
         root = if self.tab == 0 {
-            root.child(self.toolbar()).child(self.gallery(w))
+            let gallery = if self.media.is_open() {
+                rune::memo("modal-bg-gallery", (self.clips.version, self.revision, w.to_bits()), || self.gallery(w))
+            } else {
+                self.gallery(w)
+            };
+            root.child(self.toolbar()).child(gallery)
         } else if self.tab == 1 {
             root.child(self.settings_view(w))
         } else {
             root.child(self.cloud_view())
         };
-        if self.dialog.is_none() && (self.trimmer.is_some() || self.page_height > 0.) {
-            let height = if self.trimmer.is_some() {
-                WINDOW_HEIGHT
-            } else {
-                TITLEBAR_HEIGHT + self.page_height + if self.tab == 0 { TOOLBAR_HEIGHT } else { 0. }
-            };
+        let media_open = self.media.is_open();
+        if self.dialog.is_none() && (media_open || self.page_height > 0.) {
+            let mut height =
+                TITLEBAR_HEIGHT + self.page_height + if self.tab == 0 { TOOLBAR_HEIGHT } else { 0. };
+            if media_open {
+                height = height.max(MEDIA_WINDOW_H);
+            }
             let target = height.clamp(WINDOW_MIN_HEIGHT, *self.max_height.get_or_init(max_window_height));
             if self
                 .fitted_height
@@ -440,19 +493,14 @@ impl ShellView {
                 );
             }
         }
-        if let Some(t) = &self.trimmer {
-            let area_h = h - TITLEBAR_HEIGHT;
-            let card_w = (w - 2. * PAGE_PAD).max(1.);
-            let card_h = (area_h - 2. * PAGE_PAD).max(1.);
-            root = root.child(
-                media_overlay(w, area_h, t.view(card_w, card_h))
-                    .absolute(0., TITLEBAR_HEIGHT),
-            );
-        } else if let Some(c) = &self.player {
-            root = root.child(
-                c.view(self, w, h - TITLEBAR_HEIGHT)
-                    .absolute(0., TITLEBAR_HEIGHT),
-            )
+        let area_h = h - TITLEBAR_HEIGHT;
+        let overlay = match &self.media {
+            Media::Closed => None,
+            Media::Viewing(v) => Some(v.view(self, w, area_h)),
+            Media::Trimming(t) => Some(t.view(w, area_h)),
+        };
+        if let Some(overlay) = overlay {
+            root = root.child(overlay.absolute(0., TITLEBAR_HEIGHT));
         }
         if let Some(menu) = self.context_menu(w, h) {
             root = root.child(menu)
@@ -494,7 +542,7 @@ impl ShellView {
             }
             return true;
         }
-        if self.player.is_some() || self.trimmer.is_some() {
+        if self.media.is_open() {
             return self.media_key(&e.key);
         }
         if self.tab == 2 && e.key == Key::Enter {
@@ -525,15 +573,6 @@ impl ShellView {
     }
 }
 
-pub(crate) fn media_overlay(w: f32, h: f32, card: El) -> El {
-    col()
-        .key("media-overlay")
-        .size(w, h)
-        .center()
-        .fill(rgba(OVERLAY))
-        .on_press(ShellView::close_media)
-        .child(card)
-}
 fn max_window_height() -> f32 {
     use windows::Win32::{
         Foundation::{POINT, RECT},

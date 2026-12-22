@@ -595,15 +595,11 @@ impl ShareSnapshot {
         self.uploads.is_uploading(path)
     }
 
-    /// Cached cover and share bookkeeping for a clip whose bytes changed or that is gone.
-    pub fn forget_clip(&self, path: &Path) {
-        remove_thumb_cache(path);
-        self.thumbs.forget(path);
-        self.shares.remove(path);
-    }
-
+    /// Drops the cached cover, metadata and scrub frames of a clip whose bytes changed or that is
+    /// gone.
     pub fn forget_thumb(&self, path: &Path) {
         remove_thumb_cache(path);
+        crate::scrub_cache::remove_scrub_cache(path);
         self.thumbs.forget(path);
     }
 
@@ -630,9 +626,20 @@ impl ShareSnapshot {
         Some(ShareResult { url: rec.url, video_url: rec.video_url, slug: rec.slug })
     }
 
+    /// Record of the online copy of `path` on the current share target, if there is one.
+    #[must_use]
+    pub fn online_copy(&self, path: &Path) -> Option<ShareRecord> {
+        self.configured.then(|| self.shares.get_for_base(path, &self.base_url)).flatten()
+    }
+
+    /// Uploads a clip and remembers its link, but only if the file on disk is still the one that was
+    /// uploaded: a clip trimmed, renamed or deleted meanwhile must not keep serving the old video.
+    ///
     /// # Errors
-    /// Fails when the upload is rejected or the Worker cannot be reached.
+    /// Fails when the upload is rejected, the Worker cannot be reached, or the clip changed.
     pub fn upload_and_record(&self, clip_path: &Path) -> Result<ShareResult, String> {
+        let fingerprint = |path: &Path| std::fs::metadata(path).ok().map(|m| (m.len(), modified_ms_of(&m)));
+        let before = fingerprint(clip_path).ok_or_else(|| "Clip file not found.".to_string())?;
         let thumb = read_clip_thumb(clip_path, &self.thumbs).ok();
         let width = thumb.as_ref().map(|(_, m)| m.width);
         let height = thumb.as_ref().map(|(_, m)| m.height);
@@ -646,20 +653,24 @@ impl ShareSnapshot {
             &ShareMeta { title: &title, width, height, thumb_png: thumb_png.as_deref() },
         )?;
 
-        // Only remember clips that still exist: a deleted or renamed file must not be re-linked.
-        if let Ok(meta) = std::fs::metadata(clip_path) {
-            self.shares.record(
-                clip_path,
-                ShareRecord {
-                    url: res.url.clone(),
-                    video_url: res.video_url.clone(),
-                    slug: res.slug.clone(),
-                    base_url: self.base_url.clone(),
-                    size_bytes: meta.len(),
-                    modified_ms: modified_ms_of(&meta),
-                },
-            );
+        if fingerprint(clip_path) != Some(before) {
+            let mut message = "The clip changed while it was uploading, so it was not shared. Try again.".to_string();
+            if let Err(e) = share::delete_r2_clip(&self.share_url, &self.share_key, &res.slug) {
+                message = format!("The clip changed while it was uploading. The old version is still online at {} ({e})", res.url);
+            }
+            return Err(message);
         }
+        self.shares.record(
+            clip_path,
+            ShareRecord {
+                url: res.url.clone(),
+                video_url: res.video_url.clone(),
+                slug: res.slug.clone(),
+                base_url: self.base_url.clone(),
+                size_bytes: before.0,
+                modified_ms: before.1,
+            },
+        );
         Ok(res)
     }
 

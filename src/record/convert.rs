@@ -20,6 +20,9 @@ const CONVERT_WAIT: Duration = Duration::from_millis(50);
 /// Poll interval on drivers without D3D11 fences (no busy spin, no per-poll driver flush).
 const FALLBACK_POLL: Duration = Duration::from_micros(300);
 
+/// Most encoder input textures kept, however far the encoder falls behind.
+const POOL_MAX: usize = 8;
+
 /// GPU completion signal: a D3D11 fence signalled after each `VideoProcessorBlt`, waited on with a
 /// Win32 event instead of polling a query (which flushed the driver command buffer every spin).
 struct Fence {
@@ -88,9 +91,12 @@ pub struct Converter {
     done: ID3D11Query,
     /// Fence + event waiter; `None` when the driver lacks `ID3D11Device5`/`ID3D11DeviceContext4`.
     fence: Option<Fence>,
+    vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext,
+    en: ID3D11VideoProcessorEnumerator,
     vp: ID3D11VideoProcessor,
     input: ID3D11VideoProcessorInputView,
+    /// Ring of encoder inputs, `next` being the oldest. Grows only while the encoder holds them all.
     pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     next: usize,
     /// Last converted `(frame_seq, texture)`: unchanged frames skip the video processor entirely.
@@ -101,6 +107,12 @@ pub struct Converter {
     black: Option<ID3D11Texture2D>,
 }
 
+/// Reusing the oldest texture is safe once the encoder is done with it; one spare covers an
+/// encoder that outputs a packet just before releasing its input.
+fn pool_must_grow(len: usize, in_flight: usize) -> bool {
+    len < POOL_MAX && len < in_flight + 2
+}
+
 impl Converter {
     pub fn new(
         device: &ID3D11Device,
@@ -109,7 +121,6 @@ impl Converter {
         w: u32,
         h: u32,
         fps: u32,
-        pool_size: usize,
     ) -> Result<Self> {
         unsafe {
             let vdev: ID3D11VideoDevice = device.cast()?;
@@ -141,42 +152,6 @@ impl Converter {
             };
             let mut input = None;
             vdev.CreateVideoProcessorInputView(src, &en, &ivd, Some(&mut input))?;
-
-            let ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-                },
-            };
-            let mut pool = Vec::with_capacity(pool_size);
-            for _ in 0..pool_size {
-                let mut td = D3D11_TEXTURE2D_DESC {
-                    Width: w,
-                    Height: h,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_NV12,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
-                    CPUAccessFlags: 0,
-                    MiscFlags: 0,
-                };
-                let mut t = None;
-                if device.CreateTexture2D(&td, None, Some(&mut t)).is_err() {
-                    td.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
-                    device.CreateTexture2D(&td, None, Some(&mut t))?;
-                }
-                let Some(t) = t else {
-                    bail!("video processor pool texture was not created");
-                };
-                let mut ov = None;
-                vdev.CreateVideoProcessorOutputView(&t, &en, &ovd, Some(&mut ov))?;
-                let Some(ov) = ov else {
-                    bail!("video processor output view was not created");
-                };
-                pool.push((t, ov));
-            }
 
             // Accurate colors: full-range RGB -> studio-range YUV BT.709.
             if let Ok(v1) = vctx.cast::<ID3D11VideoContext1>() {
@@ -218,8 +193,47 @@ impl Converter {
                 context: context.clone(),
                 done,
                 fence,
+                vdev,
                 vctx,
-                vp, input, pool, next: 0, last: None, w, h, black: None })
+                en,
+                vp, input, pool: Vec::new(), next: 0, last: None, w, h, black: None })
+        }
+    }
+
+    /// A new encoder input texture and the view the video processor renders to.
+    fn target(&self) -> Result<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)> {
+        let mut td = D3D11_TEXTURE2D_DESC {
+            Width: self.w,
+            Height: self.h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let (mut t, mut ov) = (None, None);
+        unsafe {
+            if self.device.CreateTexture2D(&td, None, Some(&mut t)).is_err() {
+                td.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+                self.device.CreateTexture2D(&td, None, Some(&mut t))?;
+            }
+            let Some(t) = t else {
+                bail!("video processor pool texture was not created");
+            };
+            self.vdev.CreateVideoProcessorOutputView(&t, &self.en, &ovd, Some(&mut ov))?;
+            let Some(ov) = ov else {
+                bail!("video processor output view was not created");
+            };
+            Ok((t, ov))
         }
     }
 
@@ -271,11 +285,16 @@ impl Converter {
     /// some encoders (notably AMD) otherwise read unwritten textures and output green frames.
     /// Frames already converted (`frame_seq` unchanged, e.g. the desktop was static) reuse the
     /// previous output and skip both the blit and the fence wait.
-    pub fn convert(&mut self, frame_seq: u64) -> Result<ID3D11Texture2D> {
+    /// `in_flight` is how many fed frames the encoder has not output yet: it may still read those.
+    pub fn convert(&mut self, frame_seq: u64, in_flight: usize) -> Result<ID3D11Texture2D> {
         if let Some((seq, tex)) = &self.last {
             if *seq == frame_seq {
                 return Ok(tex.clone());
             }
+        }
+        if pool_must_grow(self.pool.len(), in_flight) {
+            let target = self.target()?;
+            self.pool.insert(self.next, target);
         }
         let (tex, view) = &self.pool[self.next];
         self.next = (self.next + 1) % self.pool.len();
@@ -383,4 +402,19 @@ fn mean<const N: usize>(w: u32, h: u32, px: impl Fn(u32, u32, u32) -> u8) -> [u6
         }
     }
     sum.map(|s| s / (w as u64 * h as u64).max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_keeps_a_spare_beyond_the_frames_in_flight() {
+        assert!(pool_must_grow(0, 0));
+        assert!(pool_must_grow(1, 0));
+        assert!(!pool_must_grow(2, 0));
+        assert!(pool_must_grow(4, 3));
+        assert!(!pool_must_grow(5, 3));
+        assert!(!pool_must_grow(POOL_MAX, 100));
+    }
 }

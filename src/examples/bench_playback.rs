@@ -1,19 +1,10 @@
-//! Standalone benchmark for the clip playback pipeline: `ClipPlayerReader::open`,
-//! `read_video_frame`, `read_audio_chunk` and `seek`, plus the BGRA frame hand-off the GPUI
-//! player performs (`bgra_to_render_image`), process CPU time, working set and GPU engine use.
-//!
-//! Run with a real clip (the fast profile keeps the run honest but optimized):
+//! Standalone benchmark for the clip playback pipeline: `ClipPlayerReader::open_scaled`, NV12
+//! decoding, the NV12 -> RGBA conversion the player does for every frame, audio decoding and
+//! keyframe seeks, plus process CPU time, working set and GPU engine use.
 //!
 //! ```text
-//! cargo run --profile fast --example bench_playback -- ../clips/clip_2026-12-08_22-36-49.mp4
+//! cargo run --release --example bench_playback -- [clip.mp4] [--seeks N]
 //! ```
-//!
-//! Two render numbers are reported because the app's real hand-off and a true colour conversion
-//! differ by an order of magnitude:
-//!   * `render_wrap_*`  — `image::ImageBuffer::from_raw` + `RenderImage::new` (zero-copy wrap,
-//!     what `gpui/src/widgets.rs::bgra_to_render_image` costs: an `Arc` allocation).
-//!   * `render_swizzle_*` — a full BGRA -> RGBA channel swap into a fresh buffer, i.e. the upper
-//!     bound of what converting to RGBA would cost if a consumer needed it.
 //!
 //! GPU use is sampled from PDH `\GPU Engine(*)\Utilization Percentage`, filtered to this process,
 //! so `hardware_decode` reports whether Media Foundation actually handed the clip to a GPU video
@@ -37,7 +28,7 @@ use windows::Win32::System::Performance::{
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
-use clip::trim::ClipPlayerReader;
+use clip::trim::{nv12_to_rgba_into, ClipPlayerReader, PLAYER_MAX_WIDTH};
 
 /// How often the GPU sampler collects a PDH sample.
 const GPU_SAMPLE_MS: u64 = 100;
@@ -67,7 +58,7 @@ fn run() -> Result<(), String> {
     let gpu = GpuSampler::start();
 
     let t = Instant::now();
-    let mut reader = ClipPlayerReader::open(&path).map_err(|e| format!("open failed: {e}"))?;
+    let mut reader = ClipPlayerReader::open_scaled(&path, PLAYER_MAX_WIDTH).map_err(|e| format!("open failed: {e}"))?;
     let open_ms = millis(t.elapsed());
     let duration_ms = reader.duration_ms();
     let has_audio = reader.has_audio();
@@ -75,10 +66,10 @@ fn run() -> Result<(), String> {
     println!("open_ms: {open_ms:.3}");
     println!("has_audio: {has_audio}");
 
-    // --- video decode + render hand-off ---------------------------------------------------
+    // --- video decode + RGBA conversion ---------------------------------------------------
     let mut decode = Stats::default();
-    let mut swizzle = Stats::default();
-    let mut wrap = Stats::default();
+    let mut convert = Stats::default();
+    let mut rgba = Vec::new();
     let mut frames = 0usize;
     let mut first_ms = 0.0f64;
     let mut dims = (0u32, 0u32);
@@ -86,25 +77,22 @@ fn run() -> Result<(), String> {
     let loop_start = Instant::now();
     loop {
         let t = Instant::now();
-        let frame = reader.read_video_frame().map_err(|e| format!("decode failed: {e}"))?;
+        let frame = reader.read_video_frame_nv12().map_err(|e| format!("decode failed: {e}"))?;
         let read_ms = millis(t.elapsed());
-        let Some(frame) = frame else { break };
+        let Some((frame, _)) = frame else { break };
         if frames == 0 {
             first_ms = read_ms;
         }
         decode.push(read_ms);
         frames += 1;
         dims = (frame.width, frame.height);
-        frame_bytes = frame.bgra.len();
+        frame_bytes = frame.data.len();
 
         let t = Instant::now();
-        let rgba = bgra_to_rgba(&frame.bgra);
-        swizzle.push(millis(t.elapsed()));
-
-        let t = Instant::now();
-        let image = wrap_image(frame.width, frame.height, rgba);
-        wrap.push(millis(t.elapsed()));
-        black_box(&image);
+        nv12_to_rgba_into(&frame, &mut rgba);
+        convert.push(millis(t.elapsed()));
+        black_box(&rgba);
+        reader.recycle_nv12(frame.data);
     }
     let loop_ms = millis(loop_start.elapsed());
     let decode_wall_ms = decode.total();
@@ -127,24 +115,13 @@ fn run() -> Result<(), String> {
 
     // --- seeks -----------------------------------------------------------------------------
     let mut seek = Stats::default();
-    let mut seek_frame = Stats::default();
-    let mut seek_preview = Stats::default();
     for k in 0..seeks {
         let at = if seeks <= 1 { 0 } else { duration_ms * k as u64 / seeks as u64 };
 
         let t = Instant::now();
-        reader.seek(at).map_err(|e| format!("seek({at}) failed: {e}"))?;
+        let frame = reader.seek_keyframe_nv12(at).map_err(|e| format!("seek({at}) failed: {e}"))?;
         seek.push(millis(t.elapsed()));
-
-        let t = Instant::now();
-        let frame = reader.read_video_frame().map_err(|e| format!("post-seek decode failed: {e}"))?;
-        seek_frame.push(millis(t.elapsed()));
         black_box(&frame);
-
-        let t = Instant::now();
-        let preview = reader.seek_preview(at).map_err(|e| format!("seek_preview({at}) failed: {e}"))?;
-        seek_preview.push(millis(t.elapsed()));
-        black_box(&preview);
     }
 
     let pipeline_wall_ms = millis(wall0.elapsed());
@@ -169,19 +146,11 @@ fn run() -> Result<(), String> {
     println!("video_decode_fps: {:.1}", rate(frames, decode_wall_ms));
     println!("video_decode_realtime_x: {:.2}", realtime_x(duration_ms, decode_wall_ms));
 
-    println!("render_wrap_avg_ms: {:.4}", wrap.avg());
-    println!("render_wrap_p95_ms: {:.4}", wrap.pct(0.95));
-    println!("render_swizzle_avg_ms: {:.3}", swizzle.avg());
-    println!("render_swizzle_p95_ms: {:.3}", swizzle.pct(0.95));
-    println!("render_swizzle_fps: {:.1}", rate(frames, swizzle.total()));
-    println!(
-        "video_pipeline_wall_ms: {:.2}",
-        (loop_ms - swizzle.total()).max(0.0)
-    );
-    println!(
-        "video_pipeline_fps: {:.1}",
-        rate(frames, (loop_ms - swizzle.total()).max(0.0))
-    );
+    println!("convert_avg_ms: {:.3}", convert.avg());
+    println!("convert_p95_ms: {:.3}", convert.pct(0.95));
+    println!("convert_fps: {:.1}", rate(frames, convert.total()));
+    println!("video_pipeline_wall_ms: {loop_ms:.2}");
+    println!("video_pipeline_fps: {:.1}", rate(frames, loop_ms));
 
     println!("audio_chunks: {chunks}");
     println!("audio_frames: {audio_frames} ({:.2} s)", audio_frames as f64 / 48_000.0);
@@ -194,10 +163,6 @@ fn run() -> Result<(), String> {
     println!("seek_avg_ms: {:.3}", seek.avg());
     println!("seek_p95_ms: {:.3}", seek.pct(0.95));
     println!("seek_max_ms: {:.3}", seek.max());
-    println!("seek_first_frame_avg_ms: {:.3}", seek_frame.avg());
-    println!("seek_first_frame_p95_ms: {:.3}", seek_frame.pct(0.95));
-    println!("seek_preview_avg_ms: {:.3}", seek_preview.avg());
-    println!("seek_preview_p95_ms: {:.3}", seek_preview.pct(0.95));
 
     println!("pipeline_wall_ms: {pipeline_wall_ms:.2}");
     match (cpu0, cpu1) {
@@ -359,25 +324,6 @@ fn pct_of(part: f64, whole: f64) -> f64 {
         return 0.0;
     }
     part / whole * 100.0
-}
-
-// --- render hand-off -------------------------------------------------------------------
-
-/// What `bgra_to_render_image` costs: the pixels are wrapped, not converted, so the only work is
-/// moving the buffer into an `Arc` (GPUI's Windows renderer already expects BGRA).
-fn wrap_image(width: u32, height: u32, rgba: Vec<u8>) -> Option<Arc<Vec<u8>>> {
-    (width > 0 && height > 0 && rgba.len() >= width as usize * height as usize * 4)
-        .then(|| Arc::new(rgba))
-}
-
-/// A true BGRA -> RGBA channel swap into a fresh buffer, as an upper bound for a colour conversion.
-/// Each pixel is one 4-byte load and one 4-byte store so the loop vectorizes into a byte shuffle.
-fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
-    let mut rgba = vec![0u8; bgra.len()];
-    for (dst, src) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(bgra.as_chunks::<4>().0) {
-        *dst = [src[2], src[1], src[0], 0xFF];
-    }
-    rgba
 }
 
 // --- process CPU / memory --------------------------------------------------------------

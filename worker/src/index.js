@@ -42,8 +42,8 @@ const PAGE_CACHE_MAX_AGE = 300;
 const NEVER_MEDIA_CACHE = `public, max-age=${MEDIA_CACHE_MAX_AGE}`;
 const NEVER_PAGE_CACHE = `public, max-age=${PAGE_CACHE_MAX_AGE}`;
 
-// Guarded so unit tests can run this module in runtimes without the Workers cache API.
-const edgeCache = typeof caches !== "undefined" ? caches.default : null;
+// Attempts for a conditional write of the invite list before giving up.
+const INVITE_WRITE_TRIES = 5;
 
 class UploadError extends Error {
   constructor(status, message) {
@@ -52,93 +52,77 @@ class UploadError extends Error {
   }
 }
 
+// The settings or invite object exists but could not be read. Callers must not fall back to
+// defaults: a guessed TTL deletes clips, and a guessed invite list erases every friend on write.
+class StateError extends Error {}
+
 export default {
-  async fetch(request, env, ctx) {
-    const url = new URL(request.url);
-    const path = url.pathname;
-
-    if (path.startsWith("/upload/")) {
-      if (request.method !== "PUT") {
-        return json({ error: "Method not allowed" }, 405, { Allow: "PUT" });
-      }
-      return handleUpload(request, env, url, path.slice("/upload/".length));
-    }
-
-    if (path === "/admin" || path.startsWith("/admin/")) {
-      return handleAdmin(request, env, ctx, url);
-    }
-
-    if (request.method !== "GET" && request.method !== "HEAD") {
-      return new Response("Method not allowed", {
-        status: 405,
-        headers: withSecurityHeaders(new Headers({ Allow: "GET, HEAD" })),
+  async fetch(request, env) {
+    try {
+      return await route(request, env);
+    } catch (err) {
+      if (!(err instanceof StateError)) throw err;
+      return json({ error: "Storage is temporarily unavailable, try again" }, 503, {
+        "Retry-After": "5",
+        "Cache-Control": "no-store",
       });
     }
-
-    const name = path.slice(1);
-    if (!name || name.includes("/")) {
-      return notFound();
-    }
-
-    if (name.endsWith(".mp4")) {
-      const slug = name.slice(0, -4);
-      if (!SLUG_RE.test(slug)) {
-        return notFound();
-      }
-      return serveCached(request, ctx, () => handleVideo(request, env, `${slug}.mp4`));
-    }
-
-    if (name.endsWith(".png")) {
-      const slug = name.slice(0, -4);
-      if (!SLUG_RE.test(slug)) {
-        return notFound();
-      }
-      return serveCached(request, ctx, () => handleThumb(request, env, `${slug}.png`));
-    }
-
-    if (!SLUG_RE.test(name)) {
-      return notFound();
-    }
-    return serveCached(request, ctx, () => handlePage(request, env, url, name));
   },
 
-  // Hourly Cron trigger: deletes objects whose age exceeds the current TTL setting.
-  async scheduled(event, env, ctx) {
+  // Hourly Cron trigger: deletes objects whose age exceeds the current TTL setting. An unreadable
+  // policy fails the run without deleting anything; the next hour retries.
+  async scheduled(event, env) {
     await deleteExpiredObjects(env);
   },
 };
 
-// Serves a clip response through the edge cache. Only plain GETs without a Range header are
-// cacheable; misses are (re)stored in the background, but only when the response is actually
-// cacheable. Expiring responses (a short max-age from a shortened TTL) must never be pinned at the
-// edge, otherwise they would outlive the TTL they were capped for.
-async function serveCached(request, ctx, render) {
-  if (request.method !== "GET" || !edgeCache) {
-    return render();
-  }
-  if (request.headers.get("Range")) {
-    return render();
+async function route(request, env) {
+  const url = new URL(request.url);
+  const path = url.pathname;
+
+  if (path.startsWith("/upload/")) {
+    if (request.method !== "PUT") {
+      return json({ error: "Method not allowed" }, 405, { Allow: "PUT" });
+    }
+    return handleUpload(request, env, url, path.slice("/upload/".length));
   }
 
-  const cached = await edgeCache.match(request);
-  if (cached) {
-    return cached;
+  if (path === "/admin" || path.startsWith("/admin/")) {
+    return handleAdmin(request, env, url);
   }
 
-  const response = await render();
-  if (response.status === 200 && isCacheableResponse(response)) {
-    ctx?.waitUntil(edgeCache.put(request, response.clone()));
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method not allowed", {
+      status: 405,
+      headers: withSecurityHeaders(new Headers({ Allow: "GET, HEAD" })),
+    });
   }
-  return response;
-}
 
-// A response is only stored at the edge when its Cache-Control opts into a positive lifetime.
-function isCacheableResponse(response) {
-  const cacheControl = response.headers.get("Cache-Control") || "";
-  if (!cacheControl) return false;
-  if (/\b(no-store|no-cache|private)\b/i.test(cacheControl)) return false;
-  const maxAge = /\bmax-age=(\d+)\b/i.exec(cacheControl);
-  return maxAge ? Number(maxAge[1]) > 0 : false;
+  const name = path.slice(1);
+  if (!name || name.includes("/")) {
+    return notFound();
+  }
+
+  if (name.endsWith(".mp4")) {
+    const slug = name.slice(0, -4);
+    if (!SLUG_RE.test(slug)) {
+      return notFound();
+    }
+    return handleVideo(request, env, `${slug}.mp4`);
+  }
+
+  if (name.endsWith(".png")) {
+    const slug = name.slice(0, -4);
+    if (!SLUG_RE.test(slug)) {
+      return notFound();
+    }
+    return handleThumb(request, env, `${slug}.png`);
+  }
+
+  if (!SLUG_RE.test(name)) {
+    return notFound();
+  }
+  return handlePage(request, env, url, name);
 }
 
 async function handleUpload(request, env, url, rawName) {
@@ -766,69 +750,67 @@ function normalizeTtlSeconds(value) {
   return null;
 }
 
-// Reads the worker settings object; a missing, unreadable, or corrupt object means "defaults".
+// Parsed JSON of a `_meta/` object plus its etag, or `null` when it was never written.
+async function readState(env, key) {
+  let obj;
+  try {
+    obj = await env.CLIPS_BUCKET.get(key);
+    if (!obj) return null;
+    return { value: JSON.parse(await obj.text()), etag: obj.etag };
+  } catch (err) {
+    throw new StateError(`Could not read ${key}`, { cause: err });
+  }
+}
+
+// Reads the worker settings. Only a missing object means "defaults".
 async function readSettings(env) {
-  const fallback = { ttlSeconds: DEFAULT_TTL_SECONDS };
-  let obj = null;
-  try {
-    obj = await env.CLIPS_BUCKET.get(SETTINGS_KEY);
-  } catch {
-    return fallback;
-  }
-  if (!obj) return fallback;
-  try {
-    const parsed = JSON.parse(await obj.text());
-    const ttlSeconds = normalizeTtlSeconds(parsed?.ttlSeconds);
-    if (ttlSeconds === null) return fallback;
-    return { ...parsed, ttlSeconds };
-  } catch {
-    return fallback;
-  }
+  const state = await readState(env, SETTINGS_KEY);
+  if (!state) return { ttlSeconds: DEFAULT_TTL_SECONDS };
+  const ttlSeconds = normalizeTtlSeconds(state.value?.ttlSeconds);
+  if (ttlSeconds === null) throw new StateError("Stored TTL is invalid");
+  return { ...state.value, ttlSeconds };
 }
 
 // --- Friend invites -----------------------------------------------------------------------
 
-// Reads the invite list; a missing, unreadable, or corrupt object means "no friends". Every entry
-// is re-normalized because the object is plain JSON written by an earlier worker version.
+// Reads the invite list. Only a missing object means "no friends". Every entry is re-normalized
+// because the object is plain JSON written by an earlier worker version.
 async function readInvites(env) {
-  const fallback = { friends: [] };
-  let obj = null;
-  try {
-    obj = await env.CLIPS_BUCKET.get(INVITES_KEY);
-  } catch {
-    return fallback;
+  const state = await readState(env, INVITES_KEY);
+  if (!state) return { friends: [], etag: null };
+  if (!Array.isArray(state.value?.friends)) throw new StateError("Stored invite list is invalid");
+  const friends = [];
+  for (const entry of state.value.friends) {
+    if (!entry || typeof entry !== "object") continue;
+    if (typeof entry.id !== "string" || !entry.id) continue;
+    if (typeof entry.tokenHash !== "string" || !entry.tokenHash) continue;
+    const ttlSeconds = normalizeTtlSeconds(entry.ttlSeconds);
+    friends.push({
+      id: entry.id,
+      label: typeof entry.label === "string" && entry.label ? entry.label : DEFAULT_FRIEND_LABEL,
+      tokenHash: entry.tokenHash,
+      ttlSeconds: ttlSeconds === null ? DEFAULT_TTL_SECONDS : ttlSeconds,
+      quotaBytes: normalizeQuotaBytes(entry.quotaBytes),
+      createdAt: Number.isFinite(Number(entry.createdAt)) ? Number(entry.createdAt) : 0,
+    });
   }
-  if (!obj) return fallback;
-  try {
-    const parsed = JSON.parse(await obj.text());
-    const raw = Array.isArray(parsed?.friends) ? parsed.friends : [];
-    const friends = [];
-    for (const entry of raw) {
-      if (!entry || typeof entry !== "object") continue;
-      if (typeof entry.id !== "string" || !entry.id) continue;
-      if (typeof entry.tokenHash !== "string" || !entry.tokenHash) continue;
-      const ttlSeconds = normalizeTtlSeconds(entry.ttlSeconds);
-      friends.push({
-        id: entry.id,
-        label: typeof entry.label === "string" && entry.label ? entry.label : DEFAULT_FRIEND_LABEL,
-        tokenHash: entry.tokenHash,
-        ttlSeconds: ttlSeconds === null ? DEFAULT_TTL_SECONDS : ttlSeconds,
-        quotaBytes: normalizeQuotaBytes(entry.quotaBytes),
-        createdAt: Number.isFinite(Number(entry.createdAt)) ? Number(entry.createdAt) : 0,
-      });
-    }
-    return { friends };
-  } catch {
-    return fallback;
-  }
+  return { friends, etag: state.etag };
 }
 
-async function writeInvites(env, invites) {
-  await env.CLIPS_BUCKET.put(
-    INVITES_KEY,
-    JSON.stringify({ friends: invites.friends || [] }),
-    { httpMetadata: { contentType: "application/json" } },
-  );
+// Applies `mutate(friends)` to the stored list. The write only succeeds against the version that
+// was read, so two concurrent changes can never undo each other (or resurrect a revoked friend).
+// `mutate` returns `false` to leave the list alone, and may run again after a lost race.
+async function updateInvites(env, mutate) {
+  for (let attempt = 0; attempt < INVITE_WRITE_TRIES; attempt++) {
+    const { friends, etag } = await readInvites(env);
+    if (mutate(friends) === false) return false;
+    const stored = await env.CLIPS_BUCKET.put(INVITES_KEY, JSON.stringify({ friends }), {
+      httpMetadata: { contentType: "application/json" },
+      onlyIf: etag ? { etagMatches: etag } : { etagDoesNotMatch: "*" },
+    });
+    if (stored) return true;
+  }
+  throw new StateError("Invite list kept changing");
 }
 
 // Effective TTL for an object's owner. A revoked friend id falls back to the owner policy so its
@@ -901,7 +883,7 @@ async function deleteKeys(env, keys) {
 
 // --- Admin --------------------------------------------------------------------------------
 
-async function handleAdmin(request, env, ctx, url) {
+async function handleAdmin(request, env, url) {
   const { auth, response: authFailure } = await resolveAuth(request, env);
   if (authFailure) {
     return authFailure;
@@ -921,19 +903,22 @@ async function handleAdmin(request, env, ctx, url) {
     return adminUpdateSettings(request, env, auth);
   }
   if (path === "/admin/clips") {
-    if (request.method !== "DELETE") {
-      return methodNotAllowed("DELETE");
+    if (request.method === "GET") {
+      return adminListClips(env, auth);
     }
-    return adminDeleteClips(env, ctx, url, auth);
+    if (request.method !== "DELETE") {
+      return methodNotAllowed("GET, DELETE");
+    }
+    return adminDeleteClips(env, url, auth);
   }
   if (path.startsWith("/admin/thumbnails/") && request.method === "DELETE") {
-    return adminDeleteClip(env, ctx, url, auth, path.slice("/admin/thumbnails/".length), true);
+    return adminDeleteClip(env, auth, path.slice("/admin/thumbnails/".length), true);
   }
   if (path.startsWith("/admin/clips/")) {
     if (request.method !== "DELETE") {
       return methodNotAllowed("DELETE");
     }
-    return adminDeleteClip(env, ctx, url, auth, path.slice("/admin/clips/".length));
+    return adminDeleteClip(env, auth, path.slice("/admin/clips/".length));
   }
   if (path === "/admin/invites") {
     if (request.method !== "POST") {
@@ -945,7 +930,7 @@ async function handleAdmin(request, env, ctx, url) {
     if (request.method !== "DELETE") {
       return methodNotAllowed("DELETE");
     }
-    return adminRevokeInvite(env, ctx, url, auth, path.slice("/admin/invites/".length));
+    return adminRevokeInvite(env, url, auth, path.slice("/admin/invites/".length));
   }
   return json({ error: "Not found" }, 404);
 }
@@ -1051,14 +1036,12 @@ async function adminUpdateSettings(request, env, auth) {
   }
 
   if (auth.role === "friend") {
-    const invites = await readInvites(env);
-    const friend = invites.friends.find((entry) => entry.id === auth.ownerId);
-    if (!friend) {
-      return json({ error: "Unauthorized" }, 401);
-    }
-    friend.ttlSeconds = ttlSeconds;
-    await writeInvites(env, invites);
-    return json({ ok: true, ttlSeconds });
+    const saved = await updateInvites(env, (friends) => {
+      const friend = friends.find((entry) => entry.id === auth.ownerId);
+      if (!friend) return false;
+      friend.ttlSeconds = ttlSeconds;
+    });
+    return saved ? json({ ok: true, ttlSeconds }) : json({ error: "Unauthorized" }, 401);
   }
 
   await env.CLIPS_BUCKET.put(
@@ -1069,8 +1052,23 @@ async function adminUpdateSettings(request, env, auth) {
   return json({ ok: true, ttlSeconds });
 }
 
+// Slugs of the caller's clips that still play, so the app can spot dead links in one request.
+async function adminListClips(env, auth) {
+  const [settings, invites, objects] = await Promise.all([
+    readSettings(env),
+    readInvites(env),
+    listAllObjects(env),
+  ]);
+  const ttlSeconds = ttlForOwner(auth.ownerId, settings, invites);
+  const slugs = objects
+    .filter((obj) => !isMetaKey(obj.key) && obj.key.endsWith(".mp4"))
+    .filter((obj) => objectOwner(obj) === auth.ownerId && remainingTtlSeconds(obj, ttlSeconds) > 0)
+    .map((obj) => obj.key.slice(0, -4));
+  return json({ ok: true, slugs });
+}
+
 // `scope=mine` (default) touches only the caller's objects; `scope=all` is owner-only.
-async function adminDeleteClips(env, ctx, url, auth) {
+async function adminDeleteClips(env, url, auth) {
   const scope = url.searchParams.get("scope") || "mine";
   if (scope !== "mine" && scope !== "all") {
     return json({ error: 'scope must be "mine" or "all"' }, 400);
@@ -1086,14 +1084,13 @@ async function adminDeleteClips(env, ctx, url, auth) {
 
   const deletedClips = keys.filter((key) => key.endsWith(".mp4")).length;
   const deletedObjects = await deleteKeys(env, keys);
-  await purgeEdgeCache(ctx, url, keys);
 
   return json({ ok: true, scope, deletedObjects, deletedClips });
 }
 
 // Deletes one clip's video and thumbnail. Friends may only remove objects they own; the owner may
 // remove any clip.
-async function adminDeleteClip(env, ctx, url, auth, rawSlug, thumbnailOnly = false) {
+async function adminDeleteClip(env, auth, rawSlug, thumbnailOnly = false) {
   let slug;
   try {
     slug = decodeURIComponent(rawSlug);
@@ -1104,14 +1101,14 @@ async function adminDeleteClip(env, ctx, url, auth, rawSlug, thumbnailOnly = fal
     return json({ error: "Slug must match [A-Za-z0-9_-]{1,80}" }, 400);
   }
 
-  const keys = (await listAllObjects(env))
-    .filter((obj) => (!thumbnailOnly && obj.key === `${slug}.mp4`) || obj.key === `${slug}.png`)
+  const candidates = thumbnailOnly ? [`${slug}.png`] : [`${slug}.mp4`, `${slug}.png`];
+  const keys = (await Promise.all(candidates.map((key) => env.CLIPS_BUCKET.head(key))))
+    .filter((obj) => obj && !isMetaKey(obj.key))
     .filter((obj) => auth.role === "owner" || objectOwner(obj) === auth.ownerId)
     .map((obj) => obj.key);
 
   const deletedClips = keys.filter((key) => key.endsWith(".mp4")).length;
   const deletedObjects = await deleteKeys(env, keys);
-  await purgeEdgeCache(ctx, url, keys);
 
   return json({ ok: true, slug, deletedObjects, deletedClips });
 }
@@ -1163,7 +1160,6 @@ async function adminCreateInvite(request, env, auth) {
     }
   }
 
-  const invites = await readInvites(env);
   const token = base64UrlEncode(crypto.getRandomValues(new Uint8Array(TOKEN_BYTES)));
   const entry = {
     id: `f_${randomHex(4)}`,
@@ -1173,8 +1169,9 @@ async function adminCreateInvite(request, env, auth) {
     quotaBytes,
     createdAt: Date.now(),
   };
-  invites.friends.push(entry);
-  await writeInvites(env, invites);
+  await updateInvites(env, (friends) => {
+    friends.push(entry);
+  });
 
   // The plaintext token is returned exactly once; only its hash is persisted.
   return json({
@@ -1188,17 +1185,18 @@ async function adminCreateInvite(request, env, auth) {
   });
 }
 
-async function adminRevokeInvite(env, ctx, url, auth, id) {
+async function adminRevokeInvite(env, url, auth, id) {
   const forbidden = ownerOnly(auth);
   if (forbidden) return forbidden;
 
-  const invites = await readInvites(env);
-  const index = invites.friends.findIndex((friend) => friend.id === id);
-  if (index === -1) {
+  const revoked = await updateInvites(env, (friends) => {
+    const index = friends.findIndex((friend) => friend.id === id);
+    if (index === -1) return false;
+    friends.splice(index, 1);
+  });
+  if (!revoked) {
     return json({ error: "Invite not found" }, 404);
   }
-  invites.friends.splice(index, 1);
-  await writeInvites(env, invites);
 
   let deletedObjects = 0;
   let deletedClips = 0;
@@ -1208,7 +1206,6 @@ async function adminRevokeInvite(env, ctx, url, auth, id) {
       .map((obj) => obj.key);
     deletedClips = keys.filter((key) => key.endsWith(".mp4")).length;
     deletedObjects = await deleteKeys(env, keys);
-    await purgeEdgeCache(ctx, url, keys);
   }
 
   return json({ ok: true, id, deletedObjects, deletedClips });
@@ -1240,26 +1237,6 @@ function base64UrlEncode(bytes) {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-// Best-effort edge purge: a stale cache entry would otherwise outlive the deleted objects.
-async function purgeEdgeCache(ctx, url, keys) {
-  if (!edgeCache || keys.length === 0) return;
-  const slugs = new Set(
-    keys.map((key) => (key.endsWith(".mp4") || key.endsWith(".png") ? key.slice(0, -4) : key)),
-  );
-  const purges = [];
-  for (const slug of slugs) {
-    for (const path of [`/${slug}`, `/${slug}.mp4`, `/${slug}.png`]) {
-      purges.push(edgeCache.delete(`${url.origin}${path}`).catch(() => false));
-    }
-  }
-  const all = Promise.all(purges).catch(() => {});
-  if (ctx?.waitUntil) {
-    ctx.waitUntil(all);
-  } else {
-    await all;
-  }
 }
 
 // --- Cron ---------------------------------------------------------------------------------
@@ -1381,8 +1358,8 @@ function escapeHtml(s) {
     .replace(/'/g, "&#39;");
 }
 
-// A bare Components V2 Media Gallery is the root component: no Container (17) wrapper and no Text
-// Display (10) title, so Discord renders the video alone with no embed box or blue slug title.
+// A Components V2 Container (17) holding one Media Gallery (12) and no Text Display (10) title, so
+// Discord renders the video without a blue slug title.
 function serializeComponentEmbed(videoUrl) {
   const payload = {
     component: {

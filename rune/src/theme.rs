@@ -28,8 +28,6 @@ pub const TRACK_DIM: u32 = 0x09090BD0;
 
 /// Modal scrim: 62% black, matching `--ui-overlay`.
 pub const OVERLAY: u32 = 0x0000009E;
-/// Subtle drop shadow under an elevated clip-view card floating over the gallery.
-pub const OVERLAY_SHADOW: u32 = 0x00000099;
 /// Border of an elevated clip-view card above the dimmed gallery.
 pub const OVERLAY_BORDER: u32 = 0xFFFFFF2E;
 

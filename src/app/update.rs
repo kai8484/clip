@@ -630,20 +630,6 @@ fn downloadable(
 
 // ---- download and self-replacement ----------------------------------------------------------
 
-/// Downloads, verifies and installs `info` over `current_exe`, returning the new version.
-///
-/// The running `clip.exe` is only touched after the download exceeds the size, PE header and
-/// SHA-256 checks; any failure leaves the installed binary exactly as it was.
-pub fn download_and_apply_update(
-    current_exe: &Path,
-    info: &UpdateInfo,
-    allow_localhost: bool,
-) -> Result<String, String> {
-    let bytes = download_verified(info, allow_localhost)?;
-    install_verified(current_exe, &bytes)?;
-    Ok(info.version.clone())
-}
-
 pub(super) fn download_verified(info: &UpdateInfo, allow_localhost: bool) -> Result<Vec<u8>, String> {
     if !is_allowed_download_url(&info.url, allow_localhost) {
         return Err("The update download URL is not on GitHub.".into());

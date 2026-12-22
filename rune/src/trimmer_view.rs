@@ -1,92 +1,17 @@
 use crate::{
+    media::{bar, bar_width, content_width, media_card, BUTTON_H, TIMELINE_H},
     modals::ConfirmAction,
-    player_view::{rgba, wash, PlayerView},
+    player_view::{wash, PlayerView},
     shell::{label, ShellView},
     theme::*,
     widgets::{self, Button::*, ButtonSize::Regular},
 };
-use clip::trim::{
-    decode_filmstrip, DecodedFrame, FilmstripFrame, TimelineMeta, FILMSTRIP_CELLS,
-    FILMSTRIP_WIDTH,
-};
+use clip::trim::{decode_filmstrip_rgba_parallel, TimelineMeta, FILMSTRIP_CELLS, FILMSTRIP_WIDTH};
 use rune::{col, el, row, Color as C, El, Key, Phase, Pixels};
 use std::{
-    cell::Cell,
     path::PathBuf,
-    sync::atomic::Ordering,
-    time::{Duration, Instant},
+    sync::{atomic::{AtomicBool, Ordering}, Arc},
 };
-use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-    UI::{
-        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-        WindowsAndMessaging::{
-            KillTimer, SetTimer, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-            WM_NCDESTROY, WM_TIMER,
-        },
-    },
-};
-
-// Rune invalidates the view even when an on_drag callback returns early.
-// Coalesce active timeline moves to at most 60 Hz with a trailing timer flush.
-const DRAG_TIMER_ID: usize = 0x5452;
-thread_local! {
-    static LAST_MOVE: Cell<Option<Instant>> = const { Cell::new(None) };
-    static PENDING_MOVE: Cell<Option<(WPARAM, LPARAM)>> = const { Cell::new(None) };
-    static TIMER_ARMED: Cell<bool> = const { Cell::new(false) };
-}
-
-pub(crate) fn install_drag_filter(hwnd: HWND) {
-    unsafe { let _ = SetWindowSubclass(hwnd, Some(filter_move), 1, 0); }
-}
-
-unsafe extern "system" fn filter_move(
-    hwnd: HWND, msg: u32, key: WPARAM, pos: LPARAM, id: usize, _: usize,
-) -> LRESULT {
-    match msg {
-        WM_MOUSEMOVE if key.0 & 1 != 0 => {
-            if LAST_MOVE.get().is_some_and(|last| last.elapsed() < Duration::from_millis(16)) {
-                PENDING_MOVE.set(Some((key, pos)));
-                if !TIMER_ARMED.get() {
-                    let _ = SetTimer(hwnd, DRAG_TIMER_ID, 16, None);
-                    TIMER_ARMED.set(true);
-                }
-                return LRESULT(0);
-            }
-            if TIMER_ARMED.replace(false) {
-                let _ = KillTimer(hwnd, DRAG_TIMER_ID);
-            }
-            PENDING_MOVE.set(None);
-            LAST_MOVE.set(Some(Instant::now()));
-        }
-        WM_TIMER if key.0 == DRAG_TIMER_ID => {
-            let _ = KillTimer(hwnd, DRAG_TIMER_ID);
-            TIMER_ARMED.set(false);
-            if let Some((mk, mp)) = PENDING_MOVE.take() {
-                LAST_MOVE.set(Some(Instant::now()));
-                return DefSubclassProc(hwnd, WM_MOUSEMOVE, mk, mp);
-            }
-            return LRESULT(0);
-        }
-        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED => {
-            if TIMER_ARMED.replace(false) {
-                let _ = KillTimer(hwnd, DRAG_TIMER_ID);
-            }
-            PENDING_MOVE.set(None);
-            LAST_MOVE.set(None);
-        }
-        WM_NCDESTROY => {
-            if TIMER_ARMED.replace(false) {
-                let _ = KillTimer(hwnd, DRAG_TIMER_ID);
-            }
-            PENDING_MOVE.set(None);
-            LAST_MOVE.set(None);
-            let _ = RemoveWindowSubclass(hwnd, Some(filter_move), id);
-        }
-        _ => {}
-    }
-    DefSubclassProc(hwnd, msg, key, pos)
-}
 
 const MIN_MS: u64 = 200;
 
@@ -95,21 +20,35 @@ pub struct TrimmerView {
     meta: Option<TimelineMeta>,
     start: u64,
     end: u64,
-    /// Fixed timeline slots; each fills in as the player worker decodes its filmstrip cell.
+    filmstrip_thread: Option<std::thread::JoinHandle<()>>,
+    filmstrip_stop: Arc<AtomicBool>,
     film: Vec<Option<Pixels>>,
     progress: Option<(bool, f32)>,
 }
 impl Drop for TrimmerView {
     fn drop(&mut self) {
+        self.filmstrip_stop.store(true, Ordering::Relaxed);
         self.player.stop.store(true, Ordering::Relaxed);
         self.player.wake();
     }
 }
 
-fn pixels(f: FilmstripFrame) -> Pixels {
-    let frame = DecodedFrame { width: f.width, height: f.height, pts_ms: 0, bgra: f.bgra };
-    Pixels::from_rgba(frame.width, frame.height, rgba(frame).bgra)
+fn filmstrip_pixels(frames: Vec<Option<clip::trim::FilmstripRgbaCell>>) -> Vec<Option<Pixels>> {
+    let mut shared: Vec<(Arc<[u8]>, Pixels)> = Vec::new();
+    frames.into_iter().map(|cell| {
+        let cell = cell?;
+        for (data, pixels) in &shared {
+            if Arc::ptr_eq(data, &cell.rgba) {
+                return Some(pixels.clone());
+            }
+        }
+        let pixels = Pixels::from_rgba(1, 1, vec![0; 4]);
+        shared.push((cell.rgba.clone(), pixels.clone()));
+        pixels.set_shared(cell.width, cell.height, cell.rgba);
+        Some(pixels)
+    }).collect()
 }
+
 fn stamp(t: u64) -> String {
     format!("{}:{:02}.{:03}", t / 60000, t / 1000 % 60, t % 1000)
 }
@@ -122,39 +61,72 @@ impl TrimmerView {
         self.meta = Some(meta);
         self.player.range(self.start, self.end);
     }
-    pub(crate) fn set_filmstrip_cell(&mut self, index: usize, cell: Pixels) {
-        if let Some(slot) = self.film.get_mut(index) {
-            *slot = Some(cell);
-        }
-    }
-    pub fn new(s: &ShellView, player: PlayerView) -> Self {
+    pub fn new(s: &mut ShellView, player: PlayerView) -> Self {
         let path = PathBuf::from(&player.clip.path);
         let mut view = Self {
             end: 0,
             player,
             start: 0,
             meta: None,
+            filmstrip_thread: None,
+            filmstrip_stop: Arc::default(),
             film: vec![None; FILMSTRIP_CELLS],
             progress: None,
         };
-        if s.handle.is_some() {
-            // The player worker publishes metadata and each filmstrip cell on the shared reader.
+        if let Some(meta) = view.player.meta.clone() {
+            view.apply_meta(meta);
+        }
+        if let Some(cells) = s.cached_filmstrip(&view.player.clip) {
+            view.film = cells;
             return view;
         }
-        let result = decode_filmstrip(
-            &path,
-            FILMSTRIP_CELLS,
-            FILMSTRIP_WIDTH,
-            |meta| view.apply_meta(meta),
-            || false,
-        );
-        match result {
-            Ok(frames) => {
-                for (index, frame) in frames.into_iter().take(FILMSTRIP_CELLS).enumerate() {
-                    view.film[index] = Some(pixels(frame));
+        if let Some(pack) = view.player.scrub_pack() {
+            let cells = filmstrip_pixels(pack.decode_filmstrip_cells(FILMSTRIP_CELLS, FILMSTRIP_WIDTH));
+            view.film = cells.clone();
+            s.cache_filmstrip(ShellView::clip_cache_key(&view.player.clip), cells);
+            return view;
+        }
+        let known_duration = view.meta.as_ref().map(|m| m.duration_ms);
+        let film_stop = view.filmstrip_stop.clone();
+        let decode = move || {
+            let (meta, frames) = decode_filmstrip_rgba_parallel(
+                &path, FILMSTRIP_CELLS, FILMSTRIP_WIDTH, known_duration,
+                move || film_stop.load(Ordering::Relaxed),
+            )?;
+            let cells = filmstrip_pixels(frames);
+            Ok::<_, String>((meta, cells))
+        };
+        if let Some(handle) = s.handle.clone() {
+            let cache_key = ShellView::clip_cache_key(&view.player.clip);
+            let stop = view.filmstrip_stop.clone();
+            view.filmstrip_thread = Some(std::thread::spawn(move || match decode() {
+                Ok((meta, cells)) => handle.update(move |s, _| {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let Some(t) = s.media.trimmer_mut() else { return };
+                    if t.meta.is_none() {
+                        if let Some(meta) = meta {
+                            t.apply_meta(meta);
+                        }
+                    }
+                    t.film = cells.clone();
+                    if cells.iter().all(Option::is_some) {
+                        s.cache_filmstrip(cache_key, cells);
+                    }
+                }),
+                Err(e) => clip::log::log(&format!("filmstrip: {e}")),
+            }));
+        } else {
+            match decode() {
+                Ok((meta, cells)) => {
+                    if let Some(meta) = meta {
+                        view.apply_meta(meta);
+                    }
+                    view.film = cells;
                 }
+                Err(e) => eprintln!("Filmstrip unavailable: {e}"),
             }
-            Err(e) => eprintln!("Filmstrip unavailable: {e}"),
         }
         view
     }
@@ -162,8 +134,12 @@ impl TrimmerView {
         self.progress.is_some()
     }
     fn adjust(&mut self, which: i8, ms: u64) {
+        self.adjust_scrub(which, ms, false);
+    }
+    fn adjust_scrub(&mut self, which: i8, ms: u64, released: bool) {
         let Some(meta) = &self.meta else { return };
         let duration = meta.duration_ms;
+        let old_range = (self.start, self.end);
         self.player.pause();
         let target = if which == -1 {
             self.start = ms.min(self.end.saturating_sub(MIN_MS));
@@ -174,12 +150,19 @@ impl TrimmerView {
         } else {
             ms.min(duration)
         };
+        if released {
+            self.player.range(self.start, self.end);
+            self.player.end_scrub(target);
+            return;
+        }
         if self.player.dragging {
-            self.player.pin_range(self.start, self.end);
+            if old_range != (self.start, self.end) {
+                self.player.pin_range(self.start, self.end);
+            }
         } else {
             self.player.range(self.start, self.end);
         }
-        self.player.seek(target);
+        self.player.scrub_to(target);
     }
     pub fn key(&mut self, k: &Key) -> bool {
         let Some(m) = &self.meta else { return false };
@@ -200,21 +183,21 @@ impl TrimmerView {
         }
         true
     }
-    fn timeline(&self, w: f32) -> El {
-        // The track is inset from the card edges; drive every timeline position and the drag
-        // coordinate mapping from this exact track width so markers stay under the pointer.
-        let track_w = (w - 2. * INSET).max(1.);
+    fn timeline(&self, area_w: f32) -> El {
+        // The track spans the card like the video above it; drive every timeline position and the
+        // drag coordinate mapping from this exact width so markers stay under the pointer.
+        let track_w = content_width(area_w);
         let x = |ms: u64| track_w * ms as f32 / self.player.duration.max(1) as f32;
         let (a, b) = (
             x(self.start),
             if self.meta.is_none() { track_w } else { x(self.end) },
         );
-        let mut track = row().size(track_w, 46.).fill(C::srgb(CONTROL));
+        let mut track = row().size(track_w, TIMELINE_H).fill(C::srgb(CONTROL));
         let cell_w = track_w / self.film.len().max(1) as f32;
         for slot in &self.film {
             track = track.child(match slot {
-                Some(p) => el().size(cell_w, 46.).pixels(p),
-                None => el().size(cell_w, 46.),
+                Some(p) => el().size(cell_w, TIMELINE_H).pixels(p),
+                None => el().size(cell_w, TIMELINE_H),
             });
         }
         for (left, width, color) in [
@@ -224,20 +207,20 @@ impl TrimmerView {
             ((b - 4.).min(track_w - 8.).max(0.), 8., C::srgb(ACCENT)),
             (x(self.player.pos).min(track_w - 2.), 2., C::srgb(LIVE)),
         ] {
-            track = track.child(el().absolute(left, 0.).size(width.max(0.), 46.).fill(color))
+            track = track.child(el().absolute(left, 0.).size(width.max(0.), TIMELINE_H).fill(color))
         }
-        col().w_full().px(INSET).child(
+        col().w_full().child(
             track
                 .key("trim-track")
                 .cursor(rune::Cursor::Pointer)
                 .drag_threshold(0.)
                 .on_drag(move |s: &mut ShellView, d, _| {
-                    let Some(t) = &mut s.trimmer else { return };
+                    let Some(t) = s.media.trimmer_mut() else { return };
                     if t.busy() || t.meta.is_none() {
                         return;
                     }
                     if d.phase == Phase::Down {
-                        LAST_MOVE.set(Some(Instant::now()));
+                        t.player.begin_scrub(false);
                         let da = (d.x - a).abs();
                         let db = (d.x - b).abs();
                         d.data = if da.min(db) > 9. {
@@ -248,16 +231,15 @@ impl TrimmerView {
                             1.
                         };
                     }
-                    t.player.dragging = d.phase != Phase::Up;
                     let ms =
                         ((d.x / track_w).clamp(0., 1.) * t.player.duration as f32).round() as u64;
-                    t.adjust(d.data as i8, ms)
+                    t.adjust_scrub(d.data as i8, ms, d.phase == Phase::Up)
                 }),
         )
     }
-    pub fn view(&self, w: f32, h: f32) -> El {
+    pub fn view(&self, area_w: f32, area_h: f32) -> El {
         let v = &self.player;
-        let mut header = row().w_full().h(46.).px(INSET).gap(GAP).center_y();
+        let mut header = bar();
         if !self.busy() {
             header = header.child(PlayerView::back_button())
         }
@@ -279,7 +261,7 @@ impl TrimmerView {
             },
         );
         header = header.child(label(meta).color(C::srgb(MUTED)));
-        let mut footer = row().w_full().h(58.).px(INSET).gap(GAP).center_y();
+        let mut footer = bar();
         if let Some((replace, p)) = self.progress {
             let operation = if replace {
                 "Replacing original…"
@@ -289,9 +271,9 @@ impl TrimmerView {
             footer = footer
                 .child(label(format!("{operation} {:.0}%", p * 100.)))
                 .child(
-                    el().size((w - 240.).max(1.), 4.)
+                    el().size((bar_width(area_w) - 216.).max(1.), 4.)
                         .fill(C::srgb(CONTROL))
-                        .child(el().size((w - 240.).max(1.) * p, 4.).fill(C::srgb(LIVE))),
+                        .child(el().size((bar_width(area_w) - 216.).max(1.) * p, 4.).fill(C::srgb(LIVE))),
                 );
         } else {
             let disabled = self.meta.is_none() || self.end.saturating_sub(self.start) < MIN_MS;
@@ -305,7 +287,7 @@ impl TrimmerView {
                     Regular,
                     disabled,
                     |s: &mut ShellView| s.export_trim(false),
-                ))
+                ).h(BUTTON_H))
                 .child(widgets::sized_button(
                     "Save",
                     Primary,
@@ -314,20 +296,10 @@ impl TrimmerView {
                     |s: &mut ShellView| {
                         s.confirm(ConfirmAction::ReplaceOriginal(|s| s.export_trim(true)))
                     },
-                ));
+                ).h(BUTTON_H));
         }
-        col()
-            .key("trimmer-card")
-            .size(w, h)
-            .radius(RADIUS)
-            .fill(C::srgb(SURFACE))
-            .border(1., wash(OVERLAY_BORDER))
-            .shadow(8., 24., wash(OVERLAY_SHADOW))
-            .on_press(|_: &mut ShellView| {})
-            .child(header)
-            .child(v.video(&v.pixels).h(0.).min_h(0.))
-            .child(self.timeline(w))
-            .child(footer)
+        let video = v.video(&v.pixels);
+        media_card("trimmer-card", (area_w, area_h), header, video, self.timeline(area_w), footer)
     }
 }
 impl ShellView {
@@ -335,37 +307,43 @@ impl ShellView {
         let Some(handle) = self.handle.clone() else {
             return;
         };
-        let Some(t) = &mut self.trimmer else { return };
+        let Some(t) = self.media.trimmer_mut() else { return };
         if t.busy() || t.meta.is_none() || t.end - t.start < MIN_MS {
             return;
         }
         let (start, end) = (t.start, t.end);
         let c = t.player.clip.clone();
         let path = c.path.clone();
+        t.filmstrip_stop.store(true, Ordering::Relaxed);
         t.progress = Some((replace, 0.));
-        let threads = [t.player.shutdown()];
+        let threads = [t.player.shutdown(), t.filmstrip_thread.take()];
 
+        let scrub_builder = self.scrub_builder.clone();
         self.clip_job(
             move |core| {
                 for thread in threads.into_iter().flatten() {
                     let _ = thread.join();
                 }
+                let _pause = scrub_builder.map(crate::shell::ScrubPause::new);
                 core.trim_clip(&path, start, end, replace, move |p| {
                     handle.update(move |s, _| {
-                        if let Some(t) = &mut s.trimmer {
+                        if let Some(t) = s.media.trimmer_mut() {
                             t.progress = Some((replace, p.clamp(0., 1.)))
                         }
                     })
                 })
             },
             move |s, r| {
-                s.trimmer = None;
+                if let Some(t) = s.media.trimmer_mut() {
+                    t.progress = None;
+                }
+                s.close_media();
                 match r {
                     Ok(_) => s.refresh(),
                     Err(e) => {
                         s.error = Some(e);
                         s.open_trim(c);
-                        if let Some(t) = &mut s.trimmer {
+                        if let Some(t) = s.media.trimmer_mut() {
                             t.start = start;
                             t.end = end;
                         }

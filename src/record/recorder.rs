@@ -21,7 +21,6 @@ use super::{game, mux};
 use crate::config::{AudioChannel, CaptureMode, Config};
 use crate::log::log;
 use crate::mf::{frames_at, Mf};
-use crate::ui_kit::sound;
 
 pub enum Cmd {
     Save,
@@ -162,10 +161,6 @@ fn thread_main(mut cfg: Config, rx: Receiver<Cmd>, notify: Notify) {
     }
 }
 
-/// Delay between triggering the save cue sound and its arrival in desktop loopback (100 ns);
-/// muted from the desktop audio channel alongside the cue duration.
-const SOUND_LATENCY: i64 = 2_050_000;
-
 /// Retry interval for an audio source that failed to open (100 ns = 5 s).
 const AUDIO_RETRY: i64 = 50_000_000;
 
@@ -242,8 +237,6 @@ struct AudioState {
     mic: Channel,
     game: game::Detector,
     next_check: i64,
-    /// Time windows (100 ns) where the save cue played, muted from desktop audio.
-    masks: Vec<(i64, i64)>,
 }
 
 impl AudioState {
@@ -271,13 +264,12 @@ impl AudioState {
                 "microphone",
             );
         }
-        // Desktop = everything except the game; fall back to full system if exclusion fails.
-        let (desk, fallback) = match pid {
-            Some(p) => (Source::AllBut(p), Some(Source::System)),
-            None => (Source::System, None),
-        };
+        // Desktop = everything except the game, or except clip itself while no game runs. Per-process
+        // capture also leaves out clip's sound cues (see `ui_kit::sound`), which full system capture
+        // cannot do; that one is only the fallback for Windows versions without per-process capture.
         let on = cfg.audio_enabled(AudioChannel::Desktop);
-        self.desktop.sync(on.then_some(desk), fallback.filter(|_| on), now, "desktop");
+        let desktop = Source::AllBut(pid.unwrap_or_else(std::process::id));
+        self.desktop.sync(on.then_some(desktop), on.then_some(Source::System), now, "desktop");
     }
 }
 
@@ -312,11 +304,7 @@ fn drain_commands(
         match rx.try_recv() {
             Ok(Cmd::Stop) | Err(TryRecvError::Disconnected) => return Some(End::Stop),
             Ok(Cmd::Save) => {
-                let now = now_100ns() - t0;
-                if save_clip(cfg, buf, enc, au, now, frame_dur, notify, saves) && cfg.sound_on_save {
-                    sound::play_saved(cfg.sound_volume);
-                    au.masks.push((now, now + sound::SAVED_LEN + SOUND_LATENCY));
-                }
+                save_clip(cfg, buf, enc, au, now_100ns() - t0, frame_dur, notify, saves);
             }
             Ok(Cmd::Update(c)) => {
                 *cfg = c;
@@ -402,11 +390,10 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
     // Target monitor: game monitor, else active window monitor, else primary.
     let mut cap = Capture::new(restarted.or_else(|| game.monitor()).or_else(game::active_monitor))?;
     let (w, h) = scaled_size(cap.width, cap.height, cfg.max_height);
-    let mut enc = Encoder::new(&cap.device, cap.luid, w, h, fps, cfg.bitrate_mbps * 1_000_000, cfg.codec)?;
+    let mut enc = Encoder::new(&cap.device, cap.luid, w, h, fps, cfg.bitrate_mbps * 1_000_000)?;
     log(&format!(
-        "recording {} at {w}x{h} @ {fps} fps, {} {} Mbps, buffer {} s, encoder: {}",
+        "recording {} at {w}x{h} @ {fps} fps, H.264 {} Mbps, buffer {} s, encoder: {}",
         cap.describe(),
-        enc.codec_label(),
         cfg.bitrate_mbps,
         cfg.seconds,
         enc.name
@@ -423,7 +410,6 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
         mic: Channel::default(),
         game,
         next_check: 0,
-        masks: Vec::new(),
     };
     notify(Event::Game(au.game.name()));
     let mut game_monitor = restarted;
@@ -471,7 +457,7 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
         }
         if let Some(f) = &cap.latest {
             if !conv.as_ref().is_some_and(|c| c.is_for(f)) {
-                conv = Some(Converter::new(&cap.device, &cap.context, f, w, h, fps, 8)?);
+                conv = Some(Converter::new(&cap.device, &cap.context, f, w, h, fps)?);
                 probe_at = Some(now + PROBE_AFTER);
             }
         }
@@ -492,7 +478,7 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
                 let seq = cap.frame_seq;
                 let ready = !cadence.needs_poll(&enc, now);
                 if enc.pending_input > 0 && cadence.due(visible.then_some(seq), pts, frame_dur, ready) {
-                    let tex = if visible { c.convert(seq)? } else { c.black()? };
+                    let tex = if visible { c.convert(seq, enc.in_flight)? } else { c.black()? };
                     if visible && probe_at.is_some_and(|t| now >= t) {
                         probe_at = None;
                         log(&c.probe(&tex));
@@ -508,7 +494,6 @@ fn session(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, restarted: Opt
 
         // Bound the window by the clip length.
         trim_video(&mut buf, now - keep, &mut next_key);
-        au.masks.retain(|m| m.1 > now - keep - 20_000_000);
 
         // Hidden windows need no desktop polling. Keep checking for a return
         // at least every 67 ms, and continue draining audio and encoder events.
@@ -655,8 +640,6 @@ struct AudioSnapshot {
     game: AudioWindow,
     mic: AudioWindow,
     desktop: AudioWindow,
-    /// Time windows (100 ns) where the save cue played, muted from desktop audio.
-    masks: Vec<(i64, i64)>,
     settings: MixSettings,
 }
 
@@ -666,7 +649,6 @@ impl AudioSnapshot {
             game: AudioWindow::snapshot(&au.game_ch.buf, from),
             mic: AudioWindow::snapshot(&au.mic.buf, from),
             desktop: AudioWindow::snapshot(&au.desktop.buf, from),
-            masks: au.masks.clone(),
             settings: MixSettings::new(cfg),
         }
     }
@@ -684,47 +666,39 @@ pub(super) fn benchmark_audio(frames: usize, active: bool) -> Option<Vec<i16>> {
         game: AudioWindow::snapshot(&buf, 0),
         mic: AudioWindow { blocks: vec![] },
         desktop: AudioWindow { blocks: vec![] },
-        masks: vec![],
         settings: MixSettings { game: 1.0, mic: 0.0, desktop: 0.0 },
     };
     mixed_audio(&snap, 0, frames as i64)
 }
 
-/// Mixes game, microphone, and desktop audio with configured volumes (masking out the save cue
-/// on the desktop channel). Runs in short blocks on the save thread: a first pass finds the peak,
-/// a second writes straight into one `Vec<i16>`, so no clip-length float buffer is ever kept.
-/// Returns None when every output sample would quantize to zero.
+/// Mixes game, microphone, and desktop audio with configured volumes. Runs in short blocks on the
+/// save thread: a first pass finds the peak, a second writes straight into one `Vec<i16>`, so no
+/// clip-length float buffer is ever kept. Returns None when every output sample is zero.
 fn mixed_audio(snap: &AudioSnapshot, from: i64, to: i64) -> Option<Vec<i16>> {
     const CHUNK: usize = 4096; // frames per block
     let n = (to - from).max(0) as usize;
     let s = snap.settings;
-    if (s.game == 0.0 || snap.game.blocks.is_empty())
-        && (s.mic == 0.0 || snap.mic.blocks.is_empty())
-        && (s.desktop == 0.0 || snap.desktop.blocks.is_empty())
-    {
+    let tracks: Vec<(&AudioWindow, f32)> = [(&snap.game, s.game), (&snap.mic, s.mic), (&snap.desktop, s.desktop)]
+        .into_iter()
+        .filter(|(track, volume)| *volume > 0.0 && !track.blocks.is_empty())
+        .collect();
+    if tracks.is_empty() {
         return None;
     }
-    // Intervals on the desktop track where the save cue did not play (masks are already sorted).
-    let frame = |t: i64| ((frames_at(t) - from).max(0) as usize).min(n);
-    let mut desktop = Vec::new();
-    let mut at = 0;
-    for (a, b) in snap.masks.iter().map(|&(a, b)| (frame(a), frame(b))).chain([(n, n)]) {
-        if a > at {
-            desktop.push((at, a));
-        }
-        at = at.max(b);
-    }
-
-    // Pass 1: peak of the mixed signal. If overall audio is quiet (e.g., low in-game volume
-    // compensated by headphones), the clip is auto-boosted with one uniform gain (capped at +30 dB
-    // so true silence doesn't amplify noise).
     let mut buf = vec![0f32; CHUNK * 2];
+
+    // Pass 1: peak of the sources. If they are quiet (e.g., low in-game volume compensated by
+    // headphones), the clip is auto-boosted with one uniform gain (capped at +30 dB so true silence
+    // doesn't amplify noise). A volume below 100% is deliberately left out of this measurement: it
+    // must make the clip quieter, not trigger a boost that undoes it. One above 100% counts, so the
+    // boost never pushes an amplified track into clipping.
     let mut peak = 0f32;
     for c0 in (0..n).step_by(CHUNK) {
-        let c1 = (c0 + CHUNK).min(n);
-        let mix = &mut buf[..(c1 - c0) * 2];
+        let mix = &mut buf[..((c0 + CHUNK).min(n) - c0) * 2];
         mix.fill(0.0);
-        mix_block(snap, &desktop, from + c0 as i64, c0, c1, mix);
+        for (track, volume) in &tracks {
+            track.mix_into(mix, from + c0 as i64, volume.max(1.0));
+        }
         for x in mix {
             peak = peak.max(x.abs());
         }
@@ -733,13 +707,11 @@ fn mixed_audio(snap: &AudioSnapshot, from: i64, to: i64) -> Option<Vec<i16>> {
             break;
         }
     }
-    // Threshold & target on i16 scale: 4096 = 32/255 (-18 dBFS), 23118 = 180/255.
-    let gain = if peak >= 4096.0 || peak == 0.0 { 1.0 } else { (23118.0 / peak).min(32.0) };
-    // The i16 conversion below truncates toward zero. Check after boosting so
-    // quiet signals survive, including a single sample at the end of the clip.
-    if peak * gain < 1.0 {
+    if peak == 0.0 {
         return None;
     }
+    // Threshold & target on i16 scale: 4096 = 32/255 (-18 dBFS), 23118 = 180/255.
+    let gain = if peak >= 4096.0 { 1.0 } else { (23118.0 / peak).min(32.0) };
     if gain > 1.0 {
         log(&format!(
             "quiet audio (peak {:.0}/255): boosting clip ×{gain:.1}",
@@ -747,15 +719,9 @@ fn mixed_audio(snap: &AudioSnapshot, from: i64, to: i64) -> Option<Vec<i16>> {
         ));
     }
 
-    // A single unmasked track at unity is already in the output format.
-    let tracks = [
-        (&snap.game, s.game, false),
-        (&snap.mic, s.mic, false),
-        (&snap.desktop, s.desktop, !snap.masks.is_empty()),
-    ];
-    let mut active = tracks.into_iter().filter(|(track, volume, _)| *volume > 0.0 && !track.blocks.is_empty());
-    if let Some((track, 1.0, false)) = active.next() {
-        if gain == 1.0 && active.next().is_none() {
+    // A single track at unity is already in the output format.
+    if let [(track, 1.0)] = tracks[..] {
+        if gain == 1.0 {
             let mut out = vec![0; n * 2];
             for block in &track.blocks {
                 let start = block.start.max(from);
@@ -774,32 +740,15 @@ fn mixed_audio(snap: &AudioSnapshot, from: i64, to: i64) -> Option<Vec<i16>> {
     // Pass 2: write the final i16 samples directly, one block at a time.
     let mut out = Vec::with_capacity(n * 2);
     for c0 in (0..n).step_by(CHUNK) {
-        let c1 = (c0 + CHUNK).min(n);
-        let mix = &mut buf[..(c1 - c0) * 2];
+        let mix = &mut buf[..((c0 + CHUNK).min(n) - c0) * 2];
         mix.fill(0.0);
-        mix_block(snap, &desktop, from + c0 as i64, c0, c1, mix);
+        for (track, volume) in &tracks {
+            track.mix_into(mix, from + c0 as i64, *volume);
+        }
         out.extend(mix.iter().map(|x| (x * gain).clamp(i16::MIN as f32, i16::MAX as f32) as i16));
     }
-    Some(out)
-}
-
-/// Mixes one block of `[c0, c1)` frames starting at absolute frame `f` into `mix`.
-fn mix_block(snap: &AudioSnapshot, desktop: &[(usize, usize)], f: i64, c0: usize, c1: usize, mix: &mut [f32]) {
-    let s = snap.settings;
-    if s.game > 0.0 {
-        snap.game.mix_into(mix, f, s.game);
-    }
-    if s.mic > 0.0 {
-        snap.mic.mix_into(mix, f, s.mic);
-    }
-    if s.desktop > 0.0 {
-        for &(a, b) in desktop {
-            let (a, b) = (a.max(c0), b.min(c1));
-            if a < b {
-                snap.desktop.mix_into(&mut mix[(a - c0) * 2..(b - c0) * 2], f + (a - c0) as i64, s.desktop);
-            }
-        }
-    }
+    // The conversion truncates toward zero, so a low volume can silence a quiet source entirely.
+    out.iter().any(|&x| x != 0).then_some(out)
 }
 
 /// Number of `_N` suffixes tried before falling back to a PID-tagged name.
@@ -882,8 +831,8 @@ fn reject_reparse(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Snapshots the clip job and hands the expensive part (audio mixing, naming, muxing) to the save
-/// thread, so the real-time capture loop only reads the buffered range and PCM windows. Returns
-/// `false` if the buffer holds no clip yet.
+/// thread, so the real-time capture loop only reads the buffered range and PCM windows. The outcome
+/// arrives as `Event::Saved` once the file is on disk, or as `Event::SaveFailed`.
 fn save_clip(
     cfg: &Config,
     buf: &PacketRing,
@@ -893,14 +842,9 @@ fn save_clip(
     frame_dur: i64,
     notify: &Notify,
     saves: &mut PendingSaves,
-) -> bool {
-    let fail = |m: &str| {
-        notify(Event::SaveFailed(m.into()));
-        false
-    };
-    if enc.type_blob().is_none() {
-        return fail("There's no video in the buffer yet");
-    }
+) {
+    let fail = |m: &str| notify(Event::SaveFailed(m.into()));
+    let Some(video_type) = enc.type_blob() else { return fail("There's no video in the buffer yet") };
     let Some(newest) = buf.newest() else { return fail("There's no video in the buffer yet") };
     let keep = cfg.seconds as i64 * 10_000_000;
     let pk = buf.read_range(now - keep, newest);
@@ -917,13 +861,13 @@ fn save_clip(
             log("black clip: \"Games only\" mode did not detect a fullscreen game");
         }
     }
-    queue_clip(cfg, enc, pk, base, end, au, frame_dur, notify, saves)
+    queue_clip(cfg, video_type, pk, base, end, au, frame_dur, notify, saves);
 }
 
 /// Hands a finished packet list to the save thread: it claims the clip name, mixes audio and muxes.
 fn queue_clip(
     cfg: &Config,
-    enc: &Encoder,
+    video_type: Vec<u8>,
     packets: Vec<Packet>,
     base: i64,
     end: i64,
@@ -931,9 +875,8 @@ fn queue_clip(
     frame_dur: i64,
     notify: &Notify,
     saves: &mut PendingSaves,
-) -> bool {
-    let Some(video_type) = enc.type_blob() else { return false };
-    // Cheap snapshots only: PCM windows, mixer settings, cue masks.
+) {
+    // Cheap snapshots only: PCM windows and mixer settings.
     let audio = cfg.audio_on().then(|| AudioSnapshot::capture(cfg, au, frames_at(base)));
     let dir = cfg.output_dir.clone();
     let stamp = crate::log::file_stamp();
@@ -963,12 +906,8 @@ fn queue_clip(
         Ok(handle) => {
             saves.0.retain(|h| !h.is_finished());
             saves.0.push(handle);
-            true
         }
-        Err(e) => {
-            notify(Event::SaveFailed(format!("couldn't start the save thread: {e}")));
-            false
-        }
+        Err(e) => notify(Event::SaveFailed(format!("couldn't start the save thread: {e}"))),
     }
 }
 
@@ -1099,7 +1038,7 @@ mod tests {
         let _mf = Mf::init();
         let cap = Capture::new(None)?;
         let tex = Converter::black_texture(&cap.device, 1280, 720)?;
-        let mut enc = Encoder::new(&cap.device, cap.luid, 1280, 720, 30, 2_000_000, crate::config::VideoCodec::H264)?;
+        let mut enc = Encoder::new(&cap.device, cap.luid, 1280, 720, 30, 2_000_000)?;
         let timer = Timer::new();
         let mut packets = Vec::new();
         let frame = 10_000_000 / 30;
@@ -1139,10 +1078,10 @@ mod tests {
             path, video_type: enc.type_blob().unwrap(), packets, base: 0,
             frame_dur: ring.last_duration(last, frame), audio: None,
         })?;
-        let meta = crate::trim::probe_timeline(&path).unwrap();
+        let mut reader = crate::trim::ClipPlayerReader::open_scaled(&path, crate::trim::PLAYER_MAX_WIDTH).unwrap();
+        let meta = reader.timeline_meta();
         assert!(meta.duration_ms.abs_diff(12_000) <= 2, "duration {} ms", meta.duration_ms);
-        let mut reader = crate::trim::ClipPlayerReader::open(&path).unwrap();
-        assert!(reader.seek_preview(11_500).unwrap().is_some());
+        assert!(reader.seek_keyframe_nv12(11_500).unwrap().is_some());
         Ok(())
     }
 
@@ -1177,29 +1116,50 @@ mod tests {
     }
 
     #[test]
-    fn mix_matches_full_window_with_gaps_masks_and_boost() {
+    fn mix_matches_full_window_with_gaps_and_boost() {
         let mut buf = AudioBuf::default();
         buf.push_at(100, Some(&vec![100; 10000]), 5000);
         buf.push_at(6000, Some(&[4096, -32768, 8000, -1]), 2);
-        for (game, desktop, masked) in [(1.0, 0.0, false), (0.0, 1.0, true), (0.5, 0.5, true),
-                                         (0.0, 0.0, false), (0.01, 0.0, false)] {
+        for (game, desktop) in [(1.0, 0.0), (0.0, 1.0), (0.5, 0.5), (0.0, 0.0), (0.01, 0.0)] {
             let snap = AudioSnapshot {
                 game: AudioWindow::snapshot(&buf, 123),
                 mic: AudioWindow { blocks: vec![] },
                 desktop: AudioWindow::snapshot(&buf, 123),
-                masks: if masked { vec![(0, 1_000_000)] } else { vec![] },
                 settings: MixSettings { game, mic: 0.0, desktop },
             };
+            // The source is loud, so no volume setting may trigger the quiet-clip boost.
             let mut expected = vec![0.0f32; (6001 - 123) * 2];
             buf.mix_into(&mut expected, 123, game);
-            let start = if masked { 4800 } else { 123 };
-            buf.mix_into(&mut expected[(start - 123) * 2..], start as i64, desktop);
-            let peak = expected.iter().fold(0f32, |p, x| p.max(x.abs()));
-            let gain = if peak == 0.0 || peak >= 4096.0 { 1.0 } else { (23118.0 / peak).min(32.0) };
-            let expected: Vec<i16> = expected.iter().map(|x| (x * gain) as i16).collect();
+            buf.mix_into(&mut expected, 123, desktop);
+            let expected: Vec<i16> = expected.iter().map(|x| *x as i16).collect();
             let audible = expected.iter().any(|&sample| sample != 0);
             assert_eq!(mixed_audio(&snap, 123, 6001), audible.then_some(expected));
         }
+    }
+
+    /// Loudest saved sample of a constant source at `level`, with the game volume at `volume`.
+    fn saved_peak(level: i16, volume: f32) -> i32 {
+        let mut buf = AudioBuf::default();
+        buf.push_at(0, Some(&[level; 2000]), 1000);
+        let snap = AudioSnapshot {
+            game: AudioWindow::snapshot(&buf, 0),
+            mic: AudioWindow { blocks: vec![] },
+            desktop: AudioWindow { blocks: vec![] },
+            settings: MixSettings { game: volume, mic: 0.0, desktop: 0.0 },
+        };
+        mixed_audio(&snap, 0, 1000).map_or(0, |pcm| pcm.iter().map(|&x| i32::from(x)).max().unwrap())
+    }
+
+    #[test]
+    fn lower_volume_never_makes_a_clip_louder() {
+        for level in [300, 4000, 5000, 32767] {
+            let peaks: Vec<i32> = (0..=200).map(|v| saved_peak(level, v as f32 / 100.0)).collect();
+            assert!(peaks[..=100].windows(2).all(|w| w[0] <= w[1]), "level {level}: {peaks:?}");
+        }
+        assert_eq!(saved_peak(32767, 0.05), 1638);
+        // Quiet sources are still boosted, and amplification stays below clipping.
+        assert_eq!(saved_peak(2000, 1.0), 23118);
+        assert!(saved_peak(2000, 2.0) <= 23118);
     }
 
     #[test]
@@ -1209,11 +1169,8 @@ mod tests {
             game: AudioWindow { blocks: vec![] },
             mic: AudioWindow { blocks: vec![] },
             desktop: AudioWindow { blocks: vec![AudioBlock { start: 8192, samples: Arc::from([0, -1]) }] },
-            masks: vec![(0, 10_000_000)],
             settings: MixSettings { game: 0.0, mic: 0.0, desktop: 1.0 },
         };
-        assert!(mixed_audio(&snap, 0, 8193).is_none());
-        snap.masks.clear();
         assert!(mixed_audio(&snap, 0, 8192).is_none());
         snap.settings.desktop = 0.01;
         assert!(mixed_audio(&snap, 0, 8193).is_none());
@@ -1355,7 +1312,6 @@ mod tests {
                 game: AudioWindow::snapshot(&buf, 0),
                 mic: AudioWindow { blocks: vec![] },
                 desktop: AudioWindow { blocks: vec![] },
-                masks: vec![],
                 settings: MixSettings { game: if active { 1.0 } else { 0.0 }, mic: 0.0, desktop: 0.0 },
             };
             let cost = measure(10, || {
@@ -1420,7 +1376,7 @@ mod tests {
             for _ in 0..60 {
                 seq.clear();
                 let data: Arc<[u8]> = Arc::from(frame.as_slice());
-                let key = scan_frame(&data, false, &mut seq);
+                let key = scan_frame(&data, &mut seq);
                 intake.slots.push_back(Packet { data, pts: now, key });
                 if intake.len() > INTAKE_RING {
                     intake.pop_front();

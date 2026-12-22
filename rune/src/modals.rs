@@ -20,7 +20,11 @@ pub struct ConfirmModal {
 }
 #[derive(Clone)]
 pub enum ConfirmAction {
-    Delete(Vec<String>),
+    Delete {
+        paths: Vec<String>,
+        /// How many of them have a live share link.
+        shared: usize,
+    },
     Quit,
     // The trimmer supplies its export callback, including the chosen range.
     ReplaceOriginal(fn(&mut ShellView)),
@@ -75,7 +79,7 @@ impl Dialog {
             }
             Body::Confirm(m) => {
                 let (title, body, action) = match &m.action {
-                    ConfirmAction::Delete(paths) => {
+                    ConfirmAction::Delete { paths, .. } => {
                         if paths.len() == 1 {
                             let name = std::path::Path::new(&paths[0])
                                 .file_name().unwrap_or_default().to_string_lossy();
@@ -124,13 +128,19 @@ impl Dialog {
                 panel = panel
                     .child(label(title).font(style(FS_TITLE)))
                     .child(label(body).w_full().wrap().color(C::srgb(MUTED)));
-                if matches!(
-                    m.action,
+                let option = match m.action {
                     ConfirmAction::Revoke {
-                        has_clips: true,
-                        ..
+                        has_clips: true, ..
+                    } => Some("Also delete this friend’s clips"),
+                    ConfirmAction::Delete { shared: 1, .. } => {
+                        Some("Also delete the shared copy online. Its link stops working")
                     }
-                ) {
+                    ConfirmAction::Delete { shared: 2.., .. } => {
+                        Some("Also delete the shared copies online. Their links stop working")
+                    }
+                    _ => None,
+                };
+                if let Some(option) = option {
                     panel = panel.child(
                         row()
                             .gap(8.)
@@ -145,7 +155,7 @@ impl Dialog {
                                     m.checked = on
                                 }
                             }))
-                            .child(label("Also delete this friend’s clips")),
+                            .child(label(option)),
                     )
                 }
                 (action, SolidDanger)
@@ -197,11 +207,11 @@ impl ShellView {
         tx.focus("rename-input", false);
     }
     pub fn confirm(&mut self, action: ConfirmAction) {
+        // A deleted clip must not stay public by accident, not even when its upload finishes while
+        // this dialog is open. Deleting a friend's clips is opt-in.
+        let checked = matches!(action, ConfirmAction::Delete { .. });
         self.dialog = Some(Dialog {
-            body: Body::Confirm(ConfirmModal {
-                action,
-                checked: false,
-            }),
+            body: Body::Confirm(ConfirmModal { action, checked }),
             busy: false,
             error: None,
         })
@@ -226,8 +236,12 @@ impl ShellView {
                     return;
                 }
                 let path = m.path.clone();
+                let scrub_builder = self.scrub_builder.clone();
                 self.background(
-                    move |c| c.rename_clip(&path, &name).map(|_| ()),
+                    move |c| {
+                        let _pause = scrub_builder.map(crate::shell::ScrubPause::new);
+                        c.rename_clip(&path, &name).map(|_| ())
+                    },
                     Self::finish_dialog,
                 )
             }
@@ -246,8 +260,14 @@ impl ShellView {
                         self.dialog = None;
                         export(self)
                     }
-                    ConfirmAction::Delete(paths) => self.background(
-                        move |c| c.delete_clips(paths),
+                    ConfirmAction::Delete { paths, .. } => self.background(
+                        {
+                            let scrub_builder = self.scrub_builder.clone();
+                            move |c| {
+                                let _pause = scrub_builder.map(crate::shell::ScrubPause::new);
+                                c.delete_clips(paths, checked)
+                            }
+                        },
                         |s, r| {
                             s.dialog = None;
                             s.clips.clear();
@@ -278,7 +298,7 @@ impl ShellView {
     }
     fn finish_cloud_dialog(&mut self, result: Result<(), String>) {
         if result.is_ok() {
-            self.refresh_cloud()
+            self.refresh_cloud(true)
         }
         self.finish_dialog(result)
     }

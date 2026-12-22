@@ -37,7 +37,7 @@ struct Output {
     monitor: HMONITOR,
     output: IDXGIOutput1,
     name: String,
-    /// Desktop dimensions (already rotated), rounded down to even for H.264/HEVC.
+    /// Desktop dimensions (already rotated), rounded down to even for H.264.
     width: u32,
     height: u32,
 }

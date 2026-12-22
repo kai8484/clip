@@ -1,6 +1,6 @@
 //! WASAPI audio capture:
 //! - "Game": active fullscreen game process only (process loopback, including child processes).
-//! - "Desktop": everything else (process loopback excluding the game), or full system output if no game is detected.
+//! - "Desktop": everything else (process loopback excluding the game), or excluding clip itself if no game is detected.
 //! - "Microphone": chosen capture device or Windows default.
 //!
 //! Captured in the device's native float layout and downmixed to stereo in-app because
@@ -100,10 +100,21 @@ impl PacketBatch {
 struct Client {
     client: IAudioClient,
     cap: IAudioCaptureClient,
-    event: HANDLE,
+    event: Event,
     device_id: String,
     /// Left/right gain per captured channel.
     downmix: Vec<(f32, f32)>,
+}
+
+/// Auto-reset Win32 event, closed on drop so a client that fails to open never leaks it.
+struct Event(HANDLE);
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
 }
 
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
@@ -159,7 +170,7 @@ impl Audio {
             let mut got = PacketBatch::default();
             while !s.stop.load(Ordering::Relaxed) {
                 // Bounded wait: per-process loopback emits no events when the process is silent.
-                WaitForSingleObject(client.event, 100);
+                WaitForSingleObject(client.event.0, 100);
                 let r = client.read(&mut got);
                 let mut read = s.read.lock().unwrap_or_else(|poison| poison.into_inner());
                 read.0.append_from(&mut got);
@@ -226,7 +237,7 @@ impl Client {
             }
         };
         let loopback = if mic { 0 } else { AUDCLNT_STREAMFLAGS_LOOPBACK };
-        let event = CreateEventW(None, false, false, PCWSTR::null())?;
+        let event = Event(CreateEventW(None, false, false, PCWSTR::null())?);
         // Per-process loopback has no mix format of its own; query the default output's layout.
         // Windows resamples to 48 kHz and we downmix the channels ourselves.
         let (channels, mask) = match source {
@@ -258,7 +269,7 @@ impl Client {
             &format.Format,
             None,
         )?;
-        client.SetEventHandle(event)?;
+        client.SetEventHandle(event.0)?;
         let cap: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
         Ok(Self { client, cap, event, device_id, downmix: downmix(channels, mask) })
@@ -339,7 +350,6 @@ impl Drop for Client {
     fn drop(&mut self) {
         unsafe {
             let _ = self.client.Stop();
-            let _ = CloseHandle(self.event);
         }
     }
 }
@@ -590,7 +600,8 @@ impl AudioBuf {
     }
 
     /// Accumulates audio starting at `from` into `out` (interleaved stereo), scaled by `gain`.
-    pub fn mix_into(&self, out: &mut [f32], from: i64, gain: f32) {
+    #[cfg(test)]
+    pub(crate) fn mix_into(&self, out: &mut [f32], from: i64, gain: f32) {
         for b in &self.blocks {
             mix_slice(out, b.start, &b.samples, from, gain);
         }

@@ -2,9 +2,6 @@
 members = [".", "rune"]
 default-members = [".", "rune"]
 
-[workspace.lints.rust]
-dead_code = "allow"
-
 [workspace.lints.clippy]
 dbg_macro = "deny"
 todo = "deny"
@@ -31,6 +28,9 @@ name = "bench_playback"
 path = "src/examples/bench_playback.rs"
 
 [dependencies]
+zune-jpeg = "0.5"
+zune-core = "0.5"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 anyhow = "1"
 png = "0.17"
 serde = { version = "1", features = ["derive"] }

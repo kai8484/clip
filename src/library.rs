@@ -3,7 +3,7 @@
 //!
 //! Covers are decoded in one frame: CPU RGB32 `IMFSourceReader` first (~60 ms, reusing the
 //! probe's reader), GPU RGB32 as a fallback, native-size CPU NV12 (bypassing the Video Processor
-//! MFT) if both fail, and Windows Shell thumbnails last (handles codecs like HEVC without the
+//! MFT) if both fail, and Windows Shell thumbnails last (handles codecs that need a
 //! Media Foundation extension).
 
 use std::os::windows::ffi::OsStrExt;
@@ -212,8 +212,7 @@ pub(crate) fn pack(a: u32, b: u32) -> u64 {
     ((a as u64) << 32) | b as u64
 }
 
-/// How a decode reader is set up. A still wants every frame the moment it is decoded; the others
-/// only care about the pixel format.
+/// How a decode reader is set up. Pixel format and buffering are independent.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Decode {
     /// Scaled RGB32 through the video processor, each frame emitted as soon as it has one.
@@ -222,15 +221,17 @@ pub(crate) enum Decode {
     Scaled,
     /// NV12 in the decoder's own size, no video processor: the most permissive CPU path.
     Native,
+    /// Native CPU output with minimal decoder buffering.
+    NativeLowLatency,
 }
 
 impl Decode {
     fn video_processing(self) -> bool {
-        self != Decode::Native
+        !matches!(self, Self::Native | Self::NativeLowLatency)
     }
 
     fn low_latency(self) -> bool {
-        self == Decode::Still
+        matches!(self, Self::Still | Self::NativeLowLatency)
     }
 }
 
@@ -598,11 +599,8 @@ impl Video {
     }
 
     /// Walk compressed frames sequentially, scaling only the requested samples.
-    pub(crate) fn preview_at(&mut self, target: i64, w: usize, h: usize) -> Result<Option<(i64, Vec<u8>)>> {
-        while let Some((pts, _, sample)) = self.next()? {
-            if pts < target {
-                continue;
-            }
+    pub(crate) fn preview(&mut self, w: usize, h: usize) -> Result<Option<Vec<u8>>> {
+        if let Some((_, _, sample)) = self.next()? {
             let pixels = self.with_nv12(&sample, |y, uv, sw, sh, stride| {
                 let mut out = Vec::with_capacity(w * h * 4);
                 for row in 0..h {
@@ -616,7 +614,7 @@ impl Video {
                 }
                 Ok(out)
             })?;
-            return Ok(Some((pts, pixels)));
+            return Ok(Some(pixels));
         }
         Ok(None)
     }
@@ -662,7 +660,7 @@ impl Video {
 
 /// Decode failure every pixel-format switch shares: the user has to install the codec.
 fn decode_error() -> anyhow::Error {
-    anyhow!("Windows can't decode this video. If it's HEVC, install \"HEVC Video Extensions\" from Microsoft Store.")
+    anyhow!("Windows can't decode this video. Its format may need an extension from the Microsoft Store.")
 }
 
 /// Validated frame geometry, in pixels.

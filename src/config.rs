@@ -40,19 +40,37 @@ impl From<CaptureMode> for &'static str {
 
 pub const MAX_SECONDS: u32 = 3600;
 /// Shortest clip length the UI can pick, in seconds.
-const MIN_BUFFER_SECS: u32 = 5;
+pub const MIN_BUFFER_SECS: u32 = 5;
 
 /// Manual video bitrate range (Mbps) for custom quality.
 pub const MIN_MBPS: u32 = 2;
 pub const MAX_MBPS: u32 = 150;
 
-/// Video codec used when recording clips.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum VideoCodec {
-    #[default]
-    H264,
-    Hevc,
+/// Share of physical memory the replay buffer may use, and its bounds.
+const RAM_SHARE: u64 = 4;
+const MIN_BUFFER_BYTES: u64 = 512 << 20;
+const MAX_BUFFER_BYTES: u64 = 16 << 30;
+
+/// Longest clip (seconds) whose replay buffer fits in this PC's memory at `bitrate_mbps`.
+#[must_use]
+pub fn max_seconds(bitrate_mbps: u32) -> u32 {
+    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let budget = *BUDGET.get_or_init(|| {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        let total = unsafe { GlobalMemoryStatusEx(&mut status) }.map_or(0, |()| status.ullTotalPhys);
+        (total / RAM_SHARE).clamp(MIN_BUFFER_BYTES, MAX_BUFFER_BYTES)
+    });
+    max_seconds_in(budget, bitrate_mbps)
+}
+
+fn max_seconds_in(budget: u64, bitrate_mbps: u32) -> u32 {
+    // The encoder may peak 25% above the mean bitrate; every audio source is kept as raw PCM.
+    let video = u64::from(bitrate_mbps) * 1_000_000 / 8 * 5 / 4;
+    let audio = 3 * crate::mf::RATE as u64 * crate::mf::FRAME_BYTES as u64;
+    // Whole steps of 5 s.
+    let seconds = (budget / (video + audio)).min(u64::from(MAX_SECONDS)) as u32 / 5 * 5;
+    seconds.max(MIN_BUFFER_SECS)
 }
 
 /// One audio capture source that can be recorded with a clip.
@@ -141,10 +159,10 @@ impl<'de> Deserialize<'de> for AudioChannels {
 
             fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut channels = AudioChannels::default();
-                while let Some(key) = map.next_key::<&str>()? {
+                while let Some(key) = map.next_key::<String>()? {
                     // Unknown keys (fields dropped from older configs) are skipped whatever their
                     // type, so an old `config.json` still loads.
-                    match key {
+                    match key.as_str() {
                         "game_audio" => channels.set(AudioChannel::Game, map.next_value::<bool>()?),
                         "desktop_audio" => channels.set(AudioChannel::Desktop, map.next_value::<bool>()?),
                         "mic_audio" => channels.set(AudioChannel::Mic, map.next_value::<bool>()?),
@@ -173,7 +191,6 @@ pub struct Config {
     pub hotkey_mods: u32,
     pub fps: u32,
     pub bitrate_mbps: u32,
-    pub codec: VideoCodec,
     /// Maximum output height (0 = native, 1080 = 1080p, 720 = 720p).
     pub max_height: u32,
     /// Enabled audio sources (game, desktop, microphone), stored flat in `config.json`.
@@ -237,12 +254,11 @@ impl Default for Config {
         Self {
             enabled: true,
             output_dir: default_output_dir(),
-            seconds: 30,
+            seconds: 15,
             hotkey_vk: 0x78, // F9
             hotkey_mods: 0,
             fps: 30,
             bitrate_mbps: 2,
-            codec: VideoCodec::H264,
             max_height: 720,
             audio_channels: AudioChannels::default(),
             game_volume: 100,
@@ -265,12 +281,10 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Parameters that require restarting video capture when changed (resets the buffer).
-    ///
-    /// The clip length belongs here because the ring is sized from it, so a new length must not
-    /// leave the live recorder on the old, smaller window.
-    pub fn video_params(&self) -> (bool, u32, u32, VideoCodec, u32) {
-        (self.enabled, self.fps, self.bitrate_mbps, self.codec, self.max_height)
+    /// Parameters that require restarting video capture when changed (resets the buffer). The clip
+    /// length is not one of them: the running recorder just keeps a longer or shorter window.
+    pub fn video_params(&self) -> (bool, u32, u32, u32) {
+        (self.enabled, self.fps, self.bitrate_mbps, self.max_height)
     }
 
     #[must_use]
@@ -283,13 +297,11 @@ impl Config {
     }
 
     pub fn sanitize(&mut self) {
-        self.seconds = self.seconds.clamp(MIN_BUFFER_SECS, MAX_SECONDS);
         if !matches!(self.fps, 30 | 60 | 120) {
             self.fps = 60;
         }
         self.bitrate_mbps = self.bitrate_mbps.clamp(MIN_MBPS, MAX_MBPS);
-        // H.264 is the only supported codec; force it even if an older config says otherwise.
-        self.codec = VideoCodec::H264;
+        self.seconds = self.seconds.clamp(MIN_BUFFER_SECS, max_seconds(self.bitrate_mbps));
         if !matches!(self.max_height, 0 | 720 | 1080) {
             self.max_height = 0;
         }
@@ -346,13 +358,72 @@ pub fn exists() -> bool {
     config_path().exists()
 }
 
-pub fn load() -> Config {
-    let mut cfg: Config = std::fs::read_to_string(config_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or_default();
+/// Loads the config. When some of it could not be used, also returns a message for the user: the
+/// original file is kept as `config.broken.json`, since the next save replaces `config.json`.
+pub fn load() -> (Config, Option<String>) {
+    load_from(&app_dir())
+}
+
+fn load_from(dir: &std::path::Path) -> (Config, Option<String>) {
+    let path = dir.join("config.json");
+    // Another program (antivirus, backup) can hold the file for a moment.
+    let mut read = std::fs::read(&path);
+    for _ in 0..10 {
+        if !read.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        read = std::fs::read(&path);
+    }
+    let (mut cfg, problem) = match read {
+        Ok(bytes) => match parse(&String::from_utf8_lossy(&bytes), Config::default()) {
+            (cfg, true) => (cfg, None),
+            (cfg, false) => (cfg, Some("Some settings were damaged and have been reset".to_string())),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
+        Err(e) => (Config::default(), Some(format!("Settings could not be read ({e}) and have been reset"))),
+    };
     cfg.sanitize();
-    cfg
+    let warning = problem.map(|problem| {
+        let kept = dir.join("config.broken.json");
+        let saved = std::fs::copy(&path, &kept).is_ok() || std::fs::rename(&path, &kept).is_ok();
+        if saved {
+            // Repair the file now, so the next start neither warns again nor replaces the backup.
+            let _ = save_to(dir, &cfg);
+        }
+        let note = if saved { format!(" The old file is {}.", kept.display()) } else { String::new() };
+        let message = format!("{problem}.{note}");
+        crate::log::log(&message);
+        message
+    });
+    (cfg, warning)
+}
+
+/// Parses `config.json`. If it does not parse as a whole, keeps every setting that is still valid on
+/// its own and takes the rest from `fallback`; the flag is `false` when anything was lost.
+pub(crate) fn parse(text: &str, fallback: Config) -> (Config, bool) {
+    let text = text.trim_start_matches('\u{feff}');
+    if let Ok(cfg) = serde_json::from_str(text) {
+        return (cfg, true);
+    }
+    let mut cfg = fallback;
+    if let (Ok(serde_json::Value::Object(stored)), Ok(serde_json::Value::Object(mut good))) =
+        (serde_json::from_str(text), serde_json::to_value(&cfg))
+    {
+        for (key, value) in stored {
+            let previous = good.insert(key.clone(), value);
+            match serde_json::from_value(good.clone().into()) {
+                Ok(next) => cfg = next,
+                Err(_) => {
+                    match previous {
+                        Some(previous) => good.insert(key, previous),
+                        None => good.remove(&key),
+                    };
+                }
+            }
+        }
+    }
+    (cfg, false)
 }
 
 pub fn save(cfg: &Config) -> std::io::Result<()> {
@@ -365,7 +436,12 @@ pub fn save_to(dir: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
     let _guard = SAVE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join("config.json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(cfg).unwrap_or_default())?;
+    let json = serde_json::to_string_pretty(cfg)?;
+    // Flush before the rename: otherwise a power cut can leave an empty file under the final name.
+    let mut file = std::fs::File::create(&tmp)?;
+    std::io::Write::write_all(&mut file, json.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
     std::fs::rename(&tmp, dir.join("config.json"))
 }
 
@@ -382,10 +458,9 @@ mod tests {
     fn defaults_use_lightweight_clip_settings() {
         let cfg = Config::default();
         assert_eq!(cfg.capture_mode, CaptureMode::GamesOnly);
-        assert_eq!(cfg.codec, VideoCodec::H264);
         assert_eq!(cfg.fps, 30);
         assert_eq!(cfg.max_height, 720);
-        assert_eq!(cfg.bitrate_mbps, 2);
+        assert_eq!((cfg.bitrate_mbps, cfg.seconds), (2, 15));
 
         // Defaults must survive `sanitize()` unchanged (loaded configs go through it).
         let mut sanitized = cfg.clone();
@@ -394,10 +469,50 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_forces_h264() {
-        let mut cfg = Config { codec: VideoCodec::Hevc, ..Default::default() };
+    fn buffer_length_is_bounded_by_memory() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(max_seconds_in(4 * GB, 2), MAX_SECONDS);
+        for mbps in [MIN_MBPS, 20, MAX_MBPS] {
+            for budget in [MIN_BUFFER_BYTES, 4 * GB, MAX_BUFFER_BYTES] {
+                let seconds = max_seconds_in(budget, mbps);
+                assert!(seconds >= MIN_BUFFER_SECS && seconds.is_multiple_of(5));
+                assert!(u64::from(seconds) * u64::from(mbps) * 1_000_000 / 8 <= budget);
+            }
+        }
+        let mut cfg = Config { seconds: MAX_SECONDS, bitrate_mbps: MAX_MBPS, ..Default::default() };
         cfg.sanitize();
-        assert_eq!(cfg.codec, VideoCodec::H264);
+        assert_eq!(cfg.seconds, max_seconds(MAX_MBPS));
+        assert!(cfg.seconds < MAX_SECONDS);
+    }
+
+    #[test]
+    fn damaged_config_keeps_valid_settings_and_the_original_file() {
+        let dir = std::env::temp_dir().join(format!("clip-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(load_from(&dir).1.is_none(), "a missing file is a first run, not damage");
+
+        // One field of the wrong type must not take the others down with it.
+        let text = r#"{"fps":"sixty","seconds":45,"share_key":"secret","mic_audio":true,"game_audio":3}"#;
+        std::fs::write(dir.join("config.json"), text).unwrap();
+        let (cfg, warning) = load_from(&dir);
+        assert_eq!((cfg.seconds, cfg.share_key.as_str(), cfg.fps), (45, "secret", Config::default().fps));
+        assert!(cfg.audio_enabled(AudioChannel::Mic) && cfg.audio_enabled(AudioChannel::Game));
+        assert!(warning.is_some());
+        assert_eq!(std::fs::read_to_string(dir.join("config.broken.json")).unwrap(), text);
+
+        let (again, warning) = load_from(&dir);
+        assert!(warning.is_none() && again == cfg, "the file is repaired once");
+
+        // Truncated JSON falls back to defaults, and the file is still kept.
+        std::fs::write(dir.join("config.json"), "{\"seconds\":4").unwrap();
+        assert!(load_from(&dir).1.is_some());
+        assert_eq!(std::fs::read_to_string(dir.join("config.broken.json")).unwrap(), "{\"seconds\":4");
+
+        save_to(&dir, &cfg).unwrap();
+        let (reloaded, warning) = load_from(&dir);
+        assert!(warning.is_none() && reloaded == cfg);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

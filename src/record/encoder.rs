@@ -1,5 +1,5 @@
 //! Hardware video encoder (NVENC / AMF / QuickSync) via Media Foundation.
-//! Accepts GPU NV12 textures directly (no CPU copies) and emits H.264/HEVC packets.
+//! Accepts GPU NV12 textures directly (no CPU copies) and emits H.264 packets.
 
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
@@ -11,7 +11,6 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 
-use crate::config::VideoCodec;
 use crate::log::log;
 
 #[derive(Clone)]
@@ -42,7 +41,9 @@ pub struct Encoder {
     events: IMFMediaEventGenerator,
     _mgr: IMFDXGIDeviceManager,
     pub pending_input: u32,
-    /// SPS/PPS (and VPS for HEVC) extracted from the latest IDR keyframe.
+    /// Frames fed but not output yet.
+    pub in_flight: usize,
+    /// SPS/PPS extracted from the latest IDR keyframe.
     seq_header: Option<Vec<u8>>,
     /// Reused scratch space for the parameter sets of the current keyframe.
     seq_scratch: Vec<u8>,
@@ -51,7 +52,6 @@ pub struct Encoder {
     /// avoids allocating (and zero-filling) a multi-megabyte buffer for every frame.
     out_sample: Option<IMFSample>,
     out_size: u32,
-    codec: VideoCodec,
     pub name: String,
 }
 
@@ -63,23 +63,9 @@ impl Encoder {
         h: u32,
         fps: u32,
         bitrate: u32,
-        codec: VideoCodec,
     ) -> Result<Self> {
         unsafe {
-            let (mft, name, active_codec) = match (codec, find_encoder(luid, codec)) {
-                (VideoCodec::Hevc, Ok((t, n))) => (t, n, VideoCodec::Hevc),
-                (VideoCodec::Hevc, Err(e)) => {
-                    log(&format!("HEVC unavailable ({e}), falling back to H.264"));
-                    let (t, n) = find_encoder(luid, VideoCodec::H264)?;
-                    (t, n, VideoCodec::H264)
-                }
-                (_, res) => {
-                    let (t, n) = res?;
-                    (t, n, VideoCodec::H264)
-                }
-            };
-            let is_hevc = active_codec == VideoCodec::Hevc;
-            let subtype = if is_hevc { MFVideoFormat_HEVC } else { MFVideoFormat_H264 };
+            let (mft, name) = find_encoder(luid)?;
 
             let attrs = mft.GetAttributes()?;
             if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) == 0 {
@@ -127,12 +113,10 @@ impl Encoder {
 
             let ot = MFCreateMediaType()?;
             ot.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            ot.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+            ot.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
             ot.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
             set_video_common(&ot, w, h, fps)?;
-            if !is_hevc {
-                ot.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
-            }
+            ot.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
             mft.SetOutputType(0, &ot, 0)?;
 
             let it = MFCreateMediaType()?;
@@ -160,23 +144,15 @@ impl Encoder {
                 events,
                 _mgr: mgr,
                 pending_input: 0,
+                in_flight: 0,
                 seq_header: None,
                 seq_scratch: Vec::new(),
                 provides_samples: provides,
                 out_sample: None,
                 out_size: info.cbSize.max(4 * 1024 * 1024),
-                codec: active_codec,
                 name,
             })
         }
-    }
-
-    fn is_hevc(&self) -> bool {
-        self.codec == VideoCodec::Hevc
-    }
-
-    pub fn codec_label(&self) -> &'static str {
-        if self.is_hevc() { "HEVC" } else { "H.264" }
     }
 
     /// Drains pending encoder events without blocking.
@@ -267,7 +243,7 @@ impl Encoder {
             // first VCL NAL), so no temporary NAL lists are allocated.
             self.seq_scratch.clear();
             let key = if is_annex_b(&data) {
-                scan_frame(&data, self.is_hevc(), &mut self.seq_scratch)
+                scan_frame(&data, &mut self.seq_scratch)
             } else {
                 clean
             };
@@ -284,8 +260,7 @@ impl Encoder {
                     let same = published.as_deref() == Some(self.seq_scratch.as_slice());
                     let same = if same { " (matching)" } else { "" };
                     log(&format!(
-                        "{} sequence header{same}: in stream {}, published by encoder {}",
-                        self.codec_label(),
+                        "H.264 sequence header{same}: in stream {}, published by encoder {}",
                         hex(&Some(self.seq_scratch.clone())),
                         hex(&published)
                     ));
@@ -293,6 +268,7 @@ impl Encoder {
                 self.seq_header = Some(self.seq_scratch.clone());
             }
             self.last_output = Some(pts);
+            self.in_flight = self.in_flight.saturating_sub(1);
             out.push(Packet { data, pts, key });
         }
         Ok(())
@@ -328,6 +304,7 @@ impl Encoder {
             self.mft.ProcessInput(0, &s, 0)?;
         }
         self.pending_input -= 1;
+        self.in_flight += 1;
         Ok(())
     }
 
@@ -384,13 +361,9 @@ unsafe fn set_video_common(t: &IMFMediaType, w: u32, h: u32, fps: u32) -> Result
     Ok(())
 }
 
-unsafe fn find_encoder(luid: LUID, codec: VideoCodec) -> Result<(IMFTransform, String)> {
-    let subtype = match codec {
-        VideoCodec::H264 => MFVideoFormat_H264,
-        VideoCodec::Hevc => MFVideoFormat_HEVC,
-    };
+unsafe fn find_encoder(luid: LUID) -> Result<(IMFTransform, String)> {
     let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
-    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
+    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
     let mut attrs = None;
     MFCreateAttributes(&mut attrs, 1)?;
     let Some(attrs) = attrs else {
@@ -426,11 +399,7 @@ unsafe fn find_encoder(luid: LUID, codec: VideoCodec) -> Result<(IMFTransform, S
             Err(e) => log(&format!("failed to activate {name}: {e}")),
         }
     }
-    let label = match codec {
-        VideoCodec::H264 => "H.264",
-        VideoCodec::Hevc => "HEVC",
-    };
-    bail!("your GPU has no hardware encoder for {label}")
+    bail!("your GPU has no hardware encoder for H.264")
 }
 
 unsafe fn activate_name(act: &IMFActivate) -> String {
@@ -447,112 +416,41 @@ unsafe fn activate_name(act: &IMFActivate) -> String {
 
 // --- Annex-B helpers ----------------------------------------------------------
 
-/// Single-pass, allocation-free Annex-B NAL iterator. Accepts 3- and 4-byte start codes and trims
-/// the zero padding that belongs to the next start code.
-#[cfg(test)]
-struct Nals<'a> {
-    d: &'a [u8],
-    at: usize,
-}
-
-#[cfg(test)]
-impl<'a> Nals<'a> {
-    fn new(d: &'a [u8]) -> Self {
-        Self { d, at: 0 }
-    }
-}
-
-#[cfg(test)]
-impl<'a> Iterator for Nals<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let d = self.d;
-        while self.at < d.len() {
-            let code = (self.at..d.len().saturating_sub(2)).find(|&i| d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1)?;
-            let start = code + 3;
-            // The NAL ends at the next start code, whose leading zeros are not part of the payload.
-            let next = (start..d.len().saturating_sub(2)).find(|&i| d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1);
-            // Resume at the next start code (not past it): its payload is still to be returned.
-            self.at = next.unwrap_or(d.len());
-            let mut end = next.unwrap_or(d.len());
-            while end > start && d[end - 1] == 0 {
-                end -= 1;
-            }
-            if end > start {
-                return Some(&d[start..end]);
-            }
-        }
-        None
-    }
-}
-
-fn nal_type(n: &[u8], is_hevc: bool) -> u8 {
-    if is_hevc {
-        (n[0] >> 1) & 0x3f
-    } else {
-        n[0] & 0x1f
-    }
-}
-
 /// Starts with an Annex-B start code (`00 00 01` or `00 00 00 01`).
 fn is_annex_b(d: &[u8]) -> bool {
     d.starts_with(&[0, 0, 1]) || d.starts_with(&[0, 0, 0, 1])
 }
 
-/// IDR picture: H.264 NAL 5, HEVC NAL 19 or 20.
-fn is_idr(t: u8, is_hevc: bool) -> bool {
-    if is_hevc {
-        matches!(t, 19 | 20)
-    } else {
-        t == 5
-    }
-}
-
-/// Coded slice NAL: H.264 types 1..=5, HEVC types 0..=31.
-fn is_vcl(t: u8, is_hevc: bool) -> bool {
-    if is_hevc {
-        t <= 31
-    } else {
-        (1..=5).contains(&t)
-    }
-}
-
 /// Scans one Annex-B frame in a single pass: returns whether it holds an IDR picture and appends the
-/// parameter sets (H.264: SPS/PPS; HEVC: VPS/SPS/PPS) to `ps`, start-code prefixed. Stops at the
-/// first VCL NAL, as nothing after the first slice can be a parameter set.
+/// parameter sets (SPS/PPS) to `ps`, start-code prefixed. Stops at the first coded slice, as nothing
+/// after it can be a parameter set.
 ///
-/// Unlike `Nals`, the VCL check happens right after the start code instead of after locating the next
-/// one: a slice payload is megabytes long and only its header byte decides the return value.
-pub(super) fn scan_frame(d: &[u8], is_hevc: bool, ps: &mut Vec<u8>) -> bool {
+/// The slice check happens right after the start code instead of after locating the next one: a
+/// slice payload is megabytes long and only its header byte decides the return value.
+pub(super) fn scan_frame(d: &[u8], ps: &mut Vec<u8>) -> bool {
+    let start_code = |from: usize| {
+        (from..d.len().saturating_sub(2)).find(|&i| d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1)
+    };
     let mut at = 0usize;
-    while at < d.len() {
-        let Some(code) = (at..d.len().saturating_sub(2)).find(|&i| d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1)
-        else {
-            return false;
-        };
+    while let Some(code) = start_code(at) {
         let start = code + 3;
-        if start >= d.len() {
-            return false;
-        }
+        let Some(&header) = d.get(start) else { return false };
         // `00 00 01 00 00 01` leaves an empty NAL between two start codes: no header to inspect.
-        // HEVC TRAIL_N (type 0) starts with a 0x00 byte, so the second byte must be checked too.
-        if d[start] == 0 && d.get(start + 1).copied().unwrap_or(0) == 0 {
+        if header == 0 {
             at = start;
             continue;
         }
-        let t = nal_type(&d[start..], is_hevc);
-        if is_vcl(t, is_hevc) {
-            return is_idr(t, is_hevc);
+        let kind = header & 0x1f;
+        if (1..=5).contains(&kind) {
+            return kind == 5;
         }
-        let next = (start..d.len().saturating_sub(2)).find(|&i| d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1);
+        let next = start_code(start);
         let mut end = next.unwrap_or(d.len());
         // The NAL ends at the next start code, whose leading zeros are not part of the payload.
         while end > start && d[end - 1] == 0 {
             end -= 1;
         }
-        let is_ps = if is_hevc { matches!(t, 32..=34) } else { matches!(t, 7 | 8) };
-        if is_ps && end > start {
+        if matches!(kind, 7 | 8) && end > start {
             ps.extend_from_slice(&[0, 0, 0, 1]);
             ps.extend_from_slice(&d[start..end]);
         }
@@ -565,15 +463,8 @@ pub(super) fn scan_frame(d: &[u8], is_hevc: bool, ps: &mut Vec<u8>) -> bool {
 mod tests {
     use super::*;
 
-    fn nals_of(d: &[u8]) -> Vec<Vec<u8>> {
-        Nals::new(d).map(<[u8]>::to_vec).collect()
-    }
-
     #[test]
-    fn nal_iterator_handles_3_and_4_byte_start_codes() {
-        assert_eq!(nals_of(&[0, 0, 0, 1, 9, 1, 0, 0, 0, 0, 1, 2, 0, 0, 1]), vec![vec![9, 1], vec![2]]);
-        assert!(nals_of(&[]).is_empty());
-        assert!(nals_of(&[1, 2, 3]).is_empty());
+    fn annex_b_accepts_3_and_4_byte_start_codes() {
         assert!(is_annex_b(&[0, 0, 1, 0x65]) && is_annex_b(&[0, 0, 0, 1, 0x65]) && !is_annex_b(&[1, 0, 0]));
     }
 
@@ -584,61 +475,35 @@ mod tests {
         f.extend_from_slice(&[0, 0, 1, 0x65, 0x33]);
         f.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x44]); // after the slice: must not be collected
         let mut ps = Vec::new();
-        assert!(scan_frame(&f, false, &mut ps));
+        assert!(scan_frame(&f, &mut ps));
         assert_eq!(ps, [0, 0, 0, 1, 0x67, 0x11, 0, 0, 0, 1, 0x68, 0x22]);
 
         let p = [0, 0, 0, 1, 0x41, 0x99]; // non-IDR slice
         let mut ps = Vec::new();
-        assert!(!scan_frame(&p, false, &mut ps));
+        assert!(!scan_frame(&p, &mut ps));
         assert!(ps.is_empty());
-    }
-
-    #[test]
-    fn hevc_scan_handles_vps_sps_pps_and_idr_types() {
-        let mut f = vec![0, 0, 0, 1, 0x40, 0x01]; // VPS (32)
-        f.extend_from_slice(&[0, 0, 1, 0x42, 0x01]); // SPS (33)
-        f.extend_from_slice(&[0, 0, 1, 0x44, 0x01]); // PPS (34)
-        f.extend_from_slice(&[0, 0, 1, 0x26, 0x01]); // IDR_W_RADL (19)
-        let mut ps = Vec::new();
-        assert!(scan_frame(&f, true, &mut ps));
-        assert_eq!(ps, [
-            0, 0, 0, 1, 0x40, 0x01,
-            0, 0, 0, 1, 0x42, 0x01,
-            0, 0, 0, 1, 0x44, 0x01,
-        ]);
-
-        let mut ps = Vec::new();
-        assert!(!scan_frame(&[0, 0, 1, 0x02, 0x01], true, &mut ps)); // TRAIL_R (1): not a keyframe
     }
 
     #[test]
     fn scan_frame_skips_empty_zero_padded_nals() {
-        // `00 00 01` directly followed by zero padding and another start code: the NAL is empty.
-        let mut f = vec![0, 0, 1, 0, 0, 0, 1];
-        f.extend_from_slice(&[0x26, 0x01]); // HEVC IDR_W_RADL (19)
-        let mut ps = Vec::new();
-        assert!(scan_frame(&f, true, &mut ps));
-        assert!(ps.is_empty());
-
-        // HEVC TRAIL_N (type 0) has a 0x00 header byte: it is a real NAL, not padding.
-        let mut f = vec![0, 0, 1, 0, 0];
-        f.extend_from_slice(&[0, 0, 1, 0x00, 0x01]);
-        let mut ps = Vec::new();
-        assert!(!scan_frame(&f, true, &mut ps));
-        assert!(ps.is_empty());
-
-        // Same padding shape before an IDR: the empty NAL must not hide the VCL NAL that follows.
-        let mut f = vec![0, 0, 1, 0, 0];
-        f.extend_from_slice(&[0, 0, 1, 0x26, 0x01]);
-        let mut ps = Vec::new();
-        assert!(scan_frame(&f, true, &mut ps));
+        // `00 00 01` directly followed by zero padding and another start code: the NAL is empty and
+        // must not hide the slice that follows.
+        for padding in [&[0u8, 0, 1, 0, 0, 0, 1][..], &[0, 0, 1, 0, 0, 0, 0, 1]] {
+            let mut ps = Vec::new();
+            assert!(scan_frame(&[padding, &[0x65, 0x33]].concat(), &mut ps));
+            assert!(!scan_frame(&[padding, &[0x41, 0x99]].concat(), &mut ps));
+            assert!(ps.is_empty());
+        }
+        for truncated in [&[][..], &[0, 0, 1], &[1, 2, 3]] {
+            assert!(!scan_frame(truncated, &mut Vec::new()));
+        }
     }
 
     #[test]
     #[ignore = "micro-benchmark"]
     fn perf_bench_scan_frame() {
-        let mut frame = vec![0, 0, 0, 1, 0x40, 0x01, 0, 0, 1, 0x42, 0x01, 0, 0, 1, 0x44, 0x01];
-        frame.extend_from_slice(&[0, 0, 1, 0x02, 0x01]); // HEVC TRAIL_R (1)
+        let mut frame = vec![0, 0, 0, 1, 0x67, 0x11, 0, 0, 1, 0x68, 0x22];
+        frame.extend_from_slice(&[0, 0, 1, 0x41, 0x99]); // non-IDR slice
         frame.resize(frame.len() + 128 * 1024, 0x5A);
 
         let mut ps = Vec::with_capacity(64);
@@ -647,7 +512,7 @@ mod tests {
         let mut idrs = 0usize;
         for _ in 0..iters {
             ps.clear();
-            if scan_frame(&frame, true, &mut ps) {
+            if scan_frame(&frame, &mut ps) {
                 idrs += 1;
             }
         }

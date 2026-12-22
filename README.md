@@ -2,7 +2,7 @@
 
 Lightweight Windows instant-replay recorder.
 
-Captures in RAM on GPU (DXGI Desktop Duplication -> D3D11 NV12 -> Media Foundation H.264/HEVC) and saves the last seconds on hotkey press.
+Captures in RAM on GPU (DXGI Desktop Duplication -> D3D11 NV12 -> Media Foundation H.264) and saves the last seconds on hotkey press.
 
 ## Build
 

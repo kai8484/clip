@@ -1,4 +1,4 @@
-//! Tauri-agnostic application runtime: the state every UI shell drives, the background threads
+//! UI-agnostic application runtime: the state every UI shell drives, the background threads
 //! that keep it current, and the domain operations the shell's commands delegate to.
 //!
 //! The only channel to a UI is [`AppSink`]: the shell decides how state, config, clip and update
@@ -49,6 +49,8 @@ pub trait AppSink: Send + Sync + 'static {
     fn emit_clips_changed(&self);
     fn emit_clip_upload_state(&self, ev: ClipUploadStateEvent);
     fn emit_update_status(&self, status: update::UpdateStatus);
+    /// Something the user asked for failed outside any UI action (e.g. a save by hotkey).
+    fn emit_error(&self, message: String);
     fn sync_tray(&self, state: &RecorderState, cfg: &Config);
     /// Shells that support automatic handoff report their live tray visibility.
     fn update_in_background(&self) -> Option<bool> {
@@ -493,9 +495,12 @@ impl SharedApp {
             Event::Error(e) => self.patch(|st| st.error = Some(e)),
             Event::SaveFailed(e) => {
                 log(&format!("save failed: {e}"));
+                self.play_save_cue(sound::play_failed);
+                self.sink().emit_error(format!("Clip not saved: {e}"));
                 return;
             }
             Event::Saved(_) => {
+                self.play_save_cue(sound::play_saved);
                 self.refresh_clips_count();
                 self.emit_state();
                 self.emit_clips_changed();
@@ -503,6 +508,18 @@ impl SharedApp {
             }
         }
         self.emit_state();
+    }
+
+    /// Reports how a save ended. The user is usually in a fullscreen game, so sound is the only
+    /// feedback they get: it plays once the outcome is known, never on the key press.
+    fn play_save_cue(&self, play: fn(u32)) {
+        let (on, volume) = {
+            let st = self.lock();
+            (st.cfg.sound_on_save, st.cfg.sound_volume)
+        };
+        if on {
+            play(volume);
+        }
     }
 
     /// Mutates the state under one lock and pushes the result to the tray.
@@ -585,11 +602,16 @@ impl SharedApp {
         Ok((st.cfg.share_url.clone(), st.cfg.share_key.clone()))
     }
 
+    /// Storage stats. `check_links` also drops cached links whose shared clip is gone, which is only
+    /// worth its requests when they may have changed elsewhere, not after every upload from here.
     /// # Errors
     /// Fails when the share target is unset or the Worker request fails.
-    pub fn get_r2_stats(&self) -> Result<R2Stats, String> {
+    pub fn get_r2_stats(&self, check_links: bool) -> Result<R2Stats, String> {
         let (share_url, share_key) = self.require_share_target()?;
         let stats = share::fetch_r2_stats(&share_url, &share_key)?;
+        if !check_links {
+            return Ok(stats);
+        }
         let shares = self.lock().shares.clone();
         let app = self.clone();
         // Keep the storage panel responsive even for a large upload history.
@@ -789,6 +811,7 @@ impl SharedApp {
         let new_path = library::rename_clip(&old_path, new_name)?;
         let new_path = canonicalize_plain(&new_path).unwrap_or(new_path);
         migrate_thumb_cache(&old_meta, &old_png, &new_path);
+        crate::scrub_cache::migrate_scrub_cache(&old_path, &new_path);
         share.rename_share(&old_path, &new_path);
         share.thumbs.forget(&old_path);
         let entry = share
@@ -814,9 +837,8 @@ impl SharedApp {
         // `replace` rewrites the clip in place; otherwise the trimmed copy gets a free `_trim` name.
         let dst = crate::trim::trimmed_copy_path(&clip_path);
         let out = crate::trim::trim_clip(&clip_path, &dst, start_ms, end_ms, replace, on_progress)?;
-        // The source bytes changed either way (in place, or the clip is the new file), so its
-        // cached cover and metadata are stale.
-        share.forget_thumb(&clip_path);
+        // `out` holds new bytes: a replaced clip, or a copy that may reuse the name of an older one.
+        // A copied clip's source is untouched and keeps its cover and scrub frames.
         share.forget_thumb(&out);
         if replace {
             discard_share(&share, &clip_path);
@@ -830,16 +852,25 @@ impl SharedApp {
         Ok(entry)
     }
 
+    /// Moves clips to the Recycle Bin. With `delete_online` their shared copies are deleted first: if
+    /// that fails the clip is kept, so its link is never left online with no way to remove it.
+    /// Without it, shared links keep working and stay remembered in case the file is restored.
     #[must_use]
-    pub fn delete_clips(&self, paths: Vec<String>) -> DeleteClipsResult {
+    pub fn delete_clips(&self, paths: Vec<String>, delete_online: bool) -> DeleteClipsResult {
         let (output_dir, share) = self.share_ctx();
         let mut result = DeleteClipsResult { deleted: Vec::new(), failed: Vec::new() };
         for raw in paths {
-            let recycled = resolve_clip_in_dir(&output_dir, &raw)
-                .and_then(|clip| library::recycle(&clip).map(|()| clip).map_err(|e| e.to_string()));
+            let recycled = resolve_clip_in_dir(&output_dir, &raw).and_then(|clip| {
+                if let Some(record) = share.online_copy(&clip).filter(|_| delete_online) {
+                    share::delete_r2_clip(&share.share_url, &share.share_key, &record.slug)
+                        .map_err(|e| format!("Its shared copy could not be deleted, so the clip was kept. {e}"))?;
+                    let _ = share.take_share(&clip);
+                }
+                library::recycle(&clip).map(|()| clip).map_err(|e| e.to_string())
+            });
             match recycled {
                 Ok(clip) => {
-                    share.forget_clip(&clip);
+                    share.forget_thumb(&clip);
                     result.deleted.push(raw);
                 }
                 Err(error) => result.failed.push(DeleteClipFailure::new(raw, error)),
@@ -975,16 +1006,6 @@ impl SharedApp {
         self.lock().updates.status.clone()
     }
 
-    /// Downloads, verifies and installs the pending update. Blocking: call it off the UI thread.
-    /// # Errors
-    /// Fails when no update is available, one is already in flight, or it cannot be installed.
-    pub fn apply_update_blocking(
-        &self,
-        current_exe: &Path,
-    ) -> Result<update::UpdateStatus, String> {
-        self.apply_update(self.begin_update_download()?, |info| update::download_and_apply_update(current_exe, info, false))
-    }
-
     fn auto_restart(&self, info: &update::UpdateInfo) -> Result<String, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let bytes = update::download_verified(info, false)?;
@@ -1040,23 +1061,6 @@ impl SharedApp {
             Ok(_) => Ok(status),
             Err(e) => Err(e),
         }
-    }
-
-    /// Claims the update manager for the pending download.
-    fn begin_update_download(&self) -> Result<update::UpdateInfo, String> {
-        let mut st = self.lock();
-        if st.setup_pending {
-            return Err("Finish setting up clip first.".into());
-        }
-        if st.updates.busy {
-            return Err("An update is already in progress.".into());
-        }
-        let Some(info) = st.updates.info.clone() else {
-            return Err("No update is available yet.".into());
-        };
-        st.updates.busy = true;
-        st.updates.status.state = update::UpdateState::Downloading;
-        Ok(info)
     }
 
     fn emit_update_status(&self) {

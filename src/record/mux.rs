@@ -538,10 +538,13 @@ mod tests {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
     }
 
-    unsafe fn hevc_blob(seq: &[u8]) -> Vec<u8> {
+    /// SPS and PPS of a 720p clip.
+    const H264_HEADER: &str = "000000016764041facd1405005bbff000100014202020280000003008000001e47844232c00000000168ee3c80";
+
+    unsafe fn h264_blob(seq: &[u8]) -> Vec<u8> {
         let t = MFCreateMediaType().unwrap();
         t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).unwrap();
-        t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_HEVC).unwrap();
+        t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264).unwrap();
         t.SetUINT64(&MF_MT_FRAME_SIZE, (1280u64 << 32) | 720).unwrap();
         t.SetUINT64(&MF_MT_FRAME_RATE, (1u64 << 32) | 30).unwrap();
         t.SetUINT32(&MF_MT_INTERLACE_MODE, 2).unwrap();
@@ -562,16 +565,16 @@ mod tests {
         let path = dir.join("clip_2026-01-02_03-04-05.mp4");
         drop(OpenOptions::new().write(true).create_new(true).open(&path).unwrap());
 
-        // Sequence header from a real AMD HEVC stream (see the recorder log).
-        let seq = hex("0000000140010c01ffff016000000300b0000003000003005d2c0900000001420101016000000300b0000003000003005da00280802d172e490a564b8ffc00040005a808080820000003002000000303d880000000014401e0f7c04c90");
+        // Sequence header from a real AMD stream (see the recorder log).
+        let seq = hex(H264_HEADER);
         let frame = |pts: i64, key: bool| {
             let mut d = seq.clone();
-            d.extend_from_slice(&[0, 0, 0, 1, if key { 0x26 } else { 0x02 }, 0x01, 0xaf, 0x09, 0x40]);
+            d.extend_from_slice(&[0, 0, 0, 1, if key { 0x65 } else { 0x41 }, 0x88, 0xaf, 0x09, 0x40]);
             Packet { data: d.into(), pts, key }
         };
         let job = Job {
             path: path.clone(),
-            video_type: unsafe { hevc_blob(&seq) },
+            video_type: unsafe { h264_blob(&seq) },
             packets: vec![frame(0, true), frame(333_333, false)],
             base: 0,
             frame_dur: 333_333,
@@ -642,14 +645,14 @@ mod tests {
         let path = dir.join("bench_30s.mp4");
         drop(OpenOptions::new().write(true).create_new(true).open(&path).unwrap());
 
-        // Real HEVC parameter sets (see the recorder log) so the sink writer accepts the stream.
-        let seq = hex("0000000140010c01ffff016000000300b0000003000003005d2c0900000001420101016000000300b0000003000003005da00280802d172e490a564b8ffc00040005a808080820000003002000000303d880000000014401e0f7c04c90");
+        // Real H.264 parameter sets (see the recorder log) so the sink writer accepts the stream.
+        let seq = hex(H264_HEADER);
         let frames = (FPS * SECS) as usize;
         let mut packets = Vec::with_capacity(frames);
         for i in 0..frames {
             let key = i % (FPS as usize * 2) == 0;
             let mut d = seq.clone();
-            d.extend_from_slice(&[0, 0, 0, 1, if key { 0x26 } else { 0x02 }, 0x01, 0xaf, 0x09, 0x40]);
+            d.extend_from_slice(&[0, 0, 0, 1, if key { 0x65 } else { 0x41 }, 0x88, 0xaf, 0x09, 0x40]);
             // Trailing zero bytes are legal Annex B stuffing; they give the packets a realistic
             // size so the benchmark moves a clip-sized amount of data.
             d.resize(seq.len() + if key { 16 << 10 } else { 4 << 10 }, 0);
@@ -660,7 +663,7 @@ mod tests {
         assert_eq!(audio.is_some(), active);
         let job = Job {
             path: path.clone(),
-            video_type: unsafe { hevc_blob(&seq) },
+            video_type: unsafe { h264_blob(&seq) },
             packets,
             base: 0,
             frame_dur: FRAME_DUR,
@@ -678,7 +681,7 @@ mod tests {
 
         let size = std::fs::metadata(&path).unwrap().len();
         assert!(size > 1_000_000, "benchmark clip must hold real data");
-        assert_eq!(crate::trim::probe_timeline(&path).unwrap().has_audio, active);
+        assert_eq!(crate::trim::ClipPlayerReader::open_scaled(&path, crate::trim::PLAYER_MAX_WIDTH).unwrap().has_audio(), active);
         println!(
             "BENCH mux_flush active={active}: 30s@60fps={size}B mux={mux_ms:.3}ms faststart={fast_ms:.3}ms total={:.3}ms",
             mux_ms + fast_ms

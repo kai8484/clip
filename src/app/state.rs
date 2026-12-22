@@ -137,10 +137,6 @@ impl FrontendConfig {
         self.share_key_present.is_present()
     }
 
-    pub fn set_has_share_key(&mut self, present: bool) {
-        self.share_key_present = if present { ShareKeyPresence::Present } else { ShareKeyPresence::Absent };
-    }
-
     #[must_use]
     pub fn audio_enabled(&self, channel: AudioChannel) -> bool {
         self.audio_channels.contains(channel)

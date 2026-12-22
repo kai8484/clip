@@ -127,6 +127,7 @@ struct Endpoint {
     host: String,
     port: u16,
     origin: String,
+    /// Empty, or a path that starts with `/` and does not end with one.
     base_path: String,
 }
 
@@ -158,7 +159,9 @@ impl Endpoint {
         }
         let scheme = if https { "https" } else { "http" };
         let origin = if port == default_port(https) { format!("{scheme}://{host}") } else { format!("{scheme}://{host}:{port}") };
-        Ok(Self { https, host: bare.to_string(), port, origin, base_path: raw_path.trim_end_matches('/').to_string() })
+        let path = raw_path.trim_matches('/');
+        let base_path = if path.is_empty() { String::new() } else { format!("/{path}") };
+        Ok(Self { https, host: bare.to_string(), port, origin, base_path })
     }
 
     /// `origin` plus the path prefix: the root every share URL is built from.
@@ -905,10 +908,32 @@ impl ShareStore {
         removed
     }
 
-    /// The Worker's video HEAD checks R2 directly, including its expiry policy.
+    /// The record of `path` on this share target, even if the file changed since it was uploaded.
+    pub fn get_for_base(&self, path: &Path, base_url: &str) -> Option<ShareRecord> {
+        self.records().get(&share_record_key(path)).filter(|rec| same_base(&rec.base_url, base_url)).cloned()
+    }
+
+    /// Drops records whose shared clip is gone. One listing clears nearly all of them; only slugs it
+    /// does not mention (uploaded with another key, or a Worker that cannot list yet) are checked one
+    /// by one. The video HEAD reads R2 directly, including its expiry policy.
     pub(crate) fn reconcile(&self, base: &str, key: &str) -> Res<usize> {
+        #[derive(Deserialize)]
+        struct Listing {
+            slugs: std::collections::HashSet<String>,
+        }
+        if !self.with_records(|records| records.values().any(|r| same_base(&r.base_url, base))) {
+            return Ok(0);
+        }
         let worker = Worker::connect(base, key)?;
+        let reply = worker.send(w!("GET"), ADMIN_CLIPS_PATH, &[], Body::Empty)?;
+        let listed = Some(reply)
+            .filter(Reply::ok)
+            .and_then(|reply| serde_json::from_str::<Listing>(&reply.body).ok())
+            .map_or_else(Default::default, |listing| listing.slugs);
         self.prune_missing(base, |slug| {
+            if listed.contains(slug) {
+                return Ok(false);
+            }
             let slug = path_id(slug, "Clip slug")?;
             let reply = worker.send(w!("HEAD"), &format!("/{slug}.mp4"), &[], Body::Empty)?;
             match reply.status {
@@ -1116,6 +1141,11 @@ mod tests {
             normalize_base_url("http://127.0.0.1:8787/").unwrap(),
             "http://127.0.0.1:8787"
         );
+        // A path prefix stays a path: it must never be glued onto the host name.
+        for raw in ["https://example.com/clips", "example.com/clips/", "https://example.com//clips//"] {
+            assert_eq!(normalize_base_url(raw).unwrap(), "https://example.com/clips");
+        }
+        assert_eq!(normalize_base_url("http://localhost:8787/a/b").unwrap(), "http://localhost:8787/a/b");
         assert!(normalize_base_url("http://clips.example.com").is_err());
         assert!(normalize_base_url("").is_err());
     }

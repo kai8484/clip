@@ -66,22 +66,27 @@ class MockBucket {
 
   async put(key, value, options = {}) {
     const onlyIf = options.onlyIf;
+    this.beforePut?.(key);
+    if (onlyIf?.etagMatches && this.objects.get(key)?.etag !== onlyIf.etagMatches) {
+      return null;
+    }
     if (onlyIf?.etagDoesNotMatch === "*" && this.objects.has(key)) {
       return null;
     }
     const bytes = await consume(value);
-    const previous = this.objects.get(key);
+    this.writes = (this.writes || 0) + 1;
     this.objects.set(key, {
       bytes,
       uploaded: new Date(),
       httpMetadata: options.httpMetadata || {},
       customMetadata: options.customMetadata || {},
-      etag: previous ? previous.etag : `"etag-${this.objects.size + 1}-${bytes.byteLength}"`,
+      etag: `"etag-${this.writes}-${bytes.byteLength}"`,
     });
     return this.summary(key);
   }
 
   async get(key /*, options */) {
+    if (this.failReads?.has(key)) throw new Error("R2 internal error");
     const stored = this.objects.get(key);
     if (!stored) return null;
     return this.body(key, stored);
@@ -1078,5 +1083,88 @@ test("the invites object is not publicly routable", async () => {
   for (const path of ["/_meta/invites.json", "/_meta/settings.json", "/_meta", "/invites.json"]) {
     const res = await get(bucket, path);
     assert.equal(res.status, 404, `${path} must 404`);
+  }
+});
+
+test("scheduled() deletes nothing while the policy or invites cannot be read", async () => {
+  for (const key of [SETTINGS_KEY, INVITES_KEY]) {
+    const bucket = new MockBucket();
+    await upload(bucket, "keep", mp4Body());
+    await setTtl(bucket, 0);
+    await createInvite(bucket, { label: "Ada", ttlSeconds: DAY });
+    bucket.setAgeSeconds("keep.mp4", 300 * DAY);
+    bucket.failReads = new Set([key]);
+    await assert.rejects(worker.scheduled({}, makeEnv(bucket)));
+    assert.ok(bucket.objects.has("keep.mp4"), `${key} read failure must not expire clips`);
+    assert.equal((await get(bucket, "/keep.mp4")).status, 503);
+    bucket.failReads = null;
+    await worker.scheduled({}, makeEnv(bucket));
+    assert.ok(bucket.objects.has("keep.mp4"));
+  }
+});
+
+test("corrupt state is never replaced by defaults", async () => {
+  const bucket = new MockBucket();
+  await upload(bucket, "keep", mp4Body());
+  bucket.setAgeSeconds("keep.mp4", 300 * DAY);
+  await bucket.put(SETTINGS_KEY, "{");
+  await assert.rejects(worker.scheduled({}, makeEnv(bucket)));
+  assert.ok(bucket.objects.has("keep.mp4"));
+  // The owner can repair the policy from the app.
+  assert.equal((await setTtl(bucket, 0)).status, 200);
+  assert.equal((await get(bucket, "/keep.mp4")).status, 200);
+});
+
+test("a failed invite read never erases existing friends", async () => {
+  const bucket = new MockBucket();
+  await createInvite(bucket, { label: "Ada" });
+  const before = bucket.rawJson(INVITES_KEY);
+  bucket.failReads = new Set([INVITES_KEY]);
+  const res = await adminFetch(bucket, "/admin/invites", { method: "POST", body: { label: "Bob" } });
+  assert.equal(res.status, 503);
+  assert.equal(bucket.rawJson(INVITES_KEY), before);
+});
+
+test("concurrent invite changes do not undo each other", async () => {
+  const bucket = new MockBucket();
+  const ada = await createInvite(bucket, { label: "Ada" });
+  const bob = await createInvite(bucket, { label: "Bob" });
+  // Revoke Ada between Bob's read and write.
+  let raced = false;
+  bucket.beforePut = (key) => {
+    if (key !== INVITES_KEY || raced) return;
+    raced = true;
+    const list = JSON.parse(bucket.rawJson(INVITES_KEY));
+    list.friends = list.friends.filter((friend) => friend.id !== ada.id);
+    const stored = bucket.objects.get(INVITES_KEY);
+    stored.bytes = new TextEncoder().encode(JSON.stringify(list));
+    stored.etag = '"raced"';
+  };
+  assert.equal((await setTtlAs(bucket, bob.token, HOUR)).status, 200);
+  const { friends } = JSON.parse(bucket.rawJson(INVITES_KEY));
+  assert.deepEqual(friends.map((f) => [f.label, f.ttlSeconds]), [["Bob", HOUR]]);
+});
+
+test("GET /admin/clips lists only the caller's playable clips", async () => {
+  const bucket = new MockBucket();
+  const friend = await createInvite(bucket, { label: "Ada", ttlSeconds: 0 });
+  await upload(bucket, "mine", mp4Body());
+  await upload(bucket, "expired", mp4Body());
+  bucket.setAgeSeconds("expired.mp4", 30 * DAY);
+  await uploadAs(bucket, friend.token, "theirs", mp4Body());
+  const list = async (token) =>
+    (await (await adminFetch(bucket, "/admin/clips", { token })).json()).slugs;
+  assert.deepEqual(await list(UPLOAD_KEY), ["mine"]);
+  assert.deepEqual(await list(friend.token), ["theirs"]);
+  assert.equal((await adminFetch(bucket, "/admin/clips", { token: "nope" })).status, 401);
+});
+
+test("a deleted clip stops being served at once, without any edge cache", async () => {
+  const bucket = new MockBucket();
+  await upload(bucket, "gone", mp4Body());
+  assert.equal((await get(bucket, "/gone.mp4")).status, 200);
+  await adminFetch(bucket, "/admin/clips/gone", { method: "DELETE" });
+  for (const path of ["/gone", "/gone.mp4", "/gone.png"]) {
+    assert.equal((await get(bucket, path)).status, 404);
   }
 });

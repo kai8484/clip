@@ -36,6 +36,7 @@ pub fn create(
     h: AppHandle<ShellView>,
     state: &RecorderState,
     cfg: &Config,
+    scrub_builder: std::sync::Arc<clip::scrub_cache::ScrubBuilder>,
 ) -> Result<Tray, Box<dyn std::error::Error>> {
     let img = image::load_from_memory(include_bytes!("../../assets/icon/tray32.png"))?.into_rgba8();
     let (w, height) = img.dimensions();
@@ -50,6 +51,7 @@ pub fn create(
         // Run recorder and shutdown actions on the thread that acquired the instance mutex.
         let core = core.clone();
         let window = h.clone();
+        let scrub_builder = scrub_builder.clone();
         h.update(move |shell, _| {
             let id = match event {
                 TrayEvent::Activate { .. } => "open",
@@ -57,7 +59,10 @@ pub fn create(
                 _ => return,
             };
             match id {
-                "open" => window.open(),
+                "open" => {
+                    window.open();
+                    scrub_builder.wake();
+                }
                 "save" => core.trigger_save(),
                 "folder" => core.open_folder(),
                 "record" if !core.setup_pending() => {
@@ -72,6 +77,7 @@ pub fn create(
                 }
                 "exit" if core.lock().running => {
                     window.open();
+                    scrub_builder.wake();
                     shell.confirm(crate::modals::ConfirmAction::Quit);
                 }
                 "exit" => core.shutdown_core(),

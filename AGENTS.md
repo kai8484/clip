@@ -62,6 +62,7 @@ This file defines the UI/UX and visual design principles for `clip` across its R
 
 - **Right control for the job**:
   - 2–6 discrete choices → segmented button group.
+  - Numeric setting with a few useful values (clip length, bitrate) → segmented presets; grey out values that do not fit.
   - Continuous numeric setting → slider with track fill + right-aligned tabular readout.
   - On/off switch → toggle (`40×22px`, or the `34×18px` small variant in the status bar).
 - **Make behavior obvious without hunting**:
@@ -105,7 +106,7 @@ This file defines the UI/UX and visual design principles for `clip` across its R
 ### Local Data & Clips
 - Config lives at `../data/config.json` (not `%APPDATA%`).
 - App clips live in `../clips/clip_*.mp4`.
-- Avoid `C:\Users\<user>\Videos`: it contains HEVC clips that fail without an HEVC decoder.
+- Avoid `C:\Users\<user>\Videos`: it contains clips this PC has no decoder for.
 
 ### Cloudflare Worker (`worker/`)
 - Upload endpoint is `PUT /upload/{slug}.mp4` (not `PUT /{slug}.mp4`).

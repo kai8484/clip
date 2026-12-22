@@ -306,10 +306,11 @@ fn write_error(verb: &str, dir: &Path, error: &std::io::Error) -> String {
 /// default one otherwise.
 fn load_or_create_config(data_dir: &Path, clips_dir: &Path) -> Result<Config, String> {
     let path = data_dir.join("config.json");
-    let mut config = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|json| serde_json::from_str(json.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or_else(|| Config { output_dir: clips_dir.to_path_buf(), ..Config::default() });
+    let fallback = Config { output_dir: clips_dir.to_path_buf(), ..Config::default() };
+    let mut config = match std::fs::read(&path) {
+        Ok(bytes) => config::parse(&String::from_utf8_lossy(&bytes), fallback).0,
+        Err(_) => fallback,
+    };
     config.sanitize();
     if !path.is_file() {
         config::save_to(data_dir, &config)

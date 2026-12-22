@@ -181,7 +181,7 @@ fn test_mic() -> i32 {
 fn test_mode(args: &[String]) -> i32 {
     let wait: u64 = args.first().and_then(|s| s.parse().ok()).unwrap_or(8);
     let dir = args.get(1).map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let mut cfg = crate::config::load();
+    let mut cfg = crate::config::load().0;
     cfg.output_dir = dir;
     cfg.sound_on_save = false;
     // Headless test runs are not inside a game: record the screen unless "games" is asked for.

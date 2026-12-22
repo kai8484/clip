@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
 use clip::app::hotkeys::WM_HOTKEY_SUSPEND;
 use clip::app::keys::{hotkey_name, pressed_key};
 use clip::config::{
-    self, AudioChannel, CaptureMode, Config, GlobalAction, MAX_MBPS, MAX_SECONDS, MIN_MBPS,
+    self, AudioChannel, CaptureMode, Config, GlobalAction,
 };
 fn estimate_clip_size(cfg: &FrontendConfig) -> String {
     let audio_mbps = if !cfg.audio_channels.is_empty() {
@@ -101,6 +101,49 @@ fn choice(name: &str, labels: &[&str], selected: usize, set: fn(&mut Config, usi
         move |s: &mut ShellView, i| s.commit(move |c| set(c, i)),
     ))
 }
+/// Buttons for the usual values of a setting. A value set outside them gets its own button,
+/// so the current setting always shows.
+fn presets(
+    name: &str,
+    options: &[u32],
+    current: u32,
+    text: fn(u32) -> String,
+    fits: impl Fn(u32) -> bool,
+    set: fn(&mut Config, u32),
+) -> El {
+    let values = with_current(options, current);
+    let labels: Vec<String> = values.iter().map(|v| text(*v)).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let selected = values.iter().position(|v| *v == current).unwrap_or(0);
+    let enabled = values.clone();
+    card(name).child(widgets::segmented_control_with(
+        &labels,
+        selected,
+        move |i| fits(enabled[i]),
+        move |s: &mut ShellView, i| {
+            let v = values[i];
+            s.commit(move |c| set(c, v))
+        },
+    ))
+}
+fn with_current(options: &[u32], current: u32) -> Vec<u32> {
+    let mut values = options.to_vec();
+    if let Err(i) = values.binary_search(&current) {
+        values.insert(i, current);
+    }
+    values
+}
+fn fmt_length(s: u32) -> String {
+    match (s / 60, s % 60) {
+        (0, s) => format!("{s}s"),
+        (m, 0) => format!("{m}m"),
+        (m, s) => format!("{m}m {s}s"),
+    }
+}
+/// Right-aligned in a fixed width, so the slider beside it stays put while dragging.
+fn percent(value: u32) -> El {
+    row().w(36.).child(el().grow(1.)).child(label(format!("{value}%")))
+}
 fn range(
     disabled: bool,
     width: f32,
@@ -110,7 +153,7 @@ fn range(
     step: u32,
     set: fn(&mut Config, u32),
 ) -> El {
-    widgets::slider_with_state(
+    widgets::slider(
         width,
         (value as f32 - min as f32) / (max - min) as f32,
         disabled,
@@ -290,26 +333,23 @@ impl ShellView {
             left = left.child(label(n))
         }
         left = left
-            .child(
-                card("Clip length")
-                    .child(range(false, 145., c.seconds, 5, MAX_SECONDS, 5, |c, v| {
-                        c.seconds = v
-                    }))
-                    .child(label(clip::ui_kit::theme::fmt_secs(c.seconds))),
-            )
-            .child(
-                card("Bitrate")
-                    .child(range(
-                        false,
-                        145.,
-                        c.bitrate_mbps,
-                        MIN_MBPS,
-                        MAX_MBPS,
-                        1,
-                        |c, v| c.bitrate_mbps = v,
-                    ))
-                    .child(label(format!("{} Mbps", c.bitrate_mbps))),
-            )
+            // The replay buffer lives in RAM, so length and bitrate limit each other.
+            .child(presets(
+                "Clip length",
+                &[15, 30, 60, 120, 300],
+                c.seconds,
+                fmt_length,
+                |v| v <= config::max_seconds(c.bitrate_mbps),
+                |c, v| c.seconds = v,
+            ))
+            .child(presets(
+                "Bitrate (Mbps)",
+                &[2, 4, 8, 16, 30, 50],
+                c.bitrate_mbps,
+                |v| v.to_string(),
+                |v| c.seconds <= config::max_seconds(v),
+                |c, v| c.bitrate_mbps = v,
+            ))
             .child(choice(
                 "Frame rate",
                 &["30", "60", "120"],
@@ -379,7 +419,7 @@ impl ShellView {
                         1,
                         set,
                     ))
-                    .child(label(format!("{vol}%")))
+                    .child(percent(vol))
                     .child(widgets::toggle_switch(
                         c.audio_enabled(ch),
                         true,
@@ -441,7 +481,7 @@ impl ShellView {
                     .child(range(!c.sound_on_save, 110., vol, 0, 100, 1, |c, v| {
                         c.sound_volume = v
                     }))
-                    .child(label(format!("{vol}%")))
+                    .child(percent(vol))
                     .child(sized_button(
                         "Test",
                         Secondary,
@@ -565,5 +605,18 @@ impl ShellView {
                 0,
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_value_outside_the_presets_gets_its_own_button() {
+        assert_eq!(with_current(&[15, 30, 60], 30), [15, 30, 60]);
+        assert_eq!(with_current(&[15, 30, 60], 5), [5, 15, 30, 60]);
+        assert_eq!(with_current(&[15, 30, 60], 45), [15, 30, 45, 60]);
+        assert_eq!([5, 60, 90, 3600].map(fmt_length), ["5s", "1m", "1m 30s", "60m"]);
     }
 }

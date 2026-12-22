@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod clips_view;
 mod cloudflare_view;
+mod media;
 mod modals;
 mod player_view;
 mod settings_view;
@@ -57,12 +58,15 @@ impl AppSink for RuneSink {
     fn emit_clip_upload_state(&self, ev: ClipUploadStateEvent) {
         self.0.update(move |s, _| {
             if s.clips.upload(ev) {
-                s.refresh_cloud()
+                s.refresh_cloud(false)
             }
         })
     }
     fn emit_update_status(&self, status: update::UpdateStatus) {
         self.0.update(move |s, _| s.update = Some(status))
+    }
+    fn emit_error(&self, message: String) {
+        self.0.update(move |s, _| s.error = Some(message))
     }
     fn sync_tray(&self, state: &RecorderState, cfg: &Config) {
         let (tip, menu) = tray::presentation(state, cfg);
@@ -106,6 +110,10 @@ fn main() {
         .on_close(|s, _| {
             s.cancel_capture();
             s.close_media();
+            if let Some(builder) = &s.scrub_builder {
+                builder.set_modal_active(false, None);
+                builder.note_hidden();
+            }
             s.max_height.take();
             if let Some(core) = &s.core {
                 core.release_idle_gpu();
@@ -204,7 +212,7 @@ fn main() {
         });
     }
 
-    let cfg = config::load();
+    let (cfg, config_warning) = config::load();
     let background = std::env::args().any(|a| a == "--background");
 
     let (ev_tx, ev_rx) = mpsc::channel();
@@ -238,7 +246,11 @@ fn main() {
     });
 
     let state = core.state_snapshot();
-    let tray = tray::create(core.clone(), handle.clone(), &state, &cfg)
+    let visible = handle.clone();
+    let scrub_builder = Arc::new(clip::scrub_cache::ScrubBuilder::new(Arc::new(move || {
+        visible.is_visible()
+    })));
+    let tray = tray::create(core.clone(), handle.clone(), &state, &cfg, scrub_builder.clone())
         .map_err(|e| log(&format!("tray icon error: {e}")))
         .ok();
     let app = if tray.is_some() {
@@ -251,10 +263,11 @@ fn main() {
     } else {
         app
     };
-    let mut shell = ShellView::new(core.clone(), handle.clone(), state, tray);
+    let mut shell = ShellView::new(core.clone(), handle.clone(), state, tray, scrub_builder.clone());
+    shell.error = config_warning;
     shell.refresh();
     // Fetch R2 stats once at startup when configured; headless tooling shells are skipped.
-    shell.refresh_cloud();
+    shell.refresh_cloud(true);
     let app = app.with_state(shell);
     if let Some(ev) = show_event {
         let ev = ev.0 as usize;
@@ -267,7 +280,8 @@ fn main() {
                 if exiting.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                handle.open()
+                handle.open();
+                scrub_builder.wake();
             }
         });
     }
@@ -279,7 +293,10 @@ fn main() {
         let rec = Recorder::start(cfg.clone(), make_notify(notify_tx));
         core.lock().rec = Some(rec);
     }
-    std::thread::spawn(prune_thumb_cache);
+    std::thread::spawn(|| {
+        prune_thumb_cache();
+        clip::scrub_cache::prune_scrub_cache();
+    });
     core.spawn_update_checker();
 
     app.run();
