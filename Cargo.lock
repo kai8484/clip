@@ -271,7 +271,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "clip"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "image",
@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "clip-rune"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "clip",
  "embed-resource",
